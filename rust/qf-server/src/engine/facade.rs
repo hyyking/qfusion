@@ -14,10 +14,10 @@ use qf_protocol::{
     OptionKind, PlayerRosterEntry, PlayerRosterPose, S2CReliable, SlotId,
 };
 use qf_sim::{
-    combat::{PlayerInput, Team, WeaponEvent, WeaponId},
+    combat::{DamageCause, PlayerInput, Team, WeaponEvent, WeaponId},
     entities::{FiredSimTimer, MapSpawnFilter, ReplicationDelta},
     movement::{
-        pmove::{CONTENTS_SOLID, PmoveStats},
+        pmove::{CONTENTS_SOLID, PLAYER_CROUCH_MAXS, PmoveStats},
         walk::{WalkCommand, WalkPlayer},
     },
     rng::Rng,
@@ -162,6 +162,7 @@ pub(crate) struct Impl {
     movement_locked: bool,
     unlocked_stats: BTreeMap<u8, PmoveStats>,
     command_results: VecDeque<(u64, bool)>,
+    initial_team_rejections: BTreeMap<u8, Team>,
     world: Arc<dyn GameWorld>,
     models: Arc<dyn GameModels>,
     catalog: EntityCatalog,
@@ -173,6 +174,7 @@ pub(crate) struct Impl {
     slots: BTreeMap<u8, SlotRecord>,
     queued: VecDeque<QueuedOperation>,
     pending_sim_events: Vec<SimEvent>,
+    pending_sim_event_revisions: Vec<Option<u64>>,
     pending_timers: Vec<FiredSimTimer>,
     pending_bot_events: Vec<NetGameEvent>,
     events: Vec<NetGameEvent>,
@@ -226,7 +228,10 @@ impl Impl {
         if config.max_clients == 0 || config.max_clients > qf_protocol::types::MAX_SLOTS {
             return Err(ServerError::new("max_clients must be in 1..=64"));
         }
-        let filter = gametype.spawn_filter()?;
+        let mut filter = gametype.spawn_filter()?;
+        if config.flags.instagib {
+            filter.spawn_pickups = false;
+        }
         if filter.max_players_in_team < 0 {
             return Err(ServerError::new("max_players_in_team cannot be negative"));
         }
@@ -249,16 +254,18 @@ impl Impl {
             movement_locked: false,
             unlocked_stats: BTreeMap::new(),
             command_results: VecDeque::new(),
+            initial_team_rejections: BTreeMap::new(),
             world,
             models,
             catalog: EntityCatalog::new(entities, catalog_models),
             filter,
             gametype,
             gametype_rng: Rng::substream(config.seed, 0, 0x4754),
-            cvars: default_cvars(),
+            cvars: default_cvars(config.flags.instagib),
             slots: BTreeMap::new(),
             queued: VecDeque::new(),
             pending_sim_events: Vec::new(),
+            pending_sim_event_revisions: Vec::new(),
             pending_timers: Vec::new(),
             pending_bot_events: Vec::new(),
             events: Vec::new(),
@@ -461,6 +468,20 @@ impl Impl {
         for event in &self.events[first_event..] {
             self.update_active_world_loop(event);
         }
+        self.pending_sim_event_revisions = produced
+            .iter()
+            .map(|event| match event {
+                SimEvent::Damage(request)
+                    if matches!(
+                        request.cause,
+                        DamageCause::WorldFall | DamageCause::WorldLava
+                    ) =>
+                {
+                    self.slot_revisions.get(request.victim).copied()
+                }
+                _ => None,
+            })
+            .collect();
         self.pending_sim_events = produced;
         self.pending_timers.extend(self.sim.drain_due_timers());
         self.pending_timers
@@ -602,7 +623,7 @@ impl Impl {
             .filter(|event| matches!(event, SimEvent::Damage(_)))
             .count();
         hash.u64(damage_events as u64);
-        for event in &self.pending_sim_events {
+        for (index, event) in self.pending_sim_events.iter().enumerate() {
             if let SimEvent::Damage(request) = event {
                 hash.u64(request.victim as u64);
                 hash.bool(request.attacker.is_some());
@@ -617,7 +638,25 @@ impl Impl {
                     qf_sim::combat::DamageCause::Crush => 3,
                     qf_sim::combat::DamageCause::Telefrag => 4,
                     qf_sim::combat::DamageCause::World => 5,
+                    qf_sim::combat::DamageCause::WorldFall => 6,
+                    qf_sim::combat::DamageCause::WorldLava => 7,
                 });
+                if matches!(
+                    request.cause,
+                    DamageCause::WorldFall | DamageCause::WorldLava
+                ) {
+                    let revision = self
+                        .pending_sim_event_revisions
+                        .get(index)
+                        .copied()
+                        .flatten();
+                    let current = self.slot_revisions.get(request.victim).copied();
+                    hash.u8(match (revision, current) {
+                        (Some(revision), Some(current)) if revision == current => 1,
+                        (Some(_), Some(_)) => 2,
+                        _ => 0,
+                    });
+                }
             }
         }
         hash.u64(self.pending_timers.len() as u64);
@@ -654,6 +693,7 @@ impl Impl {
         self.fatal_error = Some(message.clone());
         self.queued.clear();
         self.pending_sim_events.clear();
+        self.pending_sim_event_revisions.clear();
         self.pending_timers.clear();
         self.pending_bot_events.clear();
         self.events.clear();
@@ -787,6 +827,14 @@ impl Impl {
             }
             let visible = match event {
                 NetGameEvent::Pmove { actor, origin, .. } => self.actor_spatial_origin_visible(
+                    recipient_slot,
+                    &recipient,
+                    recipient_walk,
+                    actor.as_u8(),
+                    *origin,
+                    &movers,
+                ),
+                NetGameEvent::Pain { actor, origin } => self.actor_spatial_origin_visible(
                     recipient_slot,
                     &recipient,
                     recipient_walk,
@@ -1255,12 +1303,25 @@ impl Impl {
         if self.slots.contains_key(&slot) {
             return Err(ServerError::new("slot is already occupied"));
         }
+        let rejected_initial_team =
+            self.filter.team_based && team.is_playing() && self.team_full(team);
+        let effective_team = if rejected_initial_team {
+            Team::Spectator
+        } else {
+            team
+        };
+        if rejected_initial_team {
+            self.initial_team_rejections.insert(slot, team);
+        } else {
+            self.initial_team_rejections.remove(&slot);
+        }
         self.bump_slot_revision(slot);
         let _ = self.authorized_active_loops.get_mut().remove(&slot);
-        let player = WalkPlayer::from_noclip(&qf_sim::movement::player::NoclipPlayer {
+        let mut player = WalkPlayer::from_noclip(&qf_sim::movement::player::NoclipPlayer {
             position: Vec3::ZERO,
             view_angles: ViewAngles::ZERO,
         });
+        player.rules.fall_damage = true;
         self.sim.add_player(slot, player);
         if self.movement_locked {
             set_player_movement_locked(&mut self.sim, &mut self.unlocked_stats, slot, true);
@@ -1268,7 +1329,7 @@ impl Impl {
         let _ = self
             .sim
             .map_mut()
-            .with_player_mut(usize::from(slot), |player| player.team = team);
+            .with_player_mut(usize::from(slot), |player| player.team = effective_team);
         let is_bot = bot.is_some();
         let bot_rng = bot
             .as_ref()
@@ -1290,6 +1351,16 @@ impl Impl {
         self.with_gametype_access(None, false, |program, context| {
             program.on_player_joined(context, slot)
         })?;
+        if rejected_initial_team {
+            let team_name = match team {
+                Team::Alpha => "Alpha",
+                Team::Beta => "Beta",
+                Team::Spectator => "Spectator",
+            };
+            self.events.push(NetGameEvent::Announcement {
+                text: format!("Team {team_name} is FULL"),
+            });
+        }
         if is_bot {
             let hud_values = self.with_gametype_access_for(
                 Some(slot),
@@ -1328,6 +1399,7 @@ impl Impl {
         if !self.slots.contains_key(&slot) {
             return Err(ServerError::new("slot is empty"));
         }
+        self.initial_team_rejections.remove(&slot);
         self.with_gametype_access(None, false, |program, context| {
             program.on_player_left(context, slot)
         })?;
@@ -1366,12 +1438,50 @@ impl Impl {
                 return Ok(false);
             }
         }
-        if name == "join" && args.trim().eq_ignore_ascii_case("any") {
+
+        let capped_team_mode = self.filter.team_based && self.filter.max_players_in_team > 0;
+        if name == "join"
+            && (args.trim().eq_ignore_ascii_case("any")
+                || (capped_team_mode && args.trim().is_empty()))
+        {
             let Some(team) = self.choose_any_team(slot) else {
                 return Ok(false);
             };
             args = if team == Team::Alpha { "alpha" } else { "beta" }.to_owned();
         }
+
+        if capped_team_mode {
+            let target = if name.eq_ignore_ascii_case("joinalpha")
+                || (name.eq_ignore_ascii_case("join") && args.trim().eq_ignore_ascii_case("alpha"))
+            {
+                Some(Team::Alpha)
+            } else if name.eq_ignore_ascii_case("joinbeta")
+                || (name.eq_ignore_ascii_case("join") && args.trim().eq_ignore_ascii_case("beta"))
+            {
+                Some(Team::Beta)
+            } else {
+                None
+            };
+            if let Some(target) = target
+                && self
+                    .sim
+                    .map()
+                    .get_player(usize::from(slot))
+                    .is_some_and(|player| player.team != target)
+                && self.team_full(target)
+            {
+                let team_name = if target == Team::Alpha {
+                    "Alpha"
+                } else {
+                    "Beta"
+                };
+                self.events.push(NetGameEvent::Announcement {
+                    text: format!("Team {team_name} is FULL"),
+                });
+                return Ok(false);
+            }
+        }
+
         let accepted = self.with_gametype_access(None, false, move |program, context| {
             program.on_command(context, slot, &name, &args)
         })?;
@@ -1448,9 +1558,30 @@ impl Impl {
         }
     }
 
+    fn team_count(&self, team: Team) -> usize {
+        self.slots
+            .keys()
+            .filter_map(|&slot| self.sim.map().get_player(usize::from(slot)))
+            .filter(|player| player.team == team)
+            .count()
+    }
+
+    fn team_full(&self, team: Team) -> bool {
+        if !self.filter.team_based {
+            return false;
+        }
+        let cap = self.filter.max_players_in_team as usize;
+        cap > 0 && self.team_count(team) >= cap
+    }
+
+    pub(crate) fn take_initial_team_rejection(&mut self, slot: u8) -> Option<Team> {
+        self.initial_team_rejections.remove(&slot)
+    }
+
     fn apply_pending_damage(&mut self) -> ServerResult<()> {
         let events = std::mem::take(&mut self.pending_sim_events);
-        for event in &events {
+        let revisions = std::mem::take(&mut self.pending_sim_event_revisions);
+        for (index, event) in events.iter().enumerate() {
             let SimEvent::Damage(request) = event else {
                 continue;
             };
@@ -1459,6 +1590,26 @@ impl Impl {
             };
             if victim >= 64 {
                 continue;
+            }
+            let world_effect = matches!(
+                request.cause,
+                DamageCause::WorldFall | DamageCause::WorldLava
+            );
+            if world_effect {
+                let Some(Some(snapshot_revision)) = revisions.get(index).copied() else {
+                    return Err(ServerError::new(
+                        "world damage is missing its victim revision",
+                    ));
+                };
+                if snapshot_revision != self.slot_revisions[usize::from(victim)] {
+                    continue;
+                }
+                let Some(player) = self.sim.map().get_player(usize::from(victim)) else {
+                    continue;
+                };
+                if !player.alive || !player.team.is_playing() || self.sim.noclip(victim) {
+                    continue;
+                }
             }
             let attacker = request
                 .attacker
@@ -2030,6 +2181,9 @@ impl Impl {
                     velocity: projection.player.velocity,
                     yaw: projection.walk.view_angles.yaw,
                     pitch: projection.walk.view_angles.pitch,
+                    held_weapon: projection.player.inventory.selected(),
+                    weapon_phase: Some(projection.player.inventory.state()),
+                    crouch: projection.walk.state.maxs == PLAYER_CROUCH_MAXS,
                     firing_laser,
                     health,
                     armor,
@@ -2188,7 +2342,7 @@ impl Impl {
                         && (recipient.player.team.is_spectator() || same_team);
                     let strict_visible_enemy = enemy_pair && strict_player_los[key];
                     if authorized || visible_enemy {
-                        if !recipient.player.team.is_spectator()
+                        if !same_slot
                             && !same_team
                             && let Some(pose) = &mut projected.pose
                         {
@@ -3217,7 +3371,7 @@ fn validate_name(name: &str) -> ServerResult<()> {
     }
 }
 
-fn default_cvars() -> BTreeMap<String, String> {
+fn default_cvars(instagib: bool) -> BTreeMap<String, String> {
     [
         ("g_bomb_roundtime", "60"),
         ("g_bomb_bombtimer", "30"),
@@ -3227,6 +3381,8 @@ fn default_cvars() -> BTreeMap<String, String> {
         ("g_bomb_spawnprotection", "3"),
         ("g_scorelimit", "16"),
         ("g_timelimit", "0"),
+        ("g_allow_falldamage", "1"),
+        ("g_instagib", if instagib { "1" } else { "0" }),
     ]
     .into_iter()
     .map(|(key, value)| (key.to_owned(), value.to_owned()))
@@ -4217,7 +4373,7 @@ mod tests {
         game.tick(&[]).unwrap();
     }
     #[test]
-    fn held_roster_pose_never_authorizes_hidden_actor_events() {
+    fn held_roster_pose_never_authorizes_hidden_pain_animation_events() {
         let source = r#"
             fn spawn_filter() { #{mode_tag: "event-privacy", team_based: true, spawn_pickups: false, max_players_in_team: 0} }
             fn init(g) { }
@@ -4281,6 +4437,10 @@ mod tests {
                 },
                 Vec3::new(800.0, 0.0, 24.0),
             ),
+            qf_protocol::NetGameEvent::attributed_pain(
+                actor,
+                Vec3::new(800.0, 0.0, 24.0),
+            ),
             qf_protocol::NetGameEvent::Trigger(qf_sim::entities::TriggerEvent::JumpPad {
                 entity: 0,
                 actor: Some(1),
@@ -4312,6 +4472,70 @@ mod tests {
         );
         let self_events = game.inner.filter_events_for_recipient(actor, &events);
         assert_eq!(self_events.len(), events.len());
+    }
+
+    #[test]
+    fn armor_damage_animation_emits_positive_pain_marker() {
+        let source = r#"
+            fn spawn_filter() { #{mode_tag: "armor-pain", team_based: false, spawn_pickups: false, max_players_in_team: 0} }
+            fn init(g) { }
+            fn tick(g) { }
+            fn on_player_joined(g, id) {
+                g.spawn_at(id, [100.0, 0.0, 24.0], 0.0);
+                g.set_health(id, 100.0);
+                g.set_armor(id, 100.0);
+            }
+            fn on_damage(g, victim, attacker, amount, cause) {
+                g.apply_damage(victim, amount);
+            }
+            fn hud(g, id) { #{ can_shoot: false } }
+        "#;
+        let game_type = RhaiGametypeHost::compile(source).unwrap();
+        let world = Arc::new(EmptyWorld);
+        let mut game = ServerMatch::with_world(
+            ServerConfig {
+                seed: 11,
+                max_clients: 1,
+                flags: ServerFlags {
+                    pure: false,
+                    cheats: false,
+                    instagib: false,
+                },
+            },
+            world.clone(),
+            world,
+            &[],
+            &[],
+            Box::new(game_type),
+        )
+        .unwrap();
+        game.add_human(SlotId::new(0).unwrap(), "p0".into(), Team::Alpha)
+            .unwrap();
+        game.tick(&[]).unwrap();
+        let expected_origin = game.inner.sim.map().get_player(0).unwrap().origin;
+        game.inner.pending_sim_events.push(SimEvent::Damage(
+            qf_sim::combat::DamageRequest {
+                victim: 0,
+                attacker: None,
+                amount: 30.0,
+                cause: qf_sim::combat::DamageCause::Weapon,
+            },
+        ));
+        game.tick(&[]).unwrap();
+        let events = game.drain_events();
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                qf_protocol::NetGameEvent::Pain { actor, origin }
+                    if actor.as_u8() == 0 && *origin == expected_origin
+            )),
+            "expected pain at {expected_origin:?}, got {events:?}"
+        );
+        assert!(events.iter().any(|event| matches!(
+            event,
+            qf_protocol::NetGameEvent::VictimDamage { victim, applied_damage }
+                if victim.as_u8() == 0 && *applied_damage > 0.0
+        )));
     }
 
     #[test]
@@ -4359,6 +4583,8 @@ mod tests {
                 .unwrap();
         }
         game.tick(&[]).unwrap();
+        let origin_zero = game.inner.sim.map().get_player(0).unwrap().origin;
+        let origin_one = game.inner.sim.map().get_player(1).unwrap().origin;
         game.inner.pending_sim_events.extend([
             SimEvent::Damage(qf_sim::combat::DamageRequest {
                 victim: 1,
@@ -4381,6 +4607,22 @@ mod tests {
         ]);
         game.tick(&[]).unwrap();
         let events = game.drain_events();
+        let pain_events: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                qf_protocol::NetGameEvent::Pain { actor, origin } => {
+                    Some((actor.as_u8(), *origin))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pain_events.len(), 3);
+        assert!(pain_events
+            .iter()
+            .any(|(actor, origin)| *actor == 1 && *origin == origin_one));
+        assert!(pain_events
+            .iter()
+            .any(|(actor, origin)| *actor == 0 && *origin == origin_zero));
         let victim_one_damage: Vec<_> = events
             .iter()
             .filter_map(|event| match event {
@@ -4459,6 +4701,7 @@ mod tests {
             event,
             qf_protocol::NetGameEvent::VictimDamage { .. }
                 | qf_protocol::NetGameEvent::HitConfirm { .. }
+                | qf_protocol::NetGameEvent::Pain { .. }
         )));
     }
     #[test]
@@ -4542,6 +4785,49 @@ mod tests {
         assert!(!game.drain_events().is_empty());
         assert_eq!(game.state_hash(), before);
     }
+
+    #[test]
+    fn state_hash_distinguishes_stale_world_damage() {
+        let source = r#"
+            fn spawn_filter() { #{mode_tag: "hash-test", team_based: false, spawn_pickups: false, max_players_in_team: 0} }
+            fn init(g) { }
+            fn tick(g) { }
+        "#;
+        let game_type = RhaiGametypeHost::compile(source).unwrap();
+        let world = Arc::new(EmptyWorld);
+        let mut game = ServerMatch::with_world(
+            ServerConfig {
+                seed: 1,
+                max_clients: 1,
+                flags: ServerFlags {
+                    pure: false,
+                    cheats: false,
+                    instagib: false,
+                },
+            },
+            world.clone(),
+            world,
+            &[],
+            &[],
+            Box::new(game_type),
+        )
+        .unwrap();
+        game.add_human(SlotId::new(0).unwrap(), "player".into(), Team::Alpha)
+            .unwrap();
+        game.tick(&[]).unwrap();
+        game.inner.pending_sim_events = vec![SimEvent::Damage(qf_sim::combat::DamageRequest {
+            victim: 0,
+            attacker: None,
+            amount: 1.0,
+            cause: qf_sim::combat::DamageCause::WorldLava,
+        })];
+        game.inner.pending_sim_event_revisions = vec![Some(game.inner.slot_revisions[0])];
+
+        let current = game.state_hash();
+        game.inner.bump_slot_revision(0);
+        assert_ne!(game.state_hash(), current);
+    }
+
     #[test]
     fn missing_walking_commands_preserve_neutral_view_across_multiple_ticks() {
         let raw_entity = [-15.0, 30.0, -5.0];

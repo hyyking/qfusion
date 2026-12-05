@@ -75,6 +75,23 @@ pub(crate) struct Damageable(pub bool);
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Knockback(pub Vec3);
 
+#[derive(Component, Clone, Debug, Default, PartialEq)]
+pub(crate) struct WeaponReaction {
+    pub knockback_timer: Option<i32>,
+    pub stun_actions: Vec<StunReaction>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StunReaction {
+    Accumulate(i32),
+    Clamp(i32),
+}
+
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CombatPolicy {
+    pub team_based: bool,
+}
+
 /// Optional presentation skin shared by all model-bearing entities.
 #[derive(Component, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EntitySkin(pub Option<String>);

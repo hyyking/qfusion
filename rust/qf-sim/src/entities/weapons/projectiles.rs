@@ -8,7 +8,9 @@ use crate::combat::firing::{
 use crate::combat::weapons::WeaponId;
 use crate::movement::player::TICK_DURATION;
 
-use super::super::components::{Knockback, Level, Outbox, Slot};
+use super::super::components::{
+    CombatPolicy, Knockback, Level, Outbox, Slot, StunReaction, WeaponReaction,
+};
 use super::super::movers::MoverPoseCache;
 use super::super::players::Walker;
 use super::super::replication::{NetDespawnLog, NetDirty, NetEntity, NetKey, NetScope};
@@ -18,14 +20,58 @@ use super::{
     ActiveShotCount, HasPendingKnockback, PendingShots, Shot, ShotAssets, ShotQuery, TargetQuery,
 };
 
+const MAX_STUN_TIME_MS: i32 = 2000;
+
+fn team_of(targets: &TargetQuery<'_, '_>, target: CombatTarget) -> Option<crate::combat::Team> {
+    let CombatTarget::Player(slot) = target;
+    targets
+        .iter()
+        .find_map(|(_, _, candidate, _, _, _, team, _, _)| {
+            (usize::from(candidate.0) == slot).then_some(team.0)
+        })
+}
+
+fn is_team_damage(
+    team_based: bool,
+    owner_team: Option<crate::combat::Team>,
+    victim_team: Option<crate::combat::Team>,
+) -> bool {
+    team_based
+        && owner_team.is_some()
+        && victim_team.is_some()
+        && owner_team == victim_team
+        && owner_team.is_some_and(|team| team.is_playing())
+}
+
+fn soft_direct_hit(weapon: WeaponId) -> bool {
+    matches!(
+        weapon,
+        WeaponId::Machinegun | WeaponId::Lasergun | WeaponId::Plasmagun
+    )
+}
+
+fn direct_stun_is_clamped(weapon: WeaponId) -> bool {
+    matches!(weapon, WeaponId::Machinegun | WeaponId::Lasergun)
+}
+
+fn hard_knockback_timer(knockback: f32) -> Option<i32> {
+    if knockback < 1.0 {
+        return None;
+    }
+    let knockback = knockback as i32;
+    Some((3 * knockback).clamp(100, 250))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_instant_hit(
     targets: &mut TargetQuery<'_, '_>,
     target_order: &[(u8, Entity)],
+    world: &dyn crate::movement::pmove::PmoveWorld,
     owner: usize,
     weapon: WeaponId,
     direction: Vec3,
     hit: &Hit,
+    team_based: bool,
     pending_knockback: &mut HasPendingKnockback,
     events: &mut Vec<WeaponEvent>,
 ) {
@@ -38,12 +84,36 @@ pub(super) fn apply_instant_hit(
             let Some(entity) = target_of(target_order, target) else {
                 return;
             };
-            if def.knockback > 0.0
-                && let Ok((_, _, _, _, _, _, knockback)) = targets.get_mut(entity)
-                && let Some(mut knockback) = knockback
-            {
-                knockback.0 = knockback_delta(knockback.0, direction, def.knockback);
-                pending_knockback.0 = true;
+            let owner_team = team_of(targets, CombatTarget::Player(owner));
+            let victim_team = team_of(targets, target);
+            let team_damage = is_team_damage(team_based, owner_team, victim_team);
+            if let Ok((_, _, _, _, _, _, _, knockback, mut reaction)) = targets.get_mut(entity) {
+                if def.knockback > 0.0
+                    && let Some(mut knockback) = knockback
+                {
+                    knockback.0 = knockback_delta(knockback.0, direction, def.knockback);
+                    pending_knockback.0 = true;
+                }
+                if victim != owner
+                    && !soft_direct_hit(weapon)
+                    && let Some(timer) = hard_knockback_timer(def.knockback)
+                {
+                    reaction.knockback_timer = Some(timer);
+                    pending_knockback.0 = true;
+                }
+                if victim != owner && !team_damage && def.stun > 0.0 {
+                    let stun = def.stun as i32;
+                    if stun > 0 {
+                        reaction
+                            .stun_actions
+                            .push(if direct_stun_is_clamped(weapon) {
+                                StunReaction::Clamp(stun)
+                            } else {
+                                StunReaction::Accumulate(stun)
+                            });
+                        pending_knockback.0 = true;
+                    }
+                }
             }
             events.push(WeaponEvent::Damage {
                 victim,
@@ -58,12 +128,25 @@ pub(super) fn apply_instant_hit(
                 victim: Some(victim),
             });
         }
-        None => events.push(WeaponEvent::Impact {
-            weapon,
-            origin: hit.point,
-            normal: hit.normal,
-            victim: None,
-        }),
+        None => {
+            if weapon == WeaponId::Instagun {
+                instagun_world_splash_on_targets(
+                    targets,
+                    target_order,
+                    world,
+                    weapon,
+                    owner,
+                    hit.point + hit.normal,
+                    pending_knockback,
+                );
+            }
+            events.push(WeaponEvent::Impact {
+                weapon,
+                origin: hit.point,
+                normal: hit.normal,
+                victim: None,
+            });
+        }
     }
 }
 
@@ -76,16 +159,19 @@ pub(super) fn splash_on_targets(
     owner: usize,
     center: Vec3,
     skip: Option<CombatTarget>,
+    team_based: bool,
     pending_knockback: &mut HasPendingKnockback,
     events: &mut Vec<WeaponEvent>,
 ) {
     if weapon.def().splash_radius <= 0.0 {
         return;
     }
+    let owner_team = team_of(targets, CombatTarget::Player(owner));
     for &(slot, entity) in target_order {
         let target = CombatTarget::Player(usize::from(slot));
         let bounds = {
-            let Ok((_, hitbox, _, health, alive, damageable, _)) = targets.get_mut(entity) else {
+            let Ok((_, hitbox, _, health, alive, damageable, _, _, _)) = targets.get_mut(entity)
+            else {
                 continue;
             };
             if !alive.0 || !damageable.0 || health.0 <= 0.0 {
@@ -98,11 +184,28 @@ pub(super) fn splash_on_targets(
             continue;
         };
         let CombatTarget::Player(victim) = target;
-        if effect.knockback > 0.0
-            && let Ok((_, _, _, _, _, _, Some(mut knockback))) = targets.get_mut(entity)
-        {
-            knockback.0 = knockback_delta(knockback.0, effect.push_direction, effect.knockback);
-            pending_knockback.0 = true;
+        let victim_team = team_of(targets, target);
+        let team_damage = is_team_damage(team_based, owner_team, victim_team);
+        if let Ok((_, _, _, _, _, _, _, knockback, mut reaction)) = targets.get_mut(entity) {
+            if effect.knockback > 0.0
+                && let Some(mut knockback) = knockback
+            {
+                knockback.0 = knockback_delta(knockback.0, effect.push_direction, effect.knockback);
+                pending_knockback.0 = true;
+            }
+            if victim != owner
+                && let Some(timer) = hard_knockback_timer(effect.knockback)
+            {
+                reaction.knockback_timer = Some(timer);
+                pending_knockback.0 = true;
+            }
+            if victim != owner && !team_damage {
+                let stun = effect.stun as i32;
+                if stun > 0 {
+                    reaction.stun_actions.push(StunReaction::Accumulate(stun));
+                    pending_knockback.0 = true;
+                }
+            }
         }
         if effect.damage > 0.0 {
             events.push(WeaponEvent::Damage {
@@ -111,6 +214,52 @@ pub(super) fn splash_on_targets(
                 weapon,
                 amount: effect.damage,
             });
+        }
+    }
+}
+
+pub(super) fn instagun_world_splash_on_targets(
+    targets: &mut TargetQuery<'_, '_>,
+    target_order: &[(u8, Entity)],
+    world: &dyn crate::movement::pmove::PmoveWorld,
+    weapon: WeaponId,
+    owner: usize,
+    center: Vec3,
+    pending_knockback: &mut HasPendingKnockback,
+) {
+    if weapon != WeaponId::Instagun || weapon.def().splash_radius <= 0.0 {
+        return;
+    }
+    for &(slot, entity) in target_order {
+        let target = CombatTarget::Player(usize::from(slot));
+        let bounds = {
+            let Ok((_, hitbox, _, health, alive, damageable, _, _, _)) = targets.get_mut(entity)
+            else {
+                continue;
+            };
+            if !alive.0 || !damageable.0 || health.0 <= 0.0 {
+                continue;
+            }
+            qf_math::Bounds::at(hitbox.origin, hitbox.mins, hitbox.maxs)
+        };
+        let Some(effect) = eval_splash_target(bounds, world, weapon, owner, center, target, None)
+        else {
+            continue;
+        };
+        let CombatTarget::Player(victim) = target;
+        if let Ok((_, _, _, _, _, _, _, knockback, mut reaction)) = targets.get_mut(entity) {
+            if effect.knockback > 0.0
+                && let Some(mut knockback) = knockback
+            {
+                knockback.0 = knockback_delta(knockback.0, effect.push_direction, effect.knockback);
+                pending_knockback.0 = true;
+            }
+            if victim != owner
+                && let Some(timer) = hard_knockback_timer(effect.knockback)
+            {
+                reaction.knockback_timer = Some(timer);
+                pending_knockback.0 = true;
+            }
         }
     }
 }
@@ -126,6 +275,7 @@ pub(super) fn detonate_on_targets(
     normal: Vec3,
     direction: Vec3,
     victim: Option<CombatTarget>,
+    team_based: bool,
     pending_knockback: &mut HasPendingKnockback,
     events: &mut Vec<WeaponEvent>,
 ) {
@@ -138,10 +288,12 @@ pub(super) fn detonate_on_targets(
     apply_instant_hit(
         targets,
         target_order,
+        world,
         owner,
         weapon,
         direction,
         &hit,
+        team_based,
         pending_knockback,
         events,
     );
@@ -153,6 +305,7 @@ pub(super) fn detonate_on_targets(
         owner,
         point + normal,
         victim,
+        team_based,
         pending_knockback,
         events,
     );
@@ -162,6 +315,7 @@ pub(super) fn detonate_on_targets(
 pub(in crate::entities) fn step_projectiles(
     borrowed: Res<Borrowed>,
     movers: Res<MoverPoseCache>,
+    combat_policy: Res<CombatPolicy>,
     mut pending_shots: ResMut<PendingShots>,
     mut active_shots: ResMut<ActiveShotCount>,
     mut pending_knockback: ResMut<HasPendingKnockback>,
@@ -181,7 +335,7 @@ pub(in crate::entities) fn step_projectiles(
     profiling::scope!("qf-sim::schedule::projectiles");
     target_order.clear();
     target_order.extend(targets.iter().filter_map(
-        |(entity, _, slot, health, alive, damageable, _)| {
+        |(entity, _, slot, health, alive, damageable, _, _, _)| {
             if !alive.0 || !damageable.0 || health.0 <= 0.0 {
                 return None;
             }
@@ -224,6 +378,7 @@ pub(in crate::entities) fn step_projectiles(
                 normal,
                 direction,
                 victim,
+                combat_policy.team_based,
                 &mut pending_knockback,
                 &mut outbox.weapons,
             );
@@ -271,6 +426,7 @@ pub(in crate::entities) fn step_projectiles(
                 normal,
                 direction,
                 victim,
+                combat_policy.team_based,
                 &mut pending_knockback,
                 &mut outbox.weapons,
             ),
@@ -281,20 +437,38 @@ pub(in crate::entities) fn step_projectiles(
 
 pub(in crate::entities) fn apply_knockback(
     mut pending_knockback: ResMut<HasPendingKnockback>,
-    mut players: Query<(&mut Walker, &mut Knockback), With<Slot>>,
+    mut players: Query<(&mut Walker, &mut Knockback, &mut WeaponReaction), With<Slot>>,
 ) {
     pending_knockback.0 = false;
-    if !players
-        .iter()
-        .any(|(_, knockback)| knockback.0 != Vec3::ZERO)
-    {
+    if !players.iter().any(|(_, knockback, reaction)| {
+        knockback.0 != Vec3::ZERO
+            || reaction.knockback_timer.is_some()
+            || !reaction.stun_actions.is_empty()
+    }) {
         return;
     }
     profiling::scope!("qf-sim::schedule::knockback");
-    for (mut walker, mut knockback) in &mut players {
+    for (mut walker, mut knockback, mut reaction) in &mut players {
         if knockback.0 != Vec3::ZERO {
             walker.0.state.velocity += knockback.0;
             knockback.0 = Vec3::ZERO;
+        }
+        if let Some(timer) = reaction.knockback_timer {
+            walker.0.state.stats.knockback = timer;
+            reaction.knockback_timer = None;
+        }
+        for action in reaction.stun_actions.drain(..) {
+            let next = match action {
+                StunReaction::Clamp(stun) => {
+                    if walker.0.state.stats.stun < stun {
+                        stun
+                    } else {
+                        walker.0.state.stats.stun
+                    }
+                }
+                StunReaction::Accumulate(stun) => walker.0.state.stats.stun.saturating_add(stun),
+            };
+            walker.0.state.stats.stun = next.clamp(0, MAX_STUN_TIME_MS);
         }
     }
 }

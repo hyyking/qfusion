@@ -1,4 +1,4 @@
-# Networking and QFNP v2
+# Networking and QFNP v4
 
 ## Implemented topology
 
@@ -13,14 +13,16 @@ The protocol is new and custom; it is not compatible with legacy Qfusion/Warsow 
 - **Commands:** bounded batches of up to four user commands with sequence acknowledgement and retransmission/redundancy support in the session driver.
 - **Snapshots:** full baselines and acknowledged-baseline deltas carry local-player state, roster, movers, projectiles, dynamic models, gametype HUD values and visibility. Missing-baseline recovery requests a full snapshot.
 - **Presentation:** the client predicts local movement and reconciles acknowledgements; remote poses are interpolated. A roster entry with no pose is explicitly non-renderable, not an origin position.
+- **Roster visual state:** an authorized `PlayerRosterPose` carries visual-only `held_weapon: Option<WeaponId>`, `weapon_phase: Option<WeaponState>` (`Ready`, `Firing`, `Reloading`, `SwitchingUp`, `SwitchingDown`), and `crouch: bool`. `crouch` is true only for an exact crouched collision-bound match; transition bounds are not treated as fully crouched. Enemy inventories remain absent; a visible pose never regains its inventory for privacy reasons.
+- **Presentation clock:** `SessionSnapshot.presentation_time` carries the displayed fixed `tick`, its fractional position and the newer `source_tick`; it is presentation metadata, not a teleport or inventory reveal.
 
-## QFNP v2 wire envelope
+## QFNP v4 wire envelope
 
 The protocol constants in `qf-protocol/src/types.rs` are authoritative:
 
 | Property | Value |
 |---|---:|
-| Magic / version | `QFNP` / 2 |
+| Magic / version | `QFNP` / 4 |
 | Header | 28 bytes |
 | Maximum UDP datagram | 1,200 bytes including header |
 | Maximum payload | 1,172 bytes |
@@ -28,9 +30,13 @@ The protocol constants in `qf-protocol/src/types.rs` are authoritative:
 | Snapshot fragments | At most 4 datagrams |
 | Reliable message | At most 65,536 bytes |
 
+## Compatibility boundary
+
+QFNP v4 is not compatible with v2/v3 snapshot or session payload layouts. Datagram headers outside version 4 are rejected before body decoding. The server retains a bounded, non-amplifying Hello rejection path for the stable v2/v3 Hello envelope, so structurally valid v2 or v3 clients receive a version-mismatch `ConnectRejected` datagram without the server decoding legacy session bodies. No v2/v3 snapshot body is promoted to v4.
+
 Integers and floating-point bit patterns use big-endian wire order. Decoders reject unknown tags, invalid UTF-8, trailing bytes, malformed lengths and invalid values. The crate provides codecs and deterministic session logic, not sockets or cryptographic authentication.
 
-Reliable messages include server/map/content metadata and gametype option schema, option status, server prints and typed gameplay events. Snapshot state is bounded and may use a `CMP1`-qualified delta-body encoding. Entity visibility is a full bitset on a full snapshot and an indexed change list on deltas; visibility indices not included by the server are not implicitly visible.
+Reliable messages include server/map/content metadata and gametype option schema, option status, server prints and typed gameplay events. A remote positive-damage marker is carried as `NetGameEvent::Pain { actor, origin }`; it has no damage amount or inventory and uses the same actor visibility policy as Pmove. Snapshot state is bounded and may use a `CMP1`-qualified delta-body encoding. Entity visibility is a full bitset on a full snapshot and an indexed change list on deltas; visibility indices not included by the server are not implicitly visible.
 
 ## Server and client commands
 

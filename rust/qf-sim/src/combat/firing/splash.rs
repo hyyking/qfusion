@@ -18,6 +18,8 @@ pub struct SplashEffect {
     pub damage: f32,
     /// Knockback magnitude after distance falloff and minimum-clamping.
     pub knockback: f32,
+    /// Stun duration after distance falloff, in milliseconds.
+    pub stun: f32,
     /// Normalized direction from splash center to target bounds center.
     pub push_direction: Vec3,
 }
@@ -85,12 +87,22 @@ pub fn eval_splash_target(
     let fraction = 1.0 - distance / def.splash_radius;
     let mut damage = (def.damage * fraction).max(def.splash_min_damage);
     let knockback = (def.knockback * fraction).max(def.splash_min_knockback);
+    let damage_fraction = fraction.sqrt();
+    let min_stun = def.stun.min(1.0);
+    let stun = if def.stun > 0.0 {
+        (min_stun + (def.stun - min_stun) * damage_fraction)
+            .max(0.0)
+            .min(def.stun)
+    } else {
+        0.0
+    };
     if target == CombatTarget::Player(owner) {
         damage *= def.self_damage_ratio;
     }
     Some(SplashEffect {
         damage,
         knockback,
+        stun,
         push_direction: (bounds.center() - center).normalized_or(Vec3::Z),
     })
 }

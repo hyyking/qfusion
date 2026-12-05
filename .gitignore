@@ -45,3 +45,4 @@ libsrcs/SDL2/VisualC/tests/*/Win32
 tags
 .vscode/settings.json
 build
+*.blend*

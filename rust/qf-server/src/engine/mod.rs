@@ -92,6 +92,10 @@ impl ServerMatch {
         self.inner.add_human(slot, name, team)
     }
 
+    pub(crate) fn take_initial_team_rejection(&mut self, slot: SlotId) -> Option<Team> {
+        self.inner.take_initial_team_rejection(slot.as_u8())
+    }
+
     pub fn add_bot(
         &mut self,
         slot: SlotId,

@@ -81,6 +81,9 @@ pub(super) fn spawn_all_into<M: BrushModels + ?Sized>(
     world.init_resource::<super::timers::TimerSequence>();
     world.init_resource::<super::timers::DueTimers>();
     world.insert_resource(super::timers::TimerClock(Some(0)));
+    world.insert_resource(super::components::CombatPolicy {
+        team_based: filter.team_based,
+    });
     world.init_resource::<super::replication::NetDespawnLog>();
     world.init_resource::<Player>();
     world.init_resource::<Occupants>();

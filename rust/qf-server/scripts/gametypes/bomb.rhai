@@ -30,7 +30,11 @@ fn spawn_point(e) {
     } else if e.angle != () {
         yaw = to_num(e.angle, 0.0);
     }
-    #{ origin: e.origin, yaw: yaw }
+    let floating = false;
+    if e.spawnflags != () {
+        floating = (to_num(e.spawnflags, 0.0).to_int() & 1) != 0;
+    }
+    #{ origin: e.origin, yaw: yaw, floating: floating }
 }
 
 fn ammo_for(weapon) {
@@ -78,11 +82,48 @@ fn player_bounds(origin) {
     #{ mins: vadd(origin, [-16.0, -16.0, -24.0]), maxs: vadd(origin, [16.0, 16.0, 40.0]) }
 }
 
+fn spawn_is_safe(g, id, origin, require_support) {
+    if !g.in_world(origin) {
+        return false;
+    }
+
+    let bounds = player_bounds(origin);
+    let trace = g.trace(origin, origin, [-16.0, -16.0, -24.0], [16.0, 16.0, 40.0]);
+    if trace.start_solid || trace.fraction < 1.0 {
+        return false;
+    }
+
+    if require_support {
+        let foot = [origin[0], origin[1], origin[2] - 23.0];
+        let support = g.trace(foot, [origin[0], origin[1], origin[2] - 55.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
+        if support.start_solid || support.fraction >= 1.0 {
+            return false;
+        }
+    }
+
+    for p in g.players() {
+        if p.id != id && g.alive(p.id) {
+            let other_bounds = player_bounds(g.origin(p.id));
+            if g.box_overlaps(bounds.mins, bounds.maxs, other_bounds.mins, other_bounds.maxs) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn bomb_bounds(origin) {
     #{ mins: vadd(origin, [-16.0, -16.0, -8.0]), maxs: vadd(origin, [16.0, 16.0, 48.0]) }
 }
 
 fn init(g) {
+    let declared_team_limit = 5;
+    let configured_team_limit = cvar_int(g, "g_teams_maxplayers", 0);
+    let team_limit = if configured_team_limit > 0 && configured_team_limit < declared_team_limit {
+        configured_team_limit
+    } else {
+        declared_team_limit
+    };
     this.cfg = #{
         round: ms(cvar_float(g, "g_bomb_roundtime", 60.0)),
         bomb: ms(cvar_float(g, "g_bomb_bombtimer", 30.0)),
@@ -93,6 +134,8 @@ fn init(g) {
         score_limit: cvar_int(g, "g_scorelimit", 16),
         countdown: ms(cvar_float(g, "g_countdown_time", 5.0)),
         time_limit: ms(cvar_float(g, "g_timelimit", 0.0) * 60.0),
+        team_limit: team_limit,
+        instagib: cvar_bool(g, "g_instagib", false),
     };
 
     this.started = false;
@@ -205,6 +248,14 @@ fn give_inventory(g, id) {
     let key = this.ensure_loadout(id);
     let load = this.loads[key];
     g.clear_weapons(id);
+    if this.cfg.instagib {
+        g.give_weapon(id, "ig", 1);
+        g.set_infinite_ammo(id, true);
+        g.select_weapon(id, "ig");
+        g.set_health(id, 100.0);
+        g.set_armor(id, 0.0);
+        return;
+    }
     g.give_weapon(id, "gunblade", 0);
     for weapon in load.primary {
         g.give_weapon(id, weapon, ammo_for(weapon));
@@ -233,25 +284,84 @@ fn spawn_player(g, id) {
 
     let free = [];
     for s in spawns {
-        let taken = false;
-        for p in g.players() {
-            if g.alive(p.id) && g.origin(p.id) == s.origin {
-                taken = true;
-                break;
-            }
-        }
-        if !taken {
+        if spawn_is_safe(g, id, s.origin, false) {
             free.push(s);
         }
     }
-    let pool = spawns;
     if free.len() > 0 {
-        pool = free;
+        let s = free[g.rand(free.len())];
+        g.spawn_at(id, s.origin, s.yaw);
+        g.set_noclip(id, false);
+        this.give_inventory(g, id);
+        return;
     }
-    let s = pool[g.rand(pool.len())];
-    g.spawn_at(id, s.origin, s.yaw);
+
+    let safe_offsets = [];
+    let offsets = [
+        [34.0, 0.0],
+        [-34.0, 0.0],
+        [0.0, 34.0],
+        [0.0, -34.0],
+        [34.0, 34.0],
+        [34.0, -34.0],
+        [-34.0, 34.0],
+        [-34.0, -34.0],
+        [68.0, 0.0],
+        [-68.0, 0.0],
+        [0.0, 68.0],
+        [0.0, -68.0],
+        [68.0, 34.0],
+        [68.0, -34.0],
+        [-68.0, 34.0],
+        [-68.0, -34.0],
+        [34.0, 68.0],
+        [34.0, -68.0],
+        [-34.0, 68.0],
+        [-34.0, -68.0],
+        [68.0, 68.0],
+        [68.0, -68.0],
+        [-68.0, 68.0],
+        [-68.0, -68.0],
+    ];
+    for s in spawns {
+        let base = s.origin;
+        if !s.floating {
+            let ground = g.trace(
+                s.origin,
+                vadd(s.origin, [0.0, 0.0, -1024.0]),
+                [-16.0, -16.0, -24.0],
+                [16.0, 16.0, 40.0]
+            );
+            if !ground.start_solid && ground.fraction < 1.0 {
+                base = ground.end;
+            }
+        }
+        for offset in offsets {
+            let origin = [base[0] + offset[0], base[1] + offset[1], base[2]];
+            let sweep = g.trace(
+                base,
+                origin,
+                [-16.0, -16.0, -24.0],
+                [16.0, 16.0, 40.0]
+            );
+            if !sweep.start_solid && sweep.fraction >= 1.0 &&
+               spawn_is_safe(g, id, origin, !s.floating) {
+                safe_offsets.push(#{ origin: origin, yaw: s.yaw });
+            }
+        }
+    }
+    if safe_offsets.len() > 0 {
+        let s = safe_offsets[g.rand(safe_offsets.len())];
+        g.spawn_at(id, s.origin, s.yaw);
+        g.set_noclip(id, false);
+        this.give_inventory(g, id);
+        return;
+    }
+
+    g.ghost(id);
+    g.clear_weapons(id);
     g.set_noclip(id, false);
-    this.give_inventory(g, id);
+    g.emit("spawn_failed", #{ player: id });
 }
 
 fn team_alive(g, team) {
@@ -297,13 +407,27 @@ fn on_player_joined(g, id) {
         g.ghost(id);
         g.clear_weapons(id);
         g.set_noclip(id, true);
+    } else if (g.team(id) == 0 || g.team(id) == 1) &&
+              this.cfg.team_limit > 0 &&
+              this.team_size(g, g.team(id)) - 1 >= this.cfg.team_limit {
+        let team_name = if g.team(id) == 0 { "Alpha" } else { "Beta" };
+        g.set_team(id, 2);
+        g.ghost(id);
+        g.clear_weapons(id);
+        g.set_noclip(id, true);
+        g.emit("announcement", #{ text: "Team " + team_name + " is FULL" });
     } else if this.match_state == "warmup" {
         this.spawn_player(g, id);
     } else if this.started && this.match_state == "countdown" {
         this.spawn_player(g, id);
     } else if this.match_state == "playing" {
-        g.ghost(id);
-        g.set_noclip(id, false);
+        if this.round_state == "pre" {
+            this.team_at_start = [this.team_size(g, 0), this.team_size(g, 1)];
+            this.spawn_player(g, id);
+        } else {
+            g.ghost(id);
+            g.set_noclip(id, false);
+        }
     } else if this.match_state == "postmatch" {
         g.ghost(id);
         g.set_noclip(id, false);
@@ -356,7 +480,15 @@ fn regive(g, id) {
 
 fn on_team_change(g, id, team) {
     if g.team(id) == team {
-        return;
+        return true;
+    }
+    if team == 0 || team == 1 {
+        let limit = this.cfg.team_limit;
+        if limit > 0 && this.team_size(g, team) >= limit {
+            let team_name = if team == 0 { "Alpha" } else { "Beta" };
+            g.emit("announcement", #{ text: "Team " + team_name + " is FULL" });
+            return false;
+        }
     }
     this.cancel_planting_departure(g, id);
     if this.bomb.carrier == id {
@@ -386,15 +518,22 @@ fn on_team_change(g, id, team) {
         } else if this.match_state == "countdown" && this.started {
             this.spawn_player(g, id);
         } else if this.match_state == "playing" {
-            g.ghost(id);
-            if this.round_state == "round" {
+            if this.round_state == "pre" {
+                g.ghost(id);
                 this.team_at_start = [this.team_size(g, 0), this.team_size(g, 1)];
-                this.check_elimination(g);
+                this.spawn_player(g, id);
+            } else {
+                g.ghost(id);
+                if this.round_state == "round" {
+                    this.team_at_start = [this.team_size(g, 0), this.team_size(g, 1)];
+                    this.check_elimination(g);
+                }
             }
         } else if this.match_state == "postmatch" {
             g.ghost(id);
         }
     }
+    true
 }
 
 fn on_command(g, id, name, args) {
@@ -412,16 +551,25 @@ fn on_command(g, id, name, args) {
             target = 0;
         } else if name == "joinbeta" || choice == "beta" {
             target = 1;
-        } else if choice == "spec" || choice == "spectate" || choice == "spectator" || name == "spec" || name == "spectate" {
+        } else if choice == "spec" || choice == "spectate" || choice == "spectator" || name == "spec" || name == "spectate" || name == "spectator" {
             target = 2;
         } else if choice == "any" || choice == "" {
             let alpha = this.team_size(g, 0);
             let beta = this.team_size(g, 1);
-            target = if beta < alpha { 1 } else { 0 };
+            let alpha_full = this.cfg.team_limit > 0 && alpha >= this.cfg.team_limit;
+            let beta_full = this.cfg.team_limit > 0 && beta >= this.cfg.team_limit;
+            if alpha_full && beta_full {
+                return false;
+            } else if alpha_full {
+                target = 1;
+            } else if beta_full {
+                target = 0;
+            } else {
+                target = if beta < alpha { 1 } else { 0 };
+            }
         }
         if target >= 0 {
-            this.on_team_change(g, id, target);
-            return true;
+            return this.on_team_change(g, id, target);
         }
         return false;
     }
@@ -507,6 +655,9 @@ fn on_command(g, id, name, args) {
     }
 
     if name == "primary" {
+        if this.cfg.instagib {
+            return false;
+        }
         let picks = args.split(" ");
         if picks.len() != 2 || picks[0] == picks[1] {
             return false;
@@ -523,6 +674,9 @@ fn on_command(g, id, name, args) {
     }
 
     if name == "secondary" {
+        if this.cfg.instagib {
+            return false;
+        }
         if !["pg", "rg", "mg", "gl", "gb"].contains(args) {
             return false;
         }
@@ -536,13 +690,17 @@ fn on_command(g, id, name, args) {
 }
 
 fn options_schema(g) {
+    let carrier = #{ id: "carrier", label: "Preferred Bomb Carrier", command: "carrier", kind: "toggle", count: 1,
+                     choices: [] };
+    if this.cfg.instagib {
+        return [carrier];
+    }
     [
         #{ id: "primary", label: "Primary Weapons", command: "primary", kind: "multi", count: 2,
            choices: [#{ value: "rl", label: "Rocket Launcher" }, #{ value: "lg", label: "Lasergun" }, #{ value: "eb", label: "Electrobolt" }] },
         #{ id: "secondary", label: "Secondary Weapon", command: "secondary", kind: "single", count: 1,
            choices: [#{ value: "pg", label: "Plasmagun" }, #{ value: "rg", label: "Riotgun" }, #{ value: "mg", label: "Machinegun" }, #{ value: "gl", label: "Grenadelauncher" }, #{ value: "gb", label: "Gunblade" }] },
-        #{ id: "carrier", label: "Preferred Bomb Carrier", command: "carrier", kind: "toggle", count: 1,
-           choices: [] },
+        carrier,
     ]
 }
 
@@ -556,6 +714,9 @@ fn option_values(g, id) {
         primary = load.primary[0] + " " + load.primary[1];
         secondary = load.secondary;
         carrier = if load.carrier { "on" } else { "off" };
+    }
+    if this.cfg.instagib {
+        return #{ carrier: carrier };
     }
     #{ primary: primary, secondary: secondary, carrier: carrier }
 }
@@ -589,8 +750,9 @@ fn on_damage(g, victim, attacker, amount, cause) {
     if g.is_spectator(victim) || !g.alive(victim) {
         return;
     }
+    let dmg = if this.cfg.instagib && cause == "weapon" { 9999.0 } else { amount };
     if this.match_state == "warmup" {
-        if g.apply_damage(victim, amount) {
+        if g.apply_damage(victim, dmg) {
             g.emit("killed", #{ victim: victim, attacker: attacker });
             this.spawn_player(g, victim);
         }
@@ -605,10 +767,10 @@ fn on_damage(g, victim, attacker, amount, cause) {
     if attacker >= 0 && attacker != victim && g.alive(attacker)
         && g.team(attacker) == g.team(victim)
         && this.round_state == "round" && this.spawn_protected(g) {
-        this.punish(g, attacker, amount);
+        this.punish(g, attacker, dmg);
         return;
     }
-    if g.apply_damage(victim, amount) {
+    if g.apply_damage(victim, dmg) {
         this.after_death(g, victim, attacker);
     }
 }

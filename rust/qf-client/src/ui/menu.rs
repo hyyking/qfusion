@@ -49,6 +49,10 @@ pub enum MenuKey {
     Up,
     /// Move to the next item, wrapping at the menu boundary.
     Down,
+    /// Decrease the selected slider value.
+    Left,
+    /// Increase the selected slider value.
+    Right,
     /// Activate the selected item.
     Activate,
     /// Use the menu's configured back action.
@@ -102,6 +106,19 @@ impl Bounds {
 const PIXEL: f32 = 3.0;
 const PAD: f32 = 4.0;
 const MIN_CHARS: usize = 16;
+const SLIDER_WIDTH: f32 = 100.0;
+const SLIDER_STEP_PERCENT: f32 = 5.0;
+
+fn slider_bounds(row: &Bounds, label: &str, screen: &Screen) -> Bounds {
+    let pad = PAD * screen.scale;
+    let label_width = text_size(label.chars().count(), PIXEL * screen.scale)[0];
+    Bounds {
+        x: row.x + pad + label_width + pad * 2.0,
+        y: row.y,
+        w: SLIDER_WIDTH * screen.scale,
+        h: row.h,
+    }
+}
 
 fn options_item() -> MenuItem {
     MenuItem {
@@ -112,13 +129,14 @@ fn options_item() -> MenuItem {
 
 /// Immediate-mode menu state and renderer.
 ///
-/// A menu owns only title/items/open/selection state.  It translates pointer and keyboard input
-/// to cloned [`UiAction`] commands and has no access to the simulation or window.
+/// A menu owns its title, items, selection, and slider-drag state. It translates pointer and
+/// keyboard input to [`UiAction`] commands and has no access to the simulation or window.
 pub struct Menu {
     open: bool,
     title: String,
     items: Vec<MenuItem>,
     selected: usize,
+    dragging_slider: Option<usize>,
     /// Command produced by Escape/back navigation.
     pub back_action: UiAction,
 }
@@ -131,6 +149,7 @@ impl Menu {
             title: title.to_owned(),
             items,
             selected: 0,
+            dragging_slider: None,
             back_action: UiAction::ResumeGame,
         }
     }
@@ -145,8 +164,8 @@ impl Menu {
     ///
     /// Bomb titles include the recognized match phase; custom gametypes use their server name.
     /// Spectators receive Join and Spectate rows, and either role receives an options row only
-    /// when the server declared a non-empty schema. HUD settings, the legacy layout editor, and
-    /// Quit are appended.
+    /// when the server declared a non-empty schema. Sound settings, HUD settings, the legacy
+    /// layout editor, and Quit are appended.
     pub fn in_game(ctx: &LobbyMenuContext) -> Self {
         let title = match &ctx.gametype {
             GametypeKind::Bomb => {
@@ -204,6 +223,10 @@ impl Menu {
             });
         }
         items.push(MenuItem {
+            label: "SOUND SETTINGS".into(),
+            action: UiAction::OpenSoundSettings,
+        });
+        items.push(MenuItem {
             label: "HUD SETTINGS".into(),
             action: UiAction::OpenHudSettings,
         });
@@ -220,7 +243,7 @@ impl Menu {
 
     /// Build the generic pause menu.
     ///
-    /// It contains Resume, HUD Settings, Legacy Layout, and Quit.
+    /// It contains Resume, Sound Settings, HUD Settings, Legacy Layout, and Quit.
     pub fn pause() -> Self {
         Self::new(
             "MENU",
@@ -228,6 +251,10 @@ impl Menu {
                 MenuItem {
                     label: "RESUME".into(),
                     action: UiAction::ResumeGame,
+                },
+                MenuItem {
+                    label: "SOUND SETTINGS".into(),
+                    action: UiAction::OpenSoundSettings,
                 },
                 MenuItem {
                     label: "HUD SETTINGS".into(),
@@ -243,6 +270,30 @@ impl Menu {
                 },
             ],
         )
+    }
+
+    /// Build the sound settings menu with a master-volume slider.
+    pub fn sound_settings(volume: f32) -> Self {
+        let volume = if volume.is_finite() {
+            volume.clamp(0.0, 1.0)
+        } else {
+            tracing::warn!(volume, "invalid master volume for sound settings");
+            qf_audio::system::DEFAULT_MASTER_VOLUME
+        };
+        Self::new(
+            "SOUND SETTINGS",
+            vec![
+                MenuItem {
+                    label: "VOLUME".into(),
+                    action: UiAction::SetMasterVolume(volume),
+                },
+                MenuItem {
+                    label: "BACK".into(),
+                    action: UiAction::BackToPause,
+                },
+            ],
+        )
+        .set_back_action(UiAction::BackToPause)
     }
 
     /// Build the HUD settings menu from layout toggles and available preset names.
@@ -384,11 +435,13 @@ impl Menu {
     pub fn open(&mut self) {
         self.open = true;
         self.selected = 0;
+        self.dragging_slider = None;
     }
 
     /// Close the menu without changing its title/items/selection.
     pub fn close(&mut self) {
         self.open = false;
+        self.dragging_slider = None;
     }
 
     /// Close an open menu or open a closed menu.
@@ -419,6 +472,20 @@ impl Menu {
         &self.items
     }
 
+    /// Update any displayed master-volume slider without emitting an action.
+    pub(crate) fn set_master_volume(&mut self, volume: f32) {
+        for item in &mut self.items {
+            if let UiAction::SetMasterVolume(current) = &mut item.action {
+                *current = volume;
+            }
+        }
+    }
+
+    /// Return whether a slider is currently capturing a pointer drag.
+    pub fn is_dragging_slider(&self) -> bool {
+        self.dragging_slider.is_some()
+    }
+
     /// Calculate panel and item bounds in the supplied screen-pixel coordinate system.
     ///
     /// Layout width/height scale with [`qf_render::canvas::Screen::scale`]; the panel is centered in the screen.
@@ -435,7 +502,18 @@ impl Menu {
             .unwrap_or(MIN_CHARS);
         let text = text_size(chars, pixel);
         let row = text[1] + pad * 2.0;
-        let width = text[0] + pad * 4.0;
+        let slider_width = self
+            .items
+            .iter()
+            .filter(|item| matches!(item.action, UiAction::SetMasterVolume(_)))
+            .map(|item| {
+                text_size(item.label.chars().count(), pixel)[0]
+                    + SLIDER_WIDTH * screen.scale
+                    + text_size(4, pixel)[0]
+                    + pad * 8.0
+            })
+            .fold(0.0_f32, f32::max);
+        let width = (text[0] + pad * 4.0).max(slider_width);
         let height = row * (self.items.len() as f32 + 1.0) + pad * 2.0;
         let panel = Bounds {
             x: (screen.width - width) * 0.5,
@@ -456,7 +534,7 @@ impl Menu {
 
     /// Selects the item under the cursor, if any.
     pub fn hover(&mut self, screen: &Screen, cursor: [f32; 2]) {
-        if !self.open {
+        if !self.open || self.is_dragging_slider() {
             return;
         }
         let (_, items) = self.layout(screen);
@@ -465,7 +543,9 @@ impl Menu {
         }
     }
 
-    /// Activates the item under the cursor; clicks elsewhere do nothing.
+    /// Activate a button or start a slider drag under the cursor.
+    ///
+    /// Clicking a slider outside its track only selects the row.
     pub fn click(&mut self, screen: &Screen, cursor: [f32; 2]) -> Option<UiAction> {
         if !self.open {
             return None;
@@ -473,10 +553,48 @@ impl Menu {
         let (_, items) = self.layout(screen);
         let i = items.iter().position(|b| b.contains(cursor))?;
         self.selected = i;
+        if matches!(self.items[i].action, UiAction::SetMasterVolume(_)) {
+            let track = slider_bounds(&items[i], &self.items[i].label, screen);
+            let half_thumb = 4.0 * screen.scale;
+            if cursor[0] < track.x - half_thumb || cursor[0] > track.x + track.w + half_thumb {
+                return None;
+            }
+            self.dragging_slider = Some(i);
+            return self.slider_at(i, &track, cursor[0]);
+        }
         Some(self.items[i].action.clone())
     }
 
-    /// Apply menu-key navigation and return an action only for activation/back.
+    /// Update a captured slider drag, clamping positions beyond either end of the track.
+    pub fn drag(&mut self, screen: &Screen, cursor: [f32; 2]) -> Option<UiAction> {
+        let i = self.dragging_slider?;
+        let (_, items) = self.layout(screen);
+        let track = slider_bounds(items.get(i)?, &self.items[i].label, screen);
+        self.slider_at(i, &track, cursor[0])
+    }
+
+    /// Release any captured slider drag.
+    pub fn pointer_up(&mut self) {
+        self.dragging_slider = None;
+    }
+
+    fn slider_at(&mut self, index: usize, track: &Bounds, x: f32) -> Option<UiAction> {
+        let percent = ((x - track.x) / track.w * 100.0).round().clamp(0.0, 100.0);
+        self.update_slider(index, percent / 100.0)
+    }
+
+    fn update_slider(&mut self, index: usize, volume: f32) -> Option<UiAction> {
+        let UiAction::SetMasterVolume(current) = &mut self.items[index].action else {
+            return None;
+        };
+        if *current == volume {
+            return None;
+        }
+        *current = volume;
+        Some(UiAction::SetMasterVolume(volume))
+    }
+
+    /// Apply menu-key navigation, slider adjustment, activation, or back.
     ///
     /// Up and Down wrap through the item list.  This method does nothing and returns `None`
     /// when the menu is closed or has no items.
@@ -488,7 +606,26 @@ impl Menu {
         match key {
             MenuKey::Up => self.selected = (self.selected + count - 1) % count,
             MenuKey::Down => self.selected = (self.selected + 1) % count,
-            MenuKey::Activate => return Some(self.items[self.selected].action.clone()),
+            MenuKey::Left | MenuKey::Right => {
+                if let UiAction::SetMasterVolume(volume) = self.items[self.selected].action {
+                    let step = if key == MenuKey::Left {
+                        -SLIDER_STEP_PERCENT
+                    } else {
+                        SLIDER_STEP_PERCENT
+                    };
+                    let percent = (volume * 100.0).round();
+                    return self
+                        .update_slider(self.selected, (percent + step).clamp(0.0, 100.0) / 100.0);
+                }
+            }
+            MenuKey::Activate => {
+                if !matches!(
+                    self.items[self.selected].action,
+                    UiAction::SetMasterVolume(_)
+                ) {
+                    return Some(self.items[self.selected].action.clone());
+                }
+            }
             MenuKey::Back => return Some(self.back_action.clone()),
         }
         None
@@ -533,6 +670,48 @@ impl Menu {
             } else {
                 [0.75, 0.75, 0.75, 1.0]
             };
+            if let UiAction::SetMasterVolume(volume) = &item.action {
+                let track = slider_bounds(bounds, &item.label, screen);
+                let center_y = bounds.y + bounds.h * 0.5;
+                canvas.shadowed_text(
+                    &item.label,
+                    [bounds.x + pad, center_y - label[1] * 0.5],
+                    pixel,
+                    color,
+                );
+                let bar = Bounds {
+                    x: track.x,
+                    y: center_y - 2.0 * screen.scale,
+                    w: track.w,
+                    h: 4.0 * screen.scale,
+                };
+                canvas.rects.push(bar.rect([0.3, 0.3, 0.35, 1.0]));
+                if *volume > 0.0 {
+                    canvas.rects.push(
+                        Bounds {
+                            w: bar.w * volume,
+                            ..bar
+                        }
+                        .rect([1.0, 0.8, 0.2, 1.0]),
+                    );
+                }
+                canvas.rects.push(
+                    Bounds {
+                        x: bar.x + bar.w * volume - 4.0 * screen.scale,
+                        y: center_y - 6.0 * screen.scale,
+                        w: 8.0 * screen.scale,
+                        h: 12.0 * screen.scale,
+                    }
+                    .rect([1.0, 1.0, 1.0, 1.0]),
+                );
+                canvas.shadowed_text(
+                    &format!("{}%", (volume * 100.0).round() as u32),
+                    [track.x + track.w + pad * 2.0, center_y - label[1] * 0.5],
+                    pixel,
+                    color,
+                );
+                continue;
+            }
             canvas.shadowed_text(
                 &item.label,
                 [
@@ -625,6 +804,7 @@ mod tests {
                 "JOIN",
                 "SPECTATE",
                 "OPTIONS",
+                "SOUND SETTINGS",
                 "HUD SETTINGS",
                 "LEGACY LAYOUT",
                 "QUIT"
@@ -714,11 +894,16 @@ mod tests {
     fn keys_wrap_and_activate() {
         let mut menu = open_menu();
         assert_eq!(menu.key(MenuKey::Up), None);
-        assert_eq!(menu.selected(), 3);
+        assert_eq!(menu.selected(), 4);
         assert_eq!(menu.key(MenuKey::Activate), Some(UiAction::Quit));
         menu.key(MenuKey::Down);
         assert_eq!(menu.selected(), 0);
         assert_eq!(menu.key(MenuKey::Activate), Some(UiAction::ResumeGame));
+        menu.key(MenuKey::Down);
+        assert_eq!(
+            menu.key(MenuKey::Activate),
+            Some(UiAction::OpenSoundSettings)
+        );
         assert_eq!(menu.key(MenuKey::Back), Some(UiAction::ResumeGame));
     }
 
@@ -728,7 +913,7 @@ mod tests {
         let (panel, items) = menu.layout(&SCREEN);
         assert!((panel.x + panel.w * 0.5 - 500.0).abs() < 0.01);
         assert!((panel.y + panel.h * 0.5 - 300.0).abs() < 0.01);
-        assert_eq!(items.len(), 4);
+        assert_eq!(items.len(), 5);
         for b in &items {
             assert!(panel.contains([b.x, b.y]));
             assert!(panel.contains([b.x + b.w - 1.0, b.y + b.h - 1.0]));
@@ -770,6 +955,111 @@ mod tests {
         for r in &canvas.rects {
             assert!(r.x >= 0.0 && r.y >= 0.0);
             assert!(r.x + r.w <= SCREEN.width + 0.01 && r.y + r.h <= SCREEN.height + 0.01);
+        }
+    }
+
+    #[test]
+    fn volume_slider_click_drag_and_release_cover_the_full_range() {
+        let mut menu = Menu::sound_settings(0.8);
+        menu.open();
+        let (_, rows) = menu.layout(&SCREEN);
+        let track = slider_bounds(&rows[0], "VOLUME", &SCREEN);
+        let y = rows[0].y + rows[0].h * 0.5;
+
+        assert_eq!(menu.click(&SCREEN, [rows[0].x + 1.0, y]), None);
+        assert!(!menu.is_dragging_slider());
+        assert_eq!(
+            menu.click(&SCREEN, [track.x, y]),
+            Some(UiAction::SetMasterVolume(0.0))
+        );
+        assert!(menu.is_dragging_slider());
+        assert_eq!(
+            menu.drag(&SCREEN, [track.x + track.w * 0.5, y + 100.0]),
+            Some(UiAction::SetMasterVolume(0.5))
+        );
+        menu.hover(&SCREEN, [rows[1].x + 1.0, rows[1].y + 1.0]);
+        assert_eq!(menu.selected(), 0);
+        assert_eq!(
+            menu.drag(&SCREEN, [track.x + track.w + 100.0, y]),
+            Some(UiAction::SetMasterVolume(1.0))
+        );
+        assert_eq!(
+            menu.drag(&SCREEN, [track.x - 100.0, y]),
+            Some(UiAction::SetMasterVolume(0.0))
+        );
+        menu.pointer_up();
+        assert_eq!(menu.drag(&SCREEN, [track.x, y]), None);
+        assert_eq!(
+            menu.click(&SCREEN, [track.x + track.w, y]),
+            Some(UiAction::SetMasterVolume(1.0))
+        );
+        assert!(menu.is_dragging_slider());
+        menu.close();
+        assert!(!menu.is_dragging_slider());
+    }
+
+    #[test]
+    fn volume_slider_keyboard_adjusts_and_clamps_without_activating() {
+        let mut menu = Menu::sound_settings(0.8);
+        menu.open();
+        assert_eq!(menu.key(MenuKey::Activate), None);
+        assert_eq!(
+            menu.key(MenuKey::Left),
+            Some(UiAction::SetMasterVolume(0.75))
+        );
+        assert_eq!(
+            menu.key(MenuKey::Right),
+            Some(UiAction::SetMasterVolume(0.8))
+        );
+        menu.set_master_volume(0.01);
+        assert_eq!(
+            menu.key(MenuKey::Left),
+            Some(UiAction::SetMasterVolume(0.0))
+        );
+        assert_eq!(menu.key(MenuKey::Left), None);
+        menu.set_master_volume(0.99);
+        assert_eq!(
+            menu.key(MenuKey::Right),
+            Some(UiAction::SetMasterVolume(1.0))
+        );
+        assert_eq!(menu.key(MenuKey::Right), None);
+        menu.set_selected(1);
+        assert_eq!(menu.key(MenuKey::Right), None);
+        assert_eq!(menu.key(MenuKey::Activate), Some(UiAction::BackToPause));
+    }
+
+    #[test]
+    fn volume_slider_draws_a_changing_track_at_each_scale() {
+        for scale in [1.0, 2.0] {
+            let screen = Screen { scale, ..SCREEN };
+            let mut muted = Menu::sound_settings(0.0);
+            let mut full = Menu::sound_settings(1.0);
+            muted.open();
+            full.open();
+            let (panel, rows) = muted.layout(&screen);
+            let track = slider_bounds(&rows[0], "VOLUME", &screen);
+            assert!(panel.contains([track.x, track.y]));
+            assert!(panel.contains([track.x + track.w, track.y + track.h - 1.0]));
+            let point = [track.x + track.w * 0.5, track.y + track.h * 0.5];
+            let color_at = |canvas: &Canvas| {
+                canvas
+                    .rects
+                    .iter()
+                    .rev()
+                    .find(|rect| {
+                        point[0] >= rect.x
+                            && point[0] < rect.x + rect.w
+                            && point[1] >= rect.y
+                            && point[1] < rect.y + rect.h
+                    })
+                    .unwrap()
+                    .color
+            };
+            let mut muted_canvas = Canvas::default();
+            let mut full_canvas = Canvas::default();
+            muted.draw(&screen, None, &mut muted_canvas);
+            full.draw(&screen, None, &mut full_canvas);
+            assert_ne!(color_at(&muted_canvas), color_at(&full_canvas));
         }
     }
 }

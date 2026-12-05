@@ -1,6 +1,6 @@
 //! Unreliable user-command batch wire message.
 //!
-//! Version 2 encodes each command in declaration order. The batch is prefixed
+//! Version 4 encodes each command in declaration order. The batch is prefixed
 //! by a big-endian `u16` count and is limited to one through four commands.
 //! Encoding writes into caller-owned storage without allocating.
 use crate::codec::{WireReader, WireWriter};

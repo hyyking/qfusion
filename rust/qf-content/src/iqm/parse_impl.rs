@@ -342,7 +342,7 @@ pub(super) fn parse(data: &[u8]) -> Result<IqmModel, IqmError> {
         for (index, value) in rotate.iter_mut().enumerate() {
             *value = reader.f32(offset + 20 + index * 4, "joint rotate")?;
         }
-        let Some(rotate) = normalize_quaternion(rotate) else {
+        let Some(rotate) = normalize_quaternion_preserving_sign(rotate) else {
             return Err(IqmError::BadFloat("joint rotate"));
         };
         let mut scale = [0.0f32; 3];

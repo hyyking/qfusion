@@ -299,6 +299,43 @@ fn tick(g) {
 fn hud(g, id) { #{ gametype: "freeplay", can_shoot: false } }
 "#;
 
+#[test]
+fn uncapped_custom_join_commands_reach_the_gametype_unchanged() {
+    let script = r#"
+        fn spawn_filter() { #{ mode_tag: "custom-join", team_based: false, spawn_pickups: false, max_players_in_team: 0 } }
+        fn init(g) { }
+        fn tick(g) { }
+        fn on_player_joined(g, id) { g.spawn_at(id, [0.0, 0.0, 24.0], 0.0); }
+        fn on_command(g, id, name, args) {
+            if name == "join" {
+                g.emit("announcement", #{ text: args });
+                return true;
+            }
+            false
+        }
+    "#;
+    let models = world_models(false);
+    let mut h = Harness::new(test_match(
+        script,
+        &simple_map(),
+        &models,
+        common::SyntheticWorld::default(),
+        0x55,
+    ));
+    h.add_human(0, "custom", Team::Alpha);
+    h.tick();
+    h.command(0, "join", "custom-choice");
+    h.command(0, "join", "alpha");
+    h.tick();
+    let announcements: Vec<_> = h
+        .events
+        .iter()
+        .filter_map(common::announcement_text)
+        .collect();
+    assert!(announcements.contains(&"custom-choice"));
+    assert!(announcements.contains(&"alpha"));
+}
+
 struct FireProbeBot {
     observations: Arc<Mutex<Vec<bool>>>,
 }
@@ -546,6 +583,99 @@ fn movement_lock_uses_reversible_per_slot_stats_without_teleporting() {
     assert_eq!(late_restored.pmove.stats.max_speed, 320);
     assert!(late_restored.pmove.stats.jump_speed > 0);
     assert!(late_restored.pmove.stats.dash_speed > 0);
+}
+
+#[test]
+fn movement_unlock_does_not_restore_expired_hit_reactions() {
+    let script = r#"
+        fn spawn_filter() { #{ mode_tag: "hit-lock", team_based: true, spawn_pickups: false, max_players_in_team: 0 } }
+        fn init(g) { g.set_movement_locked(false); }
+        fn tick(g) { }
+        fn on_player_joined(g, id) {
+            g.spawn_at(id, [id * 128.0, 0.0, 24.0], 0.0);
+            g.set_health(id, 500.0);
+            g.set_armor(id, 0.0);
+            g.give_weapon(id, "eb", 10);
+            g.select_weapon(id, "eb");
+        }
+        fn on_command(g, id, name, args) {
+            if name == "lock" { g.set_movement_locked(true); return true; }
+            if name == "unlock" { g.set_movement_locked(false); return true; }
+            false
+        }
+        fn on_damage(g, victim, attacker, amount, cause) { g.apply_damage(victim, amount); }
+        fn hud(g, id) { #{ gametype: "freeplay", can_shoot: true } }
+    "#;
+    let models = world_models(false);
+    let mut h = Harness::new(test_match(
+        script,
+        &simple_map(),
+        &models,
+        common::SyntheticWorld::default(),
+        0x54,
+    ));
+    h.add_human(0, "shooter", Team::Alpha);
+    h.add_human(1, "target", Team::Beta);
+    h.tick();
+    h.ticks(20);
+    h.tick_with(&[(
+        0,
+        walk(0.0, 0.0),
+        PlayerInput {
+            fire: true,
+            ..PlayerInput::default()
+        },
+    )]);
+    h.run_until(10, |h| h.local(1).pmove.stats.stun > 0);
+    assert!(h.local(1).pmove.stats.knockback > 0);
+
+    h.command(0, "lock", "");
+    h.tick();
+    h.ticks(300);
+    assert_eq!(h.local(1).pmove.stats.stun, 0);
+    assert_eq!(h.local(1).pmove.stats.knockback, 0);
+
+    h.command(0, "unlock", "");
+    h.tick();
+    assert_eq!(h.local(1).pmove.stats.stun, 0);
+    assert_eq!(h.local(1).pmove.stats.knockback, 0);
+}
+
+#[test]
+fn freeplay_suicide_respawn_clears_weapon_reaction_timers() {
+    let models = world_models(false);
+    let mut h = Harness::new(test_match(
+        FREEPLAY_SCRIPT,
+        &simple_map(),
+        &models,
+        common::SyntheticWorld::default(),
+        0x56,
+    ));
+    h.add_human(0, "shooter", Team::Alpha);
+    h.add_human(1, "target", Team::Beta);
+    h.tick();
+    for tick in 0..80 {
+        h.tick_with(&[(
+            0,
+            walk(0.0, 0.0),
+            PlayerInput {
+                select: (tick == 0).then_some(WeaponId::Electrobolt),
+                fire: true,
+                ..PlayerInput::default()
+            },
+        )]);
+        if h.local(1).pmove.stats.stun > 0 {
+            break;
+        }
+    }
+    assert!(h.local(1).pmove.stats.stun > 0);
+    assert!(h.local(1).pmove.stats.knockback > 0);
+
+    h.command(1, "suicide", "");
+    h.tick();
+    assert!(h.local(1).alive);
+    assert_eq!(h.local(1).pmove.stats.stun, 0);
+    assert_eq!(h.local(1).pmove.stats.knockback, 0);
 }
 
 const CARRIED_BOMB_HUD_SCRIPT: &str = r#"

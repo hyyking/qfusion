@@ -297,6 +297,9 @@ impl SessionActiveView {
                 is_carrier: player.is_carrier,
                 firing_laser: player.firing_laser,
                 teleport_seq: player.teleport_seq,
+                held_weapon: player.held_weapon,
+                weapon_phase: player.weapon_phase,
+                crouch: player.crouch,
                 velocity: player.velocity,
                 health: player.health,
                 armor: player.armor,
@@ -744,6 +747,10 @@ impl PendingOutput {
             .append(&mut next.events.attributed_movement);
         self.output
             .events
+            .animation_events
+            .append(&mut next.events.animation_events);
+        self.output
+            .events
             .visibility
             .append(&mut next.events.visibility);
         self.output
@@ -786,6 +793,7 @@ fn output_event_count(output: &SessionStepOutput) -> usize {
         + output.events.weapons.len()
         + output.events.movement.len()
         + output.events.attributed_movement.len()
+        + output.events.animation_events.len()
         + output.events.visibility.len()
         + output.events.pickup_events.len()
         + output.events.pickup_sounds.len()
@@ -807,6 +815,7 @@ fn non_coalescible_event_count(output: &SessionStepOutput) -> usize {
     output_event_count(output)
         .saturating_sub(output.events.movement.len())
         .saturating_sub(output.events.attributed_movement.len())
+        .saturating_sub(output.events.animation_events.len())
         .saturating_sub(
             output
                 .events
@@ -849,6 +858,10 @@ fn trim_pending_output(output: &mut SessionStepOutput) {
         &mut output.events.attributed_movement,
         MAX_PENDING_MOVEMENT_EVENTS,
     );
+    trim_oldest(
+        &mut output.events.animation_events,
+        MAX_PENDING_MOVEMENT_EVENTS,
+    );
     trim_oldest_weapon_echoes(output, MAX_PENDING_COSMETIC_WEAPON_ECHOES);
 
     let excess = output_event_count(output).saturating_sub(MAX_PENDING_PRESENTATION_EVENTS);
@@ -873,6 +886,13 @@ fn trim_pending_output(output: &mut SessionStepOutput) {
             let drop_attributed = remaining.min(output.events.attributed_movement.len());
             let keep_attributed = output.events.attributed_movement.len() - drop_attributed;
             trim_oldest(&mut output.events.attributed_movement, keep_attributed);
+            let remaining = remaining - drop_attributed;
+            if remaining > 0 {
+                let drop_animation = remaining.min(output.events.animation_events.len());
+                let keep_animation =
+                    output.events.animation_events.len() - drop_animation;
+                trim_oldest(&mut output.events.animation_events, keep_animation);
+            }
         }
     }
 }
@@ -1362,6 +1382,7 @@ mod tests {
                 attributed_movement: (0..paused_ticks)
                     .map(|parameter| crate::session::AttributedMovementEvent {
                         actor: 1,
+                        server_tick: 0,
                         kind: qf_sim::movement::pmove::PredictedEvent {
                             event: qf_sim::movement::pmove::PmEvent::Jump,
                             parameter: parameter as i32,

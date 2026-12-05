@@ -249,29 +249,10 @@ impl ClientPrediction {
             }
         }
 
-        if teleport {
-            match &mut self.movement {
-                PredictionMovement::Walk(player) => {
-                    player.view_angles = authoritative_view;
-                    player.state.view_angles = snap.pmove.view_angles;
-                    player.state.delta_angles = snap.pmove.delta_angles;
-                }
-                PredictionMovement::Noclip(player) => player.view_angles = authoritative_view,
-                PredictionMovement::NonPredicted(player) => {
-                    player.view_angles = authoritative_view;
-                    player.state.view_angles = snap.pmove.view_angles;
-                    player.state.delta_angles = snap.pmove.delta_angles;
-                }
-            }
-        }
-
         if replay_allowed {
             let replay_commands: Vec<_> = self.history.iter().cloned().collect();
             for mut replay in replay_commands {
                 sanitize_walk_for_prediction(&mut replay.walk, snap.movement_locked);
-                if teleport {
-                    replay.walk.view_angles = replay_view_baseline(snap);
-                }
                 match &mut self.movement {
                     PredictionMovement::Walk(player) => {
                         player.events.clear();
@@ -295,22 +276,6 @@ impl ClientPrediction {
                     }
                 }
                 self.advance_inventory(replay.weapon);
-            }
-        }
-
-        if teleport {
-            match &mut self.movement {
-                PredictionMovement::Walk(player) => {
-                    player.view_angles = authoritative_view;
-                    player.state.view_angles = snap.pmove.view_angles;
-                    player.state.delta_angles = snap.pmove.delta_angles;
-                }
-                PredictionMovement::Noclip(player) => player.view_angles = authoritative_view,
-                PredictionMovement::NonPredicted(player) => {
-                    player.view_angles = authoritative_view;
-                    player.state.view_angles = snap.pmove.view_angles;
-                    player.state.delta_angles = snap.pmove.delta_angles;
-                }
             }
         }
 
@@ -413,6 +378,24 @@ impl ClientPrediction {
                 eye[2] += player.state.view_height;
                 (eye.to_array(), player.view_angles.to_array())
             }
+        }
+    }
+
+    /// Returns the raw view angles currently represented by the authoritative delta baseline.
+    pub fn usercmd_view(&self) -> ViewAngles {
+        match &self.movement {
+            PredictionMovement::Walk(player) => usercmd_view_from_state(&player.state),
+            PredictionMovement::Noclip(player) => player.view_angles,
+            PredictionMovement::NonPredicted(player) => player.view_angles,
+        }
+    }
+
+    /// Reports whether the current movement state has a server-owned view-angle delta.
+    pub fn view_delta_active(&self) -> bool {
+        match &self.movement {
+            PredictionMovement::Walk(player) => player.state.delta_angles != [0; 3],
+            PredictionMovement::Noclip(_) => false,
+            PredictionMovement::NonPredicted(player) => player.state.delta_angles != [0; 3],
         }
     }
 
@@ -636,19 +619,17 @@ impl ClientPrediction {
     }
 }
 
-fn replay_view_baseline(snap: &LocalPlayerSnap) -> ViewAngles {
-    let authority_entity = snap.pmove.view_angles.to_array();
-    let mut replay_entity = [0.0; 3];
-    for index in 0..3 {
-        let authority_short = angle_to_short(authority_entity[index]) as i16;
-        let replay_short = authority_short.wrapping_sub(snap.pmove.delta_angles[index]);
-        replay_entity[index] = short_to_angle(replay_short);
-    }
-    Angles::from_array(replay_entity).to_view()
-}
-
 fn snapshot_view(snap: &LocalPlayerSnap) -> ViewAngles {
     Angles::from_array(snap.pmove.view_angles.to_array()).to_view()
+}
+
+fn usercmd_view_from_state(state: &PmoveState) -> ViewAngles {
+    let entity = state.view_angles.to_array();
+    let raw = std::array::from_fn(|index| {
+        let view = angle_to_short(entity[index]) as i16;
+        short_to_angle(view.wrapping_sub(state.delta_angles[index]))
+    });
+    Angles::from_array(raw).to_view()
 }
 
 fn sanitize_walk_for_prediction(walk: &mut WalkCommand, movement_locked: bool) {
@@ -1678,6 +1659,8 @@ mod tests {
         let result = client.reconcile(&world, &authority, 0, role).unwrap();
         assert!(!result.view_rewritten);
         assert_eq!(client.view().1, snapshot_view(&authority).to_array());
+        assert_eq!(client.usercmd_view(), ViewAngles::new(0.0, 90.0, 0.0));
+        assert!(!client.view_delta_active());
 
         let fresh_mouse = ViewAngles::new(5.0, 45.0, 0.0);
         client
@@ -1696,10 +1679,9 @@ mod tests {
     }
 
     #[test]
-    fn teleport_adopts_authoritative_view_and_rewrites_replay() {
+    fn teleport_replays_raw_usercmd_angles_with_authoritative_delta() {
         let world = OpenWorld;
-        let mut initial = snap(Vec3::ZERO);
-        initial.pmove.view_angles = Vec3::new(-10.0, 0.0, 0.0);
+        let initial = snap(Vec3::ZERO);
         let mut client = ClientPrediction::new(
             &initial,
             RoleState::Playing {
@@ -1713,7 +1695,19 @@ mod tests {
                 cmd(
                     1,
                     WalkCommand {
-                        view_angles: ViewAngles::new(10.0, 90.0, 0.0),
+                        view_angles: ViewAngles::ZERO,
+                        ..WalkCommand::default()
+                    },
+                ),
+            )
+            .unwrap();
+        client
+            .predict(
+                &world,
+                cmd(
+                    2,
+                    WalkCommand {
+                        view_angles: ViewAngles::new(0.0, 5.0, 0.0),
                         ..WalkCommand::default()
                     },
                 ),
@@ -1722,8 +1716,8 @@ mod tests {
 
         let mut authority = initial;
         authority.pmove.origin = Vec3::new(100.0, 0.0, 100.0);
-        authority.pmove.view_angles = Vec3::new(20.0, 0.0, 0.0);
-        authority.pmove.delta_angles = [123, -456, 789];
+        authority.pmove.view_angles = Vec3::new(0.0, 90.0, 0.0);
+        authority.pmove.delta_angles = [0, 16384, 0];
         authority.teleport_seq = 1;
 
         let result = client
@@ -1738,11 +1732,28 @@ mod tests {
             )
             .unwrap();
         assert!(result.view_rewritten);
-        assert_eq!(client.view().1, ViewAngles::new(-20.0, 0.0, 0.0).to_array());
+        assert!((client.view().1[1] - 95.0).abs() < 0.01);
+        assert!((client.usercmd_view().yaw - 5.0).abs() < 0.01);
+        assert!(client.view_delta_active());
         assert_eq!(
             client.walk_state().unwrap().delta_angles,
             authority.pmove.delta_angles
         );
+
+        client
+            .predict(
+                &world,
+                cmd(
+                    3,
+                    WalkCommand {
+                        view_angles: ViewAngles::new(0.0, 10.0, 0.0),
+                        ..WalkCommand::default()
+                    },
+                ),
+            )
+            .unwrap();
+        assert!((client.view().1[1] - 100.0).abs() < 0.01);
+        assert!((client.usercmd_view().yaw - 10.0).abs() < 0.01);
     }
 
     #[test]

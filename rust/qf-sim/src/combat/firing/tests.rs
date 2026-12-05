@@ -243,6 +243,8 @@ fn splash_preserves_distance_falloff_los_self_ratio_and_knockback() {
     .unwrap();
     assert!(effect.damage > 0.0 && effect.damage < RocketLauncher.def().damage);
     assert_eq!(effect.knockback, 35.0);
+    let expected_stun = 1.0 + (RocketLauncher.def().stun - 1.0) * 0.26_f32.sqrt();
+    assert!((effect.stun - expected_stun).abs() < 0.01);
     assert!(effect.push_direction.x > 0.0);
     assert_eq!(
         knockback_delta(Vec3::ZERO, Vec3::X, 1000.0),

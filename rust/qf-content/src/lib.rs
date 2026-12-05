@@ -68,5 +68,7 @@ pub mod sha256;
 pub mod shader;
 /// Legacy `.skin` mesh/material parsing.
 pub mod skin;
+/// Qfusion player animation script parsing and animation-state sampling.
+pub mod player_animation;
 /// Virtual filesystem over PK3 archives and loose directories.
 pub mod vfs;

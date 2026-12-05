@@ -6,10 +6,10 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 pub const PROTOCOL_MAGIC: [u8; 4] = *b"QFNP";
-/// Canonical QF network protocol version. Version 3 adds attributed movement and trigger events,
-/// directed actual-damage feedback, and recipient-specific hit confirmation. Older wire layouts
-/// are intentionally rejected rather than being misread as the new event contract.
-pub const PROTOCOL_VERSION: u8 = 3;
+/// Canonical QF network protocol version. Version 4 adds visual-only held-weapon and crouch
+/// state to authorized roster poses. Older wire layouts are intentionally rejected rather than
+/// being misread as the new snapshot contract.
+pub const PROTOCOL_VERSION: u8 = 4;
 pub const HEADER_LEN: usize = 28;
 pub const MAX_DATAGRAM: usize = 1200;
 pub const MAX_PAYLOAD: usize = MAX_DATAGRAM - HEADER_LEN;

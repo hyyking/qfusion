@@ -137,6 +137,7 @@ pub(super) fn install(world: &mut World) {
     world.init_resource::<players::SlotIndex>();
     world.init_resource::<players::HasNoclipPlayers>();
     world.init_resource::<pickups::HasActivePickups>();
+    world.init_resource::<super::components::CombatPolicy>();
     super::logic::install(world);
     super::weapons::install(world);
 

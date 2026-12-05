@@ -133,7 +133,8 @@ impl App {
     }
 
     fn redraw_active(&mut self, elapsed: Duration, now: qf_protocol::MonoTime) {
-        let protocol_secs = self.protocol_elapsed_at(Instant::now()).as_secs_f32();
+        let protocol_elapsed = self.protocol_elapsed_at(Instant::now());
+        let protocol_secs = protocol_elapsed.as_secs_f32();
         let Some(active) = self.session.active() else {
             return;
         };
@@ -212,10 +213,14 @@ impl App {
             audio.play_explosions(&step.explosions);
         }
         if matches!(snapshot.spectator_mode, Some(SpectatorMode::Chase { .. })) {
-            self.input.view_angles = snapshot.sim_view_angles;
+            self.input.adopt_view_angles(snapshot.sim_view_angles);
         } else {
-            self.input
-                .sync_view_after_step(snapshot.sim_view_angles, step.view_rewritten);
+            self.input.sync_view_after_step(
+                snapshot.sim_view_angles,
+                snapshot.usercmd_view_angles,
+                snapshot.view_delta_active,
+                step.view_rewritten,
+            );
         }
 
         if let Some(audio) = &mut self.audio {
@@ -251,10 +256,34 @@ impl App {
             &network_players,
         );
 
-        let dynamic_props =
+        let mut dynamic_props =
             crate::world_props::project_world_props(&snapshot, &network_players, |origin| {
                 map.sample_prop_light(origin)
             });
+        if self.player_animator.is_none()
+            && !self.player_animation_unavailable
+            && snapshot.players.iter().any(|player| {
+                !player.is_local && player.alive && snapshot.chase_target != Some(player.slot)
+            })
+        {
+            match crate::player_animation_runtime::PlayerAnimator::load(active.assets()) {
+                Ok(animator) => self.player_animator = Some(animator),
+                Err(error) => {
+                    tracing::error!(%error, "player animation unavailable; using static poses");
+                    self.player_animation_unavailable = true;
+                }
+            }
+        }
+        if let Some(animator) = &mut self.player_animator {
+            let now_ms = protocol_elapsed.as_millis().min(u64::MAX as u128) as u64;
+            let poses = animator.update_snapshot(
+                now_ms,
+                &snapshot,
+                &step.events.animation_events,
+                map,
+            );
+            crate::world_props::apply_player_poses(&mut dynamic_props, &poses);
+        }
         let screen = self.screen();
         if let Some(hud) = &mut self.hud {
             hud.sync_frame(

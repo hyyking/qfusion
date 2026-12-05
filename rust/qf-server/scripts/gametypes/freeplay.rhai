@@ -17,10 +17,26 @@ fn spawn_point(e) {
     #{ origin: e.origin, yaw: yaw }
 }
 
+fn cvar_bool(g, key, fallback) {
+    let value = g.cvar(key);
+    if value == "" {
+        return fallback;
+    }
+    let lower = value.to_lower();
+    if lower == "0" || lower == "off" || lower == "false" || lower == "no" {
+        false
+    } else if lower == "1" || lower == "on" || lower == "true" || lower == "yes" {
+        true
+    } else {
+        fallback
+    }
+}
+
 fn init(g) {
     this.alpha_spawns = [];
     this.beta_spawns = [];
     this.fallback_spawns = [];
+    this.instagib = cvar_bool(g, "g_instagib", false);
 
     for e in g.entities_by_classname("team_ctf_alphaspawn") {
         this.alpha_spawns.push(spawn_point(e));
@@ -77,6 +93,14 @@ fn start_match(g) {
 
 fn give_inventory(g, id) {
     g.clear_weapons(id);
+    if this.instagib {
+        g.give_weapon(id, "ig", 1);
+        g.set_infinite_ammo(id, true);
+        g.select_weapon(id, "ig");
+        g.set_health(id, 100.0);
+        g.set_armor(id, 0.0);
+        return;
+    }
     g.give_weapon(id, "gb", 0);
     g.give_weapon(id, "mg", 100);
     g.give_weapon(id, "rg", 100);
@@ -172,7 +196,7 @@ fn team_size(g, team) {
     n
 }
 
-fn on_damage(g, victim, attacker, amount) {
+fn on_damage(g, victim, attacker, amount, cause) {
     if !g.alive(victim) || g.is_spectator(victim) {
         return;
     }
@@ -183,7 +207,8 @@ fn on_damage(g, victim, attacker, amount) {
         return;
     }
 
-    if g.apply_damage(victim, amount) {
+    let dmg = if this.instagib && cause == "weapon" { 9999.0 } else { amount };
+    if g.apply_damage(victim, dmg) {
         g.set_stat(victim, "deaths", g.stat(victim, "deaths") + 1);
         if attacker >= 0 && attacker != victim {
             g.set_stat(attacker, "kills", g.stat(attacker, "kills") + 1);

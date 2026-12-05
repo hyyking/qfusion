@@ -68,6 +68,8 @@ pub enum ClientCommand {
     BackToPause,
     /// Open HUD settings.
     OpenHudSettings,
+    /// Open sound settings.
+    OpenSoundSettings,
     /// Open the legacy movable HUD layout editor.
     OpenHudEditor,
     /// Open the team-selection menu.
@@ -98,6 +100,8 @@ pub enum ClientCommand {
     AdjustSensitivity(f32),
     /// Set the horizontal camera FOV in degrees.
     SetFov(f32),
+    /// Set the master sound gain between `0.0` and `1.0`.
+    SetMasterVolume(f32),
     /// Initialize or play the test menu sound.
     PlayTestSound,
     /// Start or stop movement recording.

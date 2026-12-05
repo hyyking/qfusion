@@ -1,8 +1,10 @@
 //! Deterministic, bounded, sans-I/O wire protocol for qfusion sessions.
 //!
-//! Version 3 uses explicit, stable one-byte discriminants and big-endian integers
+//! Version 4 uses explicit, stable one-byte discriminants and big-endian integers
 //! and IEEE-754 `f32` bit patterns. It adds attributed movement and trigger
-//! events, directed damage feedback, and recipient-specific hit confirmation.
+//! events, directed damage feedback, recipient-specific hit confirmation, and
+//! visual-only held-weapon/crouch fields in authorized roster poses. Version 4
+//! also carries an authorized remote pain marker with actor and origin only.
 //! Encoders reject non-finite floats and invalid values rather than normalizing
 //! or silently clamping them. Decoders reject
 //! unknown tags, malformed lengths, invalid UTF-8, and trailing bytes.
@@ -26,7 +28,7 @@
 //! transport, peer binding, and scheduling; protocol validation does not provide
 //! cryptographic authentication.
 
-//! ## QFNP v3 snapshot body and CMP1 encoding
+//! ## QFNP v4 snapshot body and CMP1 encoding
 //!
 //! Snapshot-body integers and `f32` bit patterns are big-endian. A `bool` is
 //! one byte (`0` or `1`); strings are a big-endian `u16` UTF-8 byte length
@@ -73,8 +75,14 @@
 //! A roster entry is `slot` (`u8`), optional `name`, `is_bot`, `team`, `alive`,
 //! `ready`, `is_carrier`, `teleport_seq` (`u8`), then optional `pose`. A present
 //! pose is `origin` (`Vec3`), `velocity` (`Vec3`), `yaw` (`f32`), `pitch`
-//! (`f32`), `firing_laser`, `health` (`i16`), `armor` (`i16`), and
-//! `inventory` (`InventoryWire`). An absent pose explicitly clears spatial
+//! (`f32`), optional `held_weapon`, optional visual `weapon_phase`
+//! (`Ready`, `Firing`, `SwitchingUp`, `SwitchingDown`), `crouch` (`bool`), `firing_laser`,
+//! `health` (`i16`), `armor` (`i16`), and `inventory` (`InventoryWire`).
+//! `held_weapon` is visual-only and is absent rather than inferred for unknown
+//! or unauthorized redacted poses. `weapon_phase` accepts `0` = absent,
+//! `1` = Ready, `2` = Firing, `3` = SwitchingUp, or `4` = SwitchingDown.
+//! Reloading is not emitted because it is not modeled by the public inventory.
+//! An absent pose explicitly clears spatial
 //! state; it is not inherited. A missing roster name is used only in deltas and
 //! inherits that player's name from the named baseline.
 //!
@@ -141,10 +149,11 @@
 //! controls. The decoder rejects truncated tokens, zero or out-of-range
 //! back-reference distances, and output beyond the bounded snapshot buffer.
 //!
-//! These rules are the QFNP v3 snapshot contract; v2 wire layouts are not
-//! compatible and are rejected before payload decoding. The server recognizes only
-//! a structurally valid legacy v2 Hello for its bounded, non-amplifying
-//! VersionMismatch response; it does not decode v2 session payloads as v3.
+//! These rules are the QFNP v4 snapshot contract. v2 and v3 wire layouts are not
+//! compatible and are rejected before v4 payload decoding. The server recognizes
+//! structurally valid legacy v2/v3 Hellos through the stable handshake envelope
+//! and sends bounded, non-amplifying VersionMismatch responses; it does not decode
+//! legacy session payloads as v4.
 //!
 /// Session payload flag identifying datagrams sent from server to client.
 pub const SESSION_FLAG_FROM_SERVER: u8 = 0x04;

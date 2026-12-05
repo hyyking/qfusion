@@ -284,6 +284,12 @@ impl<'a> GameAccess<'a> {
         if let Ok(event) = NetGameEvent::victim_damage_feedback(victim_id, applied_damage) {
             self.emitted.push(event);
         }
+        if let Some(origin) = self.player(victim).map(|player| player.origin) {
+            self.emitted
+                .push(NetGameEvent::attributed_pain(victim_id, origin));
+        } else {
+            tracing::warn!(victim, "cannot emit pain animation without player origin");
+        }
         if let Some(attacker) = self
             .attribution
             .and_then(|attribution| attribution.attacker)
@@ -375,7 +381,11 @@ pub(crate) fn set_player_movement_locked(
         let Some(stats) = unlocked_stats.remove(&slot) else {
             return;
         };
+        let knockback = player.state.stats.knockback;
+        let stun = player.state.stats.stun;
         player.state.stats = stats;
+        player.state.stats.knockback = knockback;
+        player.state.stats.stun = stun;
     }
     sim.map_mut().set_player_preserving_teleport(slot, player);
 }
@@ -604,6 +614,7 @@ impl GametypeAccess for GameAccess<'_> {
                 let slot = self.slot(&args[0], "id")?;
                 let origin = expect_vec3(&args[1], "origin")?;
                 let yaw = expect_number(&args[2], "yaw")? as f32;
+                self.sim.map_mut().reset_player_weapon_reactions(slot);
                 self.sim.set_alive(slot, true);
                 if self.player(slot).is_some() {
                     self.bump_slot_revision(slot);
@@ -660,6 +671,7 @@ impl GametypeAccess for GameAccess<'_> {
                     .unwrap_or(0.0);
                 self.emit_damage_feedback(slot, applied_damage);
                 if killed {
+                    self.bump_slot_revision(slot);
                     let attribution = self.attribution.unwrap_or(DamageAttribution {
                         attacker: None,
                         weapon: WeaponId::Gunblade,

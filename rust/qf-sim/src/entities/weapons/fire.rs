@@ -10,7 +10,7 @@ use crate::combat::inventory::{Inventory, WeaponState};
 use crate::movement::player::TICK_DURATION;
 use crate::rng::Rng;
 
-use super::super::components::{Level, Outbox, SimRng};
+use super::super::components::{CombatPolicy, Level, Outbox, SimRng};
 use super::super::movers::{MoverPoseCache, MoverWorld};
 use super::super::players::{Noclip, SlotIndex, Walker};
 use super::super::replication::{FiringLaser, LastFiredWeapon};
@@ -23,10 +23,10 @@ fn collect_target_order(target_order: &mut Vec<(u8, Entity)>, targets: &mut Targ
     target_order.extend(
         targets
             .iter_mut()
-            .filter(|(_, _, _, health, alive, damageable, _)| {
+            .filter(|(_, _, _, health, alive, damageable, _, _, _)| {
                 alive.0 && damageable.0 && health.0 > 0.0
             })
-            .map(|(entity, _, slot, _, _, _, _)| (slot.0, entity)),
+            .map(|(entity, _, slot, _, _, _, _, _, _)| (slot.0, entity)),
     );
     target_order.sort_unstable_by_key(|&(slot, _)| slot);
 }
@@ -46,7 +46,7 @@ pub(super) fn fill_target_bounds(
 ) {
     bounds.clear();
     for &(slot, entity) in target_order {
-        let Ok((_, hitbox, _, health, alive, damageable, _)) = targets.get_mut(entity) else {
+        let Ok((_, hitbox, _, health, alive, damageable, _, _, _)) = targets.get_mut(entity) else {
             continue;
         };
         if !alive.0 || !damageable.0 || health.0 <= 0.0 {
@@ -69,7 +69,7 @@ pub(super) fn target_active(
     };
     targets
         .get(entity)
-        .is_ok_and(|(_, _, _, health, alive, damageable, _)| {
+        .is_ok_and(|(_, _, _, health, alive, damageable, _, _, _)| {
             alive.0 && damageable.0 && health.0 > 0.0
         })
 }
@@ -77,7 +77,7 @@ pub(super) fn target_active(
 fn shooter_alive(targets: &TargetQuery<'_, '_>, entity: Entity) -> bool {
     targets
         .get(entity)
-        .is_ok_and(|(_, _, _, health, alive, _, _)| alive.0 && health.0 > 0.0)
+        .is_ok_and(|(_, _, _, health, alive, _, _, _, _)| alive.0 && health.0 > 0.0)
 }
 
 fn laser_is_eligible(command: &WeaponCmd, inventory: &Inventory, noclip: bool) -> bool {
@@ -122,6 +122,7 @@ fn fire_weapon(
     shot_ids: &mut ShotIds,
     pending_shots: &mut PendingShots,
     pending_knockback: &mut HasPendingKnockback,
+    team_based: bool,
     events: &mut Vec<WeaponEvent>,
 ) {
     let def = weapon.def();
@@ -153,6 +154,7 @@ fn fire_weapon(
                     spawn_hit.normal,
                     forward,
                     spawn_hit.victim,
+                    team_based,
                     pending_knockback,
                     events,
                 );
@@ -214,10 +216,12 @@ fn fire_weapon(
             super::projectiles::apply_instant_hit(
                 targets,
                 target_order,
+                world,
                 owner,
                 weapon,
                 direction,
                 hit,
+                team_based,
                 pending_knockback,
                 events,
             );
@@ -226,10 +230,12 @@ fn fire_weapon(
             super::projectiles::apply_instant_hit(
                 targets,
                 target_order,
+                world,
                 owner,
                 weapon,
                 direction,
                 &terminal,
+                team_based,
                 pending_knockback,
                 events,
             );
@@ -244,6 +250,7 @@ pub(in crate::entities) fn step_weapon_state_and_fire(
     borrowed: Res<Borrowed>,
     movers: Res<MoverPoseCache>,
     slot_index: Res<SlotIndex>,
+    combat_policy: Res<CombatPolicy>,
     mut shot_ids: ResMut<ShotIds>,
     mut pending_shots: ResMut<PendingShots>,
     mut pending_knockback: ResMut<HasPendingKnockback>,
@@ -320,6 +327,7 @@ pub(in crate::entities) fn step_weapon_state_and_fire(
             &mut shot_ids,
             &mut pending_shots,
             &mut pending_knockback,
+            combat_policy.team_based,
             &mut outbox.weapons,
         );
         if last_fired.0 != Some(weapon) {

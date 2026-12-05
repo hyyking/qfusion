@@ -94,6 +94,10 @@ pub mod input;
 pub mod screenshot;
 /// Network session, content verification, and recording.
 pub mod session;
+/// Pure Qfusion player base-animation and actor-event classification.
+pub mod player_animation_inputs;
+/// Internal integration for the parallel player-animation runtime track.
+pub(crate) mod player_animation_runtime;
 /// Local/remote network-only session construction.
 pub mod session_factory;
 /// Console logging and optional profiling trace setup.

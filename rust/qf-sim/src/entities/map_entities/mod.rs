@@ -14,7 +14,8 @@ use super::{
     Victim, movers, players, spawn,
 };
 use crate::combat::{DamageCause, DamageRequest};
-use crate::movement::pmove::PmoveWorld;
+use crate::movement::player::TICK_DURATION;
+use crate::movement::pmove::{CONTENTS_LAVA, PmEvent, PmoveWorld};
 
 mod assets_audio;
 mod players_api;
@@ -26,7 +27,7 @@ mod timers_api;
 /// Construction parses and instantiates supported lump entities into a private
 /// `bevy_ecs` world. The public API exposes only simulation values and events;
 /// it does not expose ECS entities or require a rendering or windowing system.
-/// Use [`Self::spawn`] for the default policy or [`Self::spawn_with_filter`] to apply a transient [`MapSpawnFilter`].
+/// Use [`Self::spawn`] for the default policy or [`Self::spawn_with_filter`] to apply a [`MapSpawnFilter`].
 pub struct MapEntities {
     pub(super) world: World,
     pub(super) warnings: Vec<SpawnWarning>,
@@ -55,7 +56,7 @@ impl MapEntities {
         Self::from_spawned(spawn::spawn_all(entities, models, &filter))
     }
 
-    /// Constructs the mode-blind ECS from a transient map-spawn policy.
+    /// Constructs the mode-blind ECS from a map-spawn and team policy.
     pub fn spawn_with_filter(
         entities: &[Entity],
         models: &dyn BrushModels,
@@ -179,14 +180,20 @@ impl MapEntities {
         cause: DamageCause,
     ) -> Option<DamageRequest> {
         let player = players::get_player(&self.world, victim)?;
-        (player.alive && player.team.is_playing() && amount.is_finite() && amount > 0.0).then_some(
-            DamageRequest {
+        let damageable = players::roster_entity(&self.world, victim)
+            .and_then(|entity| self.world.get::<components::Damageable>(entity))
+            .is_some_and(|damageable| damageable.0);
+        (player.alive
+            && player.team.is_playing()
+            && damageable
+            && amount.is_finite()
+            && amount > 0.0)
+            .then_some(DamageRequest {
                 victim,
                 attacker,
                 amount,
                 cause,
-            },
-        )
+            })
     }
 
     /// Converts entity trigger events that imply damage into player damage requests.
@@ -261,11 +268,38 @@ impl MapEntities {
     }
 
     pub(crate) fn drain_tick_events(&mut self, out: &mut Vec<crate::sim::SimEvent>) {
-        out.extend(
-            self.take_player_events()
-                .into_iter()
-                .map(crate::sim::SimEvent::from),
-        );
+        let player_events = self.take_player_events();
+        for &(slot, event) in &player_events {
+            out.push(crate::sim::SimEvent::Pmove { slot, event });
+            if event.event == PmEvent::Fall && event.parameter > 0 {
+                if let Some(request) = self.player_damage_request(
+                    usize::from(slot),
+                    None,
+                    event.parameter as f32,
+                    DamageCause::WorldFall,
+                ) {
+                    out.push(crate::sim::SimEvent::Damage(request));
+                }
+            }
+        }
+        for slot in self.player_slots() {
+            let Some(outcome) = self.last_outcome(slot) else {
+                continue;
+            };
+            let water_level = outcome.result.water_level;
+            if water_level > 0 && outcome.result.water_type & CONTENTS_LAVA != 0 {
+                let amount =
+                    (30.0 * f32::from(water_level)) * (TICK_DURATION.as_millis() as f32 / 1000.0);
+                if let Some(request) = self.player_damage_request(
+                    usize::from(slot),
+                    None,
+                    amount,
+                    DamageCause::WorldLava,
+                ) {
+                    out.push(crate::sim::SimEvent::Damage(request));
+                }
+            }
+        }
         let (weapons, events, pickups, sounds) = {
             let mut outbox = self.world.resource_mut::<components::Outbox>();
             (

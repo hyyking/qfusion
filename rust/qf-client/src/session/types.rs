@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use qf_content::assets::{AssetManager, AssetReference};
 use qf_math::Vec3;
-use qf_sim::combat::{Inventory, PlayerInput, Projectile, Team, WeaponEvent, WeaponId};
+use qf_sim::combat::{Inventory, PlayerInput, Projectile, Team, WeaponEvent, WeaponId, WeaponState};
 use qf_sim::entities::{DynamicModelView, EntityAssetRequirements, MoverPose, TriggerEvent};
 use qf_sim::movement::player::StepError;
 use qf_sim::movement::walk::WalkCommand;
@@ -18,6 +18,9 @@ use qf_sim::sound::{MoverSound, SoundEvent, SpeakerWarning};
 
 use crate::command::TeamChoice;
 pub use crate::session::loadout::Loadout;
+pub use crate::player_animation_inputs::{
+    PlayerAnimationEventKind, TimedAnimationEvent, TimedAnimationEventKind,
+};
 
 /// The server-authoritative gametype carried by snapshots and content metadata.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -62,6 +65,12 @@ pub struct NetPlayerView {
     pub firing_laser: bool,
     /// Replicated teleport sequence used to detect positional discontinuities.
     pub teleport_seq: u8,
+    /// Currently held visual weapon in an authorized pose.
+    pub held_weapon: Option<WeaponId>,
+    /// Authorized visual weapon phase, excluding inventory/ammunition.
+    pub weapon_phase: Option<WeaponState>,
+    /// Whether the actor's authoritative bounding stance is crouched.
+    pub crouch: bool,
     /// Replicated world-space velocity.
     pub velocity: qf_math::Vec3,
     /// Replicated health value.
@@ -282,6 +291,8 @@ pub struct SessionEvents {
     pub movement: Vec<qf_sim::movement::pmove::PredictedEvent>,
     /// Authorized authoritative movement events attributed to remote or local actors.
     pub attributed_movement: Vec<AttributedMovementEvent>,
+    /// Privacy-filtered, authoritative-tick actor animation events.
+    pub animation_events: Vec<crate::player_animation_inputs::TimedAnimationEvent>,
     /// Pickup visibility changes as `(pickup slot, visible)` pairs.
     pub visibility: Vec<(usize, bool)>,
     /// Detailed pickup state changes, such as pick-up or respawn.
@@ -329,6 +340,8 @@ pub struct SessionRosterEntry {
 pub struct AttributedMovementEvent {
     /// Zero-based host slot of the actor.
     pub actor: usize,
+    /// Authoritative server tick from the reliable event batch.
+    pub server_tick: u32,
     /// Authoritative movement event.
     pub kind: qf_sim::movement::pmove::PredictedEvent,
     /// Actor origin supplied by the authorized wire event.
@@ -403,6 +416,16 @@ pub struct SessionPlayer {
     pub team: Team,
     /// Player/world origin in simulation units.
     pub origin: Vec3,
+    /// Interpolated player velocity in simulation units per second.
+    pub velocity: Vec3,
+    /// Currently held visual weapon in an authorized interpolated pose.
+    pub held_weapon: Option<WeaponId>,
+    /// Authorized visual weapon phase from the same interpolated pose.
+    pub weapon_phase: Option<WeaponState>,
+    /// Whether the actor is in the exact crouched bounding stance.
+    pub crouch: bool,
+    /// Authoritative teleport sequence from the same presentation entry.
+    pub teleport_seq: u8,
     /// Host-player yaw in engine angle units.
     pub yaw: f32,
     /// Host-player pitch in engine angle units.
@@ -411,6 +434,17 @@ pub struct SessionPlayer {
     pub alive: bool,
     /// Whether this slot is the local player represented by the session.
     pub is_local: bool,
+}
+
+/// Presentation clock and source snapshot used to align animation events.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PresentationTime {
+    /// Whole server tick at the current presentation time.
+    pub tick: u32,
+    /// Fraction of the current fixed simulation tick.
+    pub fraction: f32,
+    /// Newer source snapshot used for the displayed player pose.
+    pub source_tick: u32,
 }
 
 /// Complete point-in-time state returned by the active network session snapshot.
@@ -442,9 +476,15 @@ pub struct SessionSnapshot {
     pub eye: [f32; 3],
     /// Camera pitch, yaw, and roll in degrees as `[pitch, yaw, roll]`.
     pub sim_view_angles: [f32; 3],
+    /// Raw view angles represented by the latest usercmd after applying pmove delta angles.
+    pub usercmd_view_angles: [f32; 3],
+    /// Whether the server-owned pmove delta currently separates visible and usercmd angles.
+    pub view_delta_active: bool,
     /// Camera/subject velocity in simulation units per second: local Pmove
     /// velocity, valid chase-target velocity, or zero in free-fly mode.
     pub velocity: Vec3,
+    /// Presentation tick and source snapshot for displayed animation.
+    pub presentation_time: Option<PresentationTime>,
     /// Pmove zoom timer in milliseconds, or `0` outside walking movement.
     pub zoom_time: i32,
     /// Local or chased-target health; rounded for snapshot display, or `0` in free-fly spectator mode.

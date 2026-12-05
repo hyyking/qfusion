@@ -347,7 +347,7 @@ pub(crate) fn damage_cause_name(cause: qf_sim::combat::player::DamageCause) -> &
         DamageCause::Trigger => "trigger",
         DamageCause::Crush => "crush",
         DamageCause::Telefrag => "telefrag",
-        DamageCause::World => "world",
+        DamageCause::World | DamageCause::WorldFall | DamageCause::WorldLava => "world",
     }
 }
 

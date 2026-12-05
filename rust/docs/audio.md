@@ -59,6 +59,12 @@ qf-audio (decoding, cache, spatialization, mixer, cpal output)
 - Bomb-site detonation blasts (`GameSound::play_explosions` -> `sounds/weapons/rocket_strong_explosion` at `ATTN_NORM`).
 - On-demand UI test sound (`B` -> `sounds/menu/ok`), retrying `AudioDevice::start_default()` if no audio device was available at startup.
 
+After connecting, open the in-game menu and select **Sound Settings** to adjust master volume
+from 0% (mute) to 100%. Drag or click the slider, or select it and use the left/right arrows.
+Changes affect active sounds immediately and are saved in `audio.toml` under the QFusion
+configuration directory (`%APPDATA%\qfusion` on Windows, or `$XDG_CONFIG_HOME/qfusion` /
+`$HOME/.config/qfusion` elsewhere). The saved volume is also applied when audio is restarted.
+
 `rust/qf-audio/tests/offline_render.rs` exercises `AudioSystem` + `Mixer` headlessly without an audio device against real Warsow packs when `QF_BASEWSW` (or a default install) is available.
 
 ---

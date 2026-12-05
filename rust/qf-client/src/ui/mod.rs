@@ -23,7 +23,7 @@ use qf_render::canvas::{Canvas, Screen};
 /// Exactly one UI mode is intended to be active at a time: the editor supersedes menu input,
 /// and opening or closing the menu/editor transitions the state through the methods below.
 pub struct UiManager {
-    /// Current pause, lobby, team, options, or HUD settings menu.
+    /// Current pause, lobby, team, options, sound, or HUD settings menu.
     pub menu: Menu,
     /// Working legacy HUD layout editor; `None` outside editor mode.
     pub hud_editor: Option<HudEditor>,
@@ -83,6 +83,13 @@ impl UiManager {
     pub fn open_hud_settings(&mut self, layout: &HudLayout, available_huds: &[String]) {
         self.option_menu_id = None;
         self.menu = Menu::hud_settings(layout, available_huds);
+        self.menu.open();
+    }
+
+    /// Replace the menu with sound settings for the current master volume.
+    pub fn open_sound_settings(&mut self, volume: f32) {
+        self.option_menu_id = None;
+        self.menu = Menu::sound_settings(volume);
         self.menu.open();
     }
 
@@ -177,11 +184,18 @@ impl UiManager {
             editor.pointer_down(screen, cursor);
         }
     }
-    /// End an active HUD editor pointer drag.
+    /// End an active HUD editor or menu slider pointer drag.
     pub fn pointer_up(&mut self) {
+        self.menu.pointer_up();
         if let Some(editor) = &mut self.hud_editor {
             editor.pointer_up();
         }
+    }
+
+    /// Update a captured menu slider drag.
+    pub fn pointer_drag(&mut self, screen: &Screen, cursor: [f32; 2]) -> Option<UiAction> {
+        self.cursor = cursor;
+        self.menu.drag(screen, cursor)
     }
     /// Update cursor state and activate a menu item under the pointer.
     ///

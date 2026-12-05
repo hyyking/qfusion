@@ -198,7 +198,7 @@ fn golden_header_and_sequence_boundaries_are_stable() {
 }
 
 #[test]
-fn legacy_headers_and_v3_changed_event_payload_are_rejected_before_body_decode() {
+fn legacy_headers_and_changed_event_payload_are_rejected_before_body_decode() {
     let mut payload = [0_u8; MAX_DATAGRAM];
     let hello = HandshakeMsg::Hello {
         client_nonce: 0x1020_3040_5060_7080,
@@ -225,6 +225,11 @@ fn legacy_headers_and_v3_changed_event_payload_are_rejected_before_body_decode()
     assert_eq!(
         decode_header(&datagram[..HEADER_LEN + payload_len]),
         Err(ProtocolError::UnsupportedVersion(2))
+    );
+    datagram[4] = 3;
+    assert_eq!(
+        decode_header(&datagram[..HEADER_LEN + payload_len]),
+        Err(ProtocolError::UnsupportedVersion(3))
     );
 
     let changed_payload = S2CReliable::Events {
@@ -255,6 +260,11 @@ fn legacy_headers_and_v3_changed_event_payload_are_rejected_before_body_decode()
     assert_eq!(
         decode_header(&datagram[..HEADER_LEN + payload_len]),
         Err(ProtocolError::UnsupportedVersion(2))
+    );
+    datagram[4] = 3;
+    assert_eq!(
+        decode_header(&datagram[..HEADER_LEN + payload_len]),
+        Err(ProtocolError::UnsupportedVersion(3))
     );
 }
 
@@ -591,6 +601,7 @@ fn every_supported_net_event_variant_roundtrips() {
             },
             Vec3::new(7.0, 8.0, 9.0),
         ),
+        NetGameEvent::attributed_pain(slot(8), Vec3::new(10.0, 11.0, 12.0)),
         NetGameEvent::VictimDamage {
             victim: slot(8),
             applied_damage: 12.5,
@@ -773,12 +784,17 @@ fn reliable_event_batches_preserve_tick_order_and_fit_one_wire_chunk() {
 fn actual_damage_feedback_is_finite_targeted_and_has_no_spatial_payload() {
     let victim = NetGameEvent::victim_damage_feedback(slot(2), 13.5).unwrap();
     let attacker = NetGameEvent::hit_confirmation(slot(1), slot(2), 13.5).unwrap();
+    let pain = NetGameEvent::attributed_pain(slot(2), Vec3::new(1.0, 2.0, 3.0));
     assert!(
         matches!(&victim, NetGameEvent::VictimDamage { victim: s, applied_damage } if *s == slot(2) && *applied_damage == 13.5)
     );
     assert!(
         matches!(&attacker, NetGameEvent::HitConfirm { attacker: a, victim: v, applied_damage } if *a == slot(1) && *v == slot(2) && *applied_damage == 13.5)
     );
+    assert!(matches!(
+        &pain,
+        NetGameEvent::Pain { actor, origin } if *actor == slot(2) && *origin == Vec3::new(1.0, 2.0, 3.0)
+    ));
     assert_eq!(
         NetGameEvent::victim_damage_feedback(slot(2), f32::NAN),
         Err(ProtocolError::InvalidField(
@@ -933,6 +949,9 @@ fn snapshot_full_delta_timeline_and_fragment_adversarial_paths() {
             velocity: Vec3::ZERO,
             yaw: 90.0,
             pitch: -4.0,
+            held_weapon: None,
+            weapon_phase: None,
+            crouch: false,
             firing_laser: false,
             health: 100,
             armor: 50,
@@ -986,6 +1005,9 @@ fn snapshot_full_delta_timeline_and_fragment_adversarial_paths() {
             velocity: Vec3::new(10.0, 0.0, 0.0),
             yaw: 270.0,
             pitch: 10.0,
+            held_weapon: None,
+            weapon_phase: None,
+            crouch: false,
             firing_laser: true,
             health: 50,
             armor: 20,
@@ -1504,6 +1526,9 @@ fn snapshot_float_and_trailing_negative_cases_are_rejected() {
             velocity: Vec3::ZERO,
             yaw: 0.0,
             pitch: 0.0,
+            held_weapon: None,
+            weapon_phase: None,
+            crouch: false,
             firing_laser: false,
             health: 100,
             armor: 0,
@@ -1535,6 +1560,9 @@ fn snapshot_float_and_trailing_negative_cases_are_rejected() {
             velocity: Vec3::ZERO,
             yaw: 0.0,
             pitch: 0.0,
+            held_weapon: None,
+            weapon_phase: None,
+            crouch: false,
             firing_laser: false,
             health: 100,
             armor: 0,
@@ -1555,6 +1583,9 @@ fn snapshot_float_and_trailing_negative_cases_are_rejected() {
             velocity: Vec3::ZERO,
             yaw: 0.0,
             pitch: 0.0,
+            held_weapon: None,
+            weapon_phase: None,
+            crouch: false,
             firing_laser: false,
             health: 100,
             armor: 0,
@@ -2258,6 +2289,9 @@ fn authoritative_world(tick: u32) -> SnapshotPacket {
                     velocity: Vec3::new(4.0, 5.0, 6.0),
                     yaw: 7.0,
                     pitch: 8.0,
+                    held_weapon: None,
+                    weapon_phase: None,
+                    crouch: false,
                     firing_laser: false,
                     health: 100,
                     armor: 40,
@@ -2278,6 +2312,9 @@ fn authoritative_world(tick: u32) -> SnapshotPacket {
                     velocity: Vec3::ZERO,
                     yaw: 0.0,
                     pitch: 0.0,
+                    held_weapon: None,
+                    weapon_phase: None,
+                    crouch: false,
                     firing_laser: false,
                     health: 0,
                     armor: 0,
@@ -2328,6 +2365,9 @@ fn authoritative_world(tick: u32) -> SnapshotPacket {
                     velocity: Vec3::new(5.0, 6.0, 7.0),
                     yaw: 8.0,
                     pitch: 9.0,
+                    held_weapon: None,
+                    weapon_phase: None,
+                    crouch: false,
                     firing_laser: true,
                     health: 80,
                     armor: 20,
@@ -2348,6 +2388,9 @@ fn authoritative_world(tick: u32) -> SnapshotPacket {
                     velocity: Vec3::new(1.0, 2.0, 3.0),
                     yaw: 11.0,
                     pitch: 12.0,
+                    held_weapon: None,
+                    weapon_phase: None,
+                    crouch: false,
                     firing_laser: false,
                     health: 90,
                     armor: 10,
@@ -2368,6 +2411,9 @@ fn authoritative_world(tick: u32) -> SnapshotPacket {
                     velocity: Vec3::ZERO,
                     yaw: 0.0,
                     pitch: 0.0,
+                    held_weapon: None,
+                    weapon_phase: None,
+                    crouch: false,
                     firing_laser: false,
                     health: 0,
                     armor: 0,
@@ -2418,6 +2464,9 @@ fn authoritative_world(tick: u32) -> SnapshotPacket {
                     velocity: Vec3::new(20.0, 21.0, 22.0),
                     yaw: 102.0,
                     pitch: 103.0,
+                    held_weapon: None,
+                    weapon_phase: None,
+                    crouch: false,
                     firing_laser: true,
                     health: 60,
                     armor: 5,
@@ -2438,6 +2487,9 @@ fn authoritative_world(tick: u32) -> SnapshotPacket {
                     velocity: Vec3::ZERO,
                     yaw: 0.0,
                     pitch: 0.0,
+                    held_weapon: None,
+                    weapon_phase: None,
+                    crouch: false,
                     firing_laser: false,
                     health: 0,
                     armor: 0,
@@ -2458,6 +2510,9 @@ fn authoritative_world(tick: u32) -> SnapshotPacket {
                     velocity: Vec3::ZERO,
                     yaw: 4.0,
                     pitch: 4.0,
+                    held_weapon: None,
+                    weapon_phase: None,
+                    crouch: false,
                     firing_laser: false,
                     health: 40,
                     armor: 4,
@@ -2508,6 +2563,9 @@ fn authoritative_world(tick: u32) -> SnapshotPacket {
                     velocity: Vec3::new(4.0, 5.0, 6.0),
                     yaw: 7.0,
                     pitch: 8.0,
+                    held_weapon: None,
+                    weapon_phase: None,
+                    crouch: false,
                     firing_laser: false,
                     health: 100,
                     armor: 40,
@@ -2528,6 +2586,9 @@ fn authoritative_world(tick: u32) -> SnapshotPacket {
                     velocity: Vec3::ZERO,
                     yaw: 0.0,
                     pitch: 0.0,
+                    held_weapon: None,
+                    weapon_phase: None,
+                    crouch: false,
                     firing_laser: false,
                     health: 0,
                     armor: 0,
@@ -2770,6 +2831,9 @@ fn full_delta_timeline_applies_all_maps_and_requests_full_on_missing_base() {
             velocity: Vec3::ZERO,
             yaw: 0.0,
             pitch: 0.0,
+            held_weapon: None,
+            weapon_phase: None,
+            crouch: false,
             firing_laser: false,
             health: 0,
             armor: 0,
@@ -2954,6 +3018,9 @@ fn populated_float_snapshot() -> SnapshotPacket {
             velocity: Vec3::new(4.0, 5.0, 6.0),
             yaw: 7.0,
             pitch: 8.0,
+            held_weapon: None,
+            weapon_phase: None,
+            crouch: false,
             firing_laser: false,
             health: 100,
             armor: 0,
@@ -3072,6 +3139,7 @@ fn replace_event_float(event: &mut NetGameEvent, index: usize, value: f32) {
                 || replace_vec(velocity, &mut index, value)
         }
         NetGameEvent::Pmove { origin, .. } => replace_vec(origin, &mut index, value),
+        NetGameEvent::Pain { origin, .. } => replace_vec(origin, &mut index, value),
         NetGameEvent::VictimDamage { applied_damage, .. }
         | NetGameEvent::HitConfirm { applied_damage, .. } => {
             replace_scalar(applied_damage, &mut index, value)
@@ -3335,6 +3403,10 @@ fn every_reliable_weapon_trigger_pickup_sound_and_explosion_float_is_strict() {
                 },
                 Vec3::new(1.0, 2.0, 3.0),
             ),
+            3,
+        ),
+        (
+            NetGameEvent::attributed_pain(slot(2), Vec3::new(4.0, 5.0, 6.0)),
             3,
         ),
         (

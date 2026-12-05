@@ -20,6 +20,7 @@ use crate::audio::GameSound;
 use crate::cli::CliOptions;
 use crate::client_renderer::ClientRenderer;
 use crate::command::{ClientCommand, CommandQueue};
+use crate::config::audio::AudioSettings;
 use crate::config::keybinds::Keybinds;
 use crate::hud::HudController;
 use crate::input::MAX_ARROW_LOOK_ELAPSED;
@@ -38,6 +39,9 @@ pub struct App {
     pub renderer: Option<ClientRenderer>,
     /// Active map-bound audio system.
     pub audio: Option<GameSound>,
+    pub(crate) audio_settings: AudioSettings,
+    pub(crate) audio_settings_path: Option<PathBuf>,
+    pub(crate) audio_settings_dirty: bool,
     /// Initial or currently verified assets used by world and overlay presentation.
     pub assets: Arc<AssetManager>,
     /// Network-only session and optional local-server child owner.
@@ -67,6 +71,8 @@ pub struct App {
     pub options: CliOptions,
     /// Remote player slots whose previous beam may need clearing after redaction/removal.
     pub remote_beam_slots: std::collections::BTreeSet<usize>,
+    pub(crate) player_animator: Option<crate::player_animation_runtime::PlayerAnimator>,
+    pub(crate) player_animation_unavailable: bool,
     /// CLI recording path retained until a local walking state becomes available.
     pub(crate) auto_record_path: Option<PathBuf>,
     shutdown_done: bool,
@@ -99,10 +105,23 @@ impl App {
         for warning in warnings {
             tracing::warn!(%warning, "keybind ignored");
         }
+        let audio_settings_path = crate::config::paths::audio_settings_path();
+        let audio_settings = if let Some(path) = &audio_settings_path {
+            let (settings, warning) = AudioSettings::load(path);
+            if let Some(warning) = warning {
+                tracing::warn!(%warning, "audio settings ignored");
+            }
+            settings
+        } else {
+            AudioSettings::default()
+        };
         Self {
             window: None,
             renderer: None,
             audio: None,
+            audio_settings,
+            audio_settings_path,
+            audio_settings_dirty: false,
             assets: Arc::new(AssetManager::new()),
             session: SessionController::new(),
             input: InputState::new([0.0; 3], options.sensitivity, options.fov),
@@ -117,6 +136,8 @@ impl App {
             fatal_error: None,
             options: options.clone(),
             remote_beam_slots: Default::default(),
+            player_animator: None,
+            player_animation_unavailable: false,
             auto_record_path: options.record_path.clone(),
             shutdown_done: false,
             shutdown_requested: false,
@@ -164,7 +185,12 @@ impl App {
             .map_err(|error| error.to_string())?;
 
         self.assets = assets;
-        self.input.view_angles = snapshot.sim_view_angles;
+        self.input.sync_view_after_step(
+            snapshot.sim_view_angles,
+            snapshot.usercmd_view_angles,
+            snapshot.view_delta_active,
+            true,
+        );
         self.hud = Some(HudController::new(
             &self.assets,
             active.loaded_map(),
@@ -173,6 +199,8 @@ impl App {
         self.audio = None;
         self.fx = qf_render::fx::Fx::default();
         self.remote_beam_slots.clear();
+        self.player_animator = None;
+        self.player_animation_unavailable = false;
         self.start_audio();
         if snapshot.local_team == Team::Spectator {
             self.open_in_game_menu();
@@ -273,6 +301,12 @@ impl App {
 
     /// Cancel startup and stop the sole network-session owner.
     pub(crate) fn shutdown_session(&mut self) {
+        if self.ui.menu.is_dragging_slider() {
+            self.ui.pointer_up();
+        }
+        self.save_audio_settings();
+        self.player_animator = None;
+        self.player_animation_unavailable = false;
         self.shutdown_requested = true;
         if self.shutdown_done {
             if let Some(worker) = &self.launch_worker {
@@ -366,7 +400,7 @@ impl App {
         self.refresh_window_title();
     }
 
-    fn refresh_window_title(&self) {
+    pub(crate) fn refresh_window_title(&self) {
         let Some(window) = &self.window else { return };
         let mut title = "qfusion".to_owned();
         if let Some(notice) = self
@@ -545,7 +579,14 @@ impl App {
                         self.input.pressed_keys.remove(&code);
                     }
                 }
-                if event.state == ElementState::Pressed && !event.repeat {
+                if event.state == ElementState::Pressed
+                    && (!event.repeat
+                        || (self.ui.menu.is_open()
+                            && matches!(
+                                &event.logical_key,
+                                Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight)
+                            )))
+                {
                     if self.ui.hud_editor.is_some() {
                         let key = crate::app_commands::hud_editor_key(
                             &event.logical_key,
@@ -566,6 +607,8 @@ impl App {
                             let menu_key = match key {
                                 crate::input::MenuNavKey::Up => MenuKey::Up,
                                 crate::input::MenuNavKey::Down => MenuKey::Down,
+                                crate::input::MenuNavKey::Left => MenuKey::Left,
+                                crate::input::MenuNavKey::Right => MenuKey::Right,
                                 crate::input::MenuNavKey::Activate => MenuKey::Activate,
                                 crate::input::MenuNavKey::Back => MenuKey::Back,
                             };
@@ -600,6 +643,10 @@ impl App {
                 self.ui.pointer_hover(&screen, self.input.cursor);
                 let outcome = self.ui.pointer_move(&screen, self.input.cursor);
                 self.finish_editor(outcome);
+                if let Some(action) = self.ui.pointer_drag(&screen, self.input.cursor) {
+                    self.commands.push(action);
+                    self.process_commands(event_loop);
+                }
             }
             WindowEvent::MouseInput { .. }
                 if self.session.active().is_none() || self.fatal_error.is_some() => {}
@@ -636,13 +683,18 @@ impl App {
                 }
             }
             WindowEvent::MouseInput {
-                state: ElementState::Pressed,
+                state,
                 button: MouseButton::Left,
                 ..
             } if self.ui.menu.is_open() => {
-                let screen = self.screen();
-                if let Some(action) = self.ui.pointer_click(&screen, self.input.cursor) {
-                    self.commands.push(action);
+                if state == ElementState::Pressed {
+                    let screen = self.screen();
+                    if let Some(action) = self.ui.pointer_click(&screen, self.input.cursor) {
+                        self.commands.push(action);
+                    }
+                } else {
+                    self.ui.pointer_up();
+                    self.save_audio_settings();
                 }
                 self.process_commands(event_loop);
             }
@@ -660,6 +712,10 @@ impl App {
                 route_mouse_wheel(&mut self.input, delta, self.ui.is_active())
             }
             WindowEvent::Focused(focused) => {
+                if !focused && self.ui.menu.is_dragging_slider() {
+                    self.ui.pointer_up();
+                    self.save_audio_settings();
+                }
                 route_focused(&mut self.input, focused, self.ui.is_active());
                 self.set_mouse_grab(focused && !self.ui.is_active());
             }

@@ -1,19 +1,20 @@
 //! Snapshot and snapshot-fragment wire messages.
 //!
-//! Version 2 encodes fields in declaration order, uses one-byte sequential
+//! Version 4 encodes fields in declaration order, uses one-byte sequential
 //! tags for options and variants, and prefixes vectors with a big-endian `u16`
 //! count. Snapshot codecs write into caller-owned storage without allocating.
 use crate::codec::{WireReader, WireWriter};
 use crate::sim_codec::{
-    read_inventory, read_mover, read_pmove, read_projectile, read_team, read_vec3, write_inventory,
-    write_mover, write_pmove, write_projectile, write_team, write_vec3,
+    read_inventory, read_mover, read_pmove, read_projectile, read_team, read_vec3, read_weapon_id,
+    write_inventory, write_mover, write_pmove, write_projectile, write_team, write_vec3,
+    write_weapon_id,
 };
 use crate::types::{
     BoundedDatagram, MAX_FRAGMENT_DATA, MAX_RELIABLE_MESSAGE, MAX_SNAPSHOT_FRAGMENTS,
     ProtocolError, SlotId, SpawnCount,
 };
 use qf_math::Vec3;
-use qf_sim::combat::{Inventory, Projectile, Team};
+use qf_sim::combat::{Inventory, Projectile, Team, WeaponState};
 use qf_sim::entities::MoverPose;
 use qf_sim::movement::pmove::PmoveState;
 
@@ -150,6 +151,12 @@ pub struct PlayerRosterPose {
     pub velocity: Vec3,
     pub yaw: f32,
     pub pitch: f32,
+    /// Currently held visual weapon, when the authorized pose knows it.
+    pub held_weapon: Option<qf_sim::combat::WeaponId>,
+    /// Authorized visual weapon phase; inventory and ammunition are not exposed here.
+    pub weapon_phase: Option<WeaponState>,
+    /// Whether the authorized bounding stance is crouched.
+    pub crouch: bool,
     pub firing_laser: bool,
     pub health: i16,
     pub armor: i16,
@@ -403,6 +410,33 @@ fn read_local(r: &mut WireReader<'_>) -> Result<LocalPlayerSnap, ProtocolError> 
         inventory: read_inventory_wire(r)?,
     })
 }
+
+fn write_weapon_phase(
+    w: &mut WireWriter<'_>,
+    phase: Option<WeaponState>,
+) -> Result<(), ProtocolError> {
+    match phase {
+        None => w.write_u8(0),
+        Some(WeaponState::Ready) => w.write_u8(1),
+        Some(WeaponState::Firing) => w.write_u8(2),
+        Some(WeaponState::SwitchingUp) => w.write_u8(3),
+        Some(WeaponState::SwitchingDown) => w.write_u8(4),
+        Some(WeaponState::Reloading) => w.write_u8(5),
+    }
+}
+
+fn read_weapon_phase(r: &mut WireReader<'_>) -> Result<Option<WeaponState>, ProtocolError> {
+    match r.read_u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(WeaponState::Ready)),
+        2 => Ok(Some(WeaponState::Firing)),
+        3 => Ok(Some(WeaponState::SwitchingUp)),
+        4 => Ok(Some(WeaponState::SwitchingDown)),
+        5 => Ok(Some(WeaponState::Reloading)),
+        _ => Err(invalid("roster.weapon_phase")),
+    }
+}
+
 fn write_roster(w: &mut WireWriter<'_>, v: &PlayerRosterEntry) -> Result<(), ProtocolError> {
     w.write_u8(v.slot.as_u8())?;
     write_option_tag(w, v.name.as_ref())?;
@@ -421,6 +455,15 @@ fn write_roster(w: &mut WireWriter<'_>, v: &PlayerRosterEntry) -> Result<(), Pro
         write_vec3(w, &pose.velocity)?;
         w.write_f32(pose.yaw, "roster.yaw")?;
         w.write_f32(pose.pitch, "roster.pitch")?;
+        match pose.held_weapon {
+            None => w.write_u8(0)?,
+            Some(weapon) => {
+                w.write_u8(1)?;
+                write_weapon_id(w, &weapon)?;
+            }
+        }
+        write_weapon_phase(w, pose.weapon_phase)?;
+        w.write_bool(pose.crouch)?;
         w.write_bool(pose.firing_laser)?;
         w.write_i16(pose.health)?;
         w.write_i16(pose.armor)?;
@@ -447,6 +490,13 @@ fn read_roster(r: &mut WireReader<'_>) -> Result<PlayerRosterEntry, ProtocolErro
             velocity: read_vec3(r)?,
             yaw: r.read_f32("roster.yaw")?,
             pitch: r.read_f32("roster.pitch")?,
+            held_weapon: match r.read_u8()? {
+                0 => None,
+                1 => Some(read_weapon_id(r)?),
+                _ => return Err(invalid("roster.held_weapon")),
+            },
+            weapon_phase: read_weapon_phase(r)?,
+            crouch: r.read_bool()?,
             firing_laser: r.read_bool()?,
             health: r.read_i16()?,
             armor: r.read_i16()?,
@@ -940,7 +990,7 @@ fn decode_snapshot_raw(bytes: &[u8]) -> Result<SnapshotPacket, ProtocolError> {
 mod tests {
     use super::*;
     use qf_math::Vec3;
-    use qf_sim::combat::WeaponId;
+    use qf_sim::combat::{WeaponId, WeaponState};
     use qf_sim::entities::MoverPose;
     use qf_sim::movement::pmove::{PmType, PmoveState};
 
@@ -1011,6 +1061,9 @@ mod tests {
                     velocity: Vec3::new(-4.0, -5.0, -6.0),
                     yaw: 123.5,
                     pitch: -45.25,
+                    held_weapon: Some(WeaponId::RocketLauncher),
+                    weapon_phase: Some(WeaponState::SwitchingUp),
+                    crouch: true,
                     firing_laser: true,
                     health: 75,
                     armor: 12,
@@ -1080,9 +1133,16 @@ mod tests {
         out
     }
     #[test]
-    fn populated_snapshot_round_trip_preserves_every_field() {
+    fn populated_animation_pose_snapshot_round_trip_preserves_every_field() {
         let value = packet();
         assert_eq!(decode_snapshot(&bytes(&value)).unwrap(), value);
+        let mut reloading = value;
+        reloading.roster_upserts[0]
+            .pose
+            .as_mut()
+            .unwrap()
+            .weapon_phase = Some(WeaponState::Reloading);
+        assert_eq!(decode_snapshot(&bytes(&reloading)).unwrap(), reloading);
     }
     #[test]
     fn empty_full_snapshot_and_freeplay_hud_round_trip() {

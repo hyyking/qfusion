@@ -33,6 +33,13 @@ pub fn hud_layout_path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join("hud.toml"))
 }
 
+/// Resolve the optional audio settings file path.
+///
+/// This is `<config_dir>/audio.toml` when [`config_dir`] succeeds, and `None` otherwise.
+pub fn audio_settings_path() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join("audio.toml"))
+}
+
 /// Resolve the optional character-key bindings file path.
 ///
 /// This is `<config_dir>/keybinds.toml` when [`config_dir`] succeeds, and `None` otherwise.
@@ -48,6 +55,7 @@ mod tests {
     fn derived_paths_share_config_directory() {
         if let Some(config) = config_dir() {
             assert_eq!(hud_layout_path(), Some(config.join("hud.toml")));
+            assert_eq!(audio_settings_path(), Some(config.join("audio.toml")));
             assert_eq!(keybinds_path(), Some(config.join("keybinds.toml")));
             assert_eq!(
                 downloads_dir(),
@@ -55,6 +63,7 @@ mod tests {
             );
         } else {
             assert_eq!(hud_layout_path(), None);
+            assert_eq!(audio_settings_path(), None);
             assert_eq!(keybinds_path(), None);
             assert_eq!(downloads_dir(), None);
         }

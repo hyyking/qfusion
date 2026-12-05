@@ -14,6 +14,7 @@ The original client exposes online server discovery/direct connect, a local-game
 | In-game lobby/pause | Opened after activation for spectators; provides active session actions such as join/team, ready state, options and resume/back routes. |
 | Team selection | Requests Alpha, Beta, Any Team or Spectate through a command; accepted state comes from the server. |
 | Gametype options | Constructed from the server-provided schema. No schema means no options row. |
+| Sound settings | Master-volume slider with pointer dragging and left/right keyboard adjustment; the setting is saved locally. |
 | HUD | Runtime HUD rendering/settings and layout editing using the Canvas overlay. |
 | Screenshot | Headless world-only mode for local map input without `--hud`; network-backed projection for HUD/local-server or remote screenshots. |
 

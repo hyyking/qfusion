@@ -22,7 +22,9 @@ use qf_protocol::{
     ClientId, MAX_DATAGRAM, MonoTime, NetStats, PacketHeader, PacketKind, RejectReason,
     SessionToken, SlotId, SpawnCount, sequence_is_newer,
 };
-use qf_sim::combat::{PlayerInput, Team, WeaponEvent, WeaponId, firing::advance_shooter_weapon};
+use qf_sim::combat::{
+    PlayerInput, Team, WeaponEvent, WeaponId, firing::advance_shooter_weapon,
+};
 use qf_sim::entities::MoverWorld;
 use qf_sim::entities::{DynamicModelView, MapSpawnFilter, MoverPose};
 use qf_sim::movement::bsp_world::BspWorld;
@@ -2094,6 +2096,20 @@ fn apply_net_event_with_echo(
                 context.server_tick,
                 context.now,
             ) {
+                if let WeaponEvent::Fired { player, weapon, .. } = &event {
+                    let actor = *player;
+                    if actor != context.local_slot {
+                        output.events.animation_events.push(
+                            crate::player_animation_inputs::TimedAnimationEvent {
+                                actor,
+                                server_tick: context.server_tick,
+                                kind: crate::player_animation_inputs::PlayerAnimationEventKind::WeaponFired(
+                                    *weapon,
+                                ),
+                            },
+                        );
+                    }
+                }
                 output.events.weapons.push(event);
             }
         }
@@ -2110,9 +2126,32 @@ fn apply_net_event_with_echo(
                 .attributed_movement
                 .push(AttributedMovementEvent {
                     actor: usize::from(actor.as_u8()),
+                    server_tick: context.server_tick,
                     kind,
                     origin,
                 });
+            let actor = usize::from(actor.as_u8());
+            if actor != context.local_slot {
+                output.events.animation_events.push(
+                    crate::player_animation_inputs::TimedAnimationEvent {
+                        actor,
+                        server_tick: context.server_tick,
+                        kind: crate::player_animation_inputs::PlayerAnimationEventKind::Pmove(kind),
+                    },
+                );
+            }
+        }
+        NetGameEvent::Pain { actor, origin: _ } => {
+            let actor = usize::from(actor.as_u8());
+            if actor != context.local_slot {
+                output.events.animation_events.push(
+                    crate::player_animation_inputs::TimedAnimationEvent {
+                        actor,
+                        server_tick: context.server_tick,
+                        kind: crate::player_animation_inputs::PlayerAnimationEventKind::Pain,
+                    },
+                );
+            }
         }
         NetGameEvent::VictimDamage {
             victim,
@@ -2122,6 +2161,13 @@ fn apply_net_event_with_echo(
                 victim: usize::from(victim.as_u8()),
                 applied_damage,
             });
+            output.events.animation_events.push(
+                crate::player_animation_inputs::TimedAnimationEvent {
+                    actor: usize::from(victim.as_u8()),
+                    server_tick: context.server_tick,
+                    kind: crate::player_animation_inputs::PlayerAnimationEventKind::Pain,
+                },
+            );
         }
         NetGameEvent::HitConfirm {
             attacker,
@@ -2377,6 +2423,12 @@ fn process_active_snapshots(active: &mut Active, now: MonoTime) -> Result<bool, 
                 discontinuity |= snapshot_discontinuity;
                 active.recording_discontinuity_pending |= snapshot_discontinuity;
                 active.interp.push(now, &world);
+                append_snapshot_animation_events(
+                    &mut active.effects,
+                    &active.world,
+                    &world,
+                    usize::from(active.spec.local_slot.as_u8()),
+                );
                 active.world = world;
             }
         }
@@ -2437,6 +2489,71 @@ fn apply_local_player_prediction(
     player.origin = prediction.origin();
     player.yaw = predicted_angles[1];
     player.pitch = predicted_angles[0];
+}
+
+fn append_snapshot_animation_events(
+    output: &mut SessionStepOutput,
+    previous: &AuthoritativeWorldState,
+    current: &AuthoritativeWorldState,
+    local_slot: usize,
+) {
+    for (&slot, new_entry) in &current.players {
+        let actor = usize::from(slot);
+        if actor == local_slot {
+            continue;
+        }
+        let Some(new_pose) = new_entry.pose.as_ref() else {
+            continue;
+        };
+        let Some(old_entry) = previous.players.get(&slot) else {
+            continue;
+        };
+        if old_entry.teleport_seq != new_entry.teleport_seq {
+            output.events.animation_events.push(
+                crate::player_animation_inputs::TimedAnimationEvent {
+                    actor,
+                    server_tick: current.server_tick,
+                    kind: crate::player_animation_inputs::PlayerAnimationEventKind::Teleport {
+                        sequence: new_entry.teleport_seq,
+                    },
+                },
+            );
+            continue;
+        }
+        let Some(old_pose) = old_entry.pose.as_ref() else {
+            continue;
+        };
+        let entering_switch_down = matches!(
+            new_pose.weapon_phase,
+            Some(qf_sim::combat::WeaponState::SwitchingDown)
+        ) && !matches!(
+            old_pose.weapon_phase,
+            Some(qf_sim::combat::WeaponState::SwitchingDown)
+        );
+        let entering_switch_up = matches!(
+            new_pose.weapon_phase,
+            Some(qf_sim::combat::WeaponState::SwitchingUp)
+        ) && !matches!(
+            old_pose.weapon_phase,
+            Some(qf_sim::combat::WeaponState::SwitchingUp)
+        );
+        if old_pose.held_weapon != new_pose.held_weapon
+            || entering_switch_down
+            || entering_switch_up
+        {
+            output.events.animation_events.push(
+                crate::player_animation_inputs::TimedAnimationEvent {
+                    actor,
+                    server_tick: current.server_tick,
+                    kind: crate::player_animation_inputs::PlayerAnimationEventKind::WeaponSwitch {
+                        previous: old_pose.held_weapon,
+                        held: new_pose.held_weapon,
+                        phase: new_pose.weapon_phase,
+                    },
+                },
+            );
+        }
+    }
 }
 
 fn update_camera_role(active: &mut Active) {
@@ -2779,6 +2896,10 @@ fn merge_step_output(output: &mut SessionStepOutput, mut additional: SessionStep
         .append(&mut additional.events.attributed_movement);
     output
         .events
+        .animation_events
+        .append(&mut additional.events.animation_events);
+    output
+        .events
         .visibility
         .append(&mut additional.events.visibility);
     output
@@ -3104,6 +3225,11 @@ impl ClientConn<Active> {
                         .unwrap_or_else(|| format!("PLAYER {}", player.slot.as_u8())),
                     team: player.team,
                     origin: pose.origin,
+                    velocity: pose.velocity,
+                    held_weapon: pose.held_weapon,
+                    weapon_phase: pose.weapon_phase,
+                    crouch: pose.crouch,
+                    teleport_seq: player.teleport_seq,
                     yaw: pose.yaw,
                     pitch: pose.pitch,
                     alive: player.alive,
@@ -3117,6 +3243,17 @@ impl ClientConn<Active> {
                 name: active.core.config.name.clone(),
                 team: local.team,
                 origin: local.pmove.origin,
+                velocity: active.prediction.velocity(),
+                held_weapon: local
+                    .inventory
+                    .as_ref()
+                    .and_then(|inventory| inventory.selected()),
+                weapon_phase: local
+                    .inventory
+                    .as_ref()
+                    .map(|inventory| inventory.state()),
+                crouch: local.pmove.maxs == qf_sim::movement::pmove::PLAYER_CROUCH_MAXS,
+                teleport_seq: local.teleport_seq,
                 yaw: local.pmove.view_angles[1],
                 pitch: local.pmove.view_angles[0],
                 alive: local.alive,
@@ -3175,6 +3312,8 @@ impl ClientConn<Active> {
             SpectatorMode::FreeFly => None,
         };
         let (_, predicted_angles) = active.prediction.view();
+        let usercmd_view_angles = active.prediction.usercmd_view().to_array();
+        let view_delta_active = active.prediction.view_delta_active();
         let local_presentation = interpolated_local_presentation(active);
         let (eye, view_angles, velocity, health, armor, alive, inventory) = if let Some(target) =
             chase
@@ -3318,7 +3457,10 @@ impl ClientConn<Active> {
             local_team: local.team,
             eye,
             sim_view_angles: view_angles,
+            usercmd_view_angles,
+            view_delta_active,
             velocity,
+            presentation_time: interpolated.map(|p| p.presentation_time),
             zoom_time: active.prediction.zoom_time(),
             health,
             armor,
@@ -3375,10 +3517,14 @@ impl ClientConn<Active> {
     }
     /// Returns the stable slot-sorted network player extensions.
     pub fn network_players(&self) -> Vec<NetPlayerView> {
-        self.state
-            .world
-            .players
-            .values()
+        let players = self
+            .state
+            .presentation
+            .as_ref()
+            .map(|presentation| presentation.players.clone())
+            .unwrap_or_else(|| self.state.world.players.values().cloned().collect());
+        players
+            .iter()
             .filter_map(|p| {
                 let pose = p.pose.as_ref()?;
                 Some(NetPlayerView {
@@ -3387,6 +3533,9 @@ impl ClientConn<Active> {
                     is_carrier: p.is_carrier,
                     firing_laser: pose.firing_laser,
                     teleport_seq: p.teleport_seq,
+                    held_weapon: pose.held_weapon,
+                    weapon_phase: pose.weapon_phase,
+                    crouch: pose.crouch,
                     velocity: pose.velocity,
                     health: pose.health,
                     armor: pose.armor,
@@ -6097,7 +6246,7 @@ mod tests {
     }
 
     #[test]
-    fn actual_feedback_is_exported_without_spatial_data() {
+    fn actual_feedback_and_pain_marker_are_exported_without_damage_spatial_payload() {
         let mut output = SessionStepOutput::default();
         apply_net_event(
             &mut output,
@@ -6118,6 +6267,31 @@ mod tests {
             }]
         );
         assert!(output.events.attributed_movement.is_empty());
+        assert!(output.events.animation_events.iter().any(|event| {
+            event.actor == 2
+                && event.server_tick == 8
+                && event.kind
+                    == crate::player_animation_inputs::PlayerAnimationEventKind::Pain
+        }));
+
+        let mut remote = SessionStepOutput::default();
+        apply_net_event(
+            &mut remote,
+            NetGameEvent::Pain {
+                actor: SlotId::new(3).unwrap(),
+                origin: Vec3::new(10.0, 20.0, 30.0),
+            },
+            2,
+            9,
+            &mut BTreeMap::new(),
+            true,
+        );
+        assert!(remote.events.animation_events.iter().any(|event| {
+            event.actor == 3
+                && event.server_tick == 9
+                && event.kind
+                    == crate::player_animation_inputs::PlayerAnimationEventKind::Pain
+        }));
     }
 
     #[test]

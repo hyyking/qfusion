@@ -96,6 +96,7 @@ pub(crate) fn with_player_mut<R>(
     let entity = roster_entity(world, slot)?;
     let mut player = get_player(world, slot)?;
     let previous_team = player.team;
+    let previous_alive = player.alive;
     let previous_origin = player.origin;
     let result = f(&mut player);
     if player.team.is_spectator() {
@@ -194,6 +195,9 @@ pub(crate) fn with_player_mut<R>(
                 entity_mut.insert(next);
             }
         }
+    }
+    if previous_alive != player.alive || !player.alive {
+        super::clear_weapon_reactions(world, entity);
     }
     if !player.alive {
         if let Some(mut laser) = world.get_mut::<super::super::replication::FiringLaser>(entity) {

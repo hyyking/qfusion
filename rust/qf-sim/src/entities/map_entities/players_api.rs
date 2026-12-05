@@ -119,8 +119,10 @@ impl MapEntities {
     #[allow(clippy::collapsible_if)]
     pub fn set_alive(&mut self, slot: u8, alive: bool) {
         if let Some(entity) = players::entity_of(&mut self.world, slot) {
-            if self.world.get::<Alive>(entity).is_some_and(|value| value.0) == alive {
+            let was_alive = self.world.get::<Alive>(entity).is_some_and(|value| value.0);
+            if was_alive == alive {
                 if !alive {
+                    players::clear_weapon_reactions(&mut self.world, entity);
                     if let Some(mut laser) = self
                         .world
                         .get_mut::<super::super::replication::FiringLaser>(entity)
@@ -141,6 +143,7 @@ impl MapEntities {
             self.world
                 .entity_mut(entity)
                 .insert((Alive(alive), Damageable(alive && !noclip && !spectator)));
+            players::clear_weapon_reactions(&mut self.world, entity);
             if !alive {
                 if let Some(mut laser) = self
                     .world
@@ -186,6 +189,12 @@ impl MapEntities {
             {
                 laser.0 = false;
             }
+        }
+    }
+    /// Clears pending weapon reactions and their movement timers for a respawn.
+    pub fn reset_player_weapon_reactions(&mut self, slot: u8) {
+        if let Some(entity) = players::entity_of(&mut self.world, slot) {
+            players::clear_weapon_reactions(&mut self.world, entity);
         }
     }
     /// Replaces the authoritative player pose and view angles for `slot`.

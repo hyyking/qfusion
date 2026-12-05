@@ -2,7 +2,7 @@
 
 use crate::types::{HEADER_LEN, MAX_DATAGRAM, PROTOCOL_MAGIC, PROTOCOL_VERSION, ProtocolError};
 
-/// The two top-level packet kinds in protocol version 3.
+/// The two top-level packet kinds in protocol version 4.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PacketKind {
     Handshake = 1,
@@ -38,7 +38,7 @@ pub struct PacketHeader {
     pub tick: u32,
 }
 
-/// Encode a version-3 packet header into scratch space.
+/// Encode a version-4 packet header into scratch space.
 ///
 /// Only the fixed 28-byte header is written. `payload_len` is independently
 /// bounded to ensure that the complete datagram cannot exceed 1,200 bytes.
@@ -65,7 +65,7 @@ pub fn encode_header(
     Ok(())
 }
 
-/// Decode and validate a complete version-3 packet datagram header.
+/// Decode and validate a complete version-4 packet datagram header.
 pub fn decode_header(bytes: &[u8]) -> Result<PacketHeader, ProtocolError> {
     let actual = bytes.len();
     if actual < HEADER_LEN {

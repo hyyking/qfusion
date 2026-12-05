@@ -1,4 +1,4 @@
-//! Static md3 props (items, weapons, flags): render-only, driven by placements and time.
+//! Model props and per-instance skeletal poses, driven by placements and time.
 //!
 //! Props describe VFS model placements and baked light in world coordinates.  A
 //! [`crate::model::ModelRenderer`] loads MD3/IQM surfaces lazily, caches textures and pipelines, and
@@ -14,7 +14,7 @@
 pub mod mesh;
 use mesh::{
     InstanceUniform, Model, PipelineKey, ViewUniform, build_iqm_surfaces, build_surfaces,
-    model_cache_key,
+    iqm_vertices, model_cache_key,
 };
 pub use mesh::{strip_extension, surface_looks, tag_matrix};
 
@@ -25,14 +25,32 @@ use crate::world::Content;
 use qf_content::assets::entity_models::models_for_classname;
 use qf_content::assets::{AssetKind, AssetReference, StaticModel};
 use qf_content::bsp::lightgrid::{GridLight, LightGrid};
+use qf_content::iqm::{IqmAnimationRig, IqmBoneRotation, IqmFrameSample};
 use qf_math::{Mat4, Vec3, Vec4};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use wgpu::util::DeviceExt;
 
 const SPIN_DEG_PER_SEC: f32 = 90.0;
 const BOB_AMPLITUDE: f32 = 3.0;
 const BOB_HZ: f32 = 0.5;
 #[cfg(test)]
 const MIN_ITEM_AMBIENT: f32 = 0.1;
+
+/// Skeletal frames and bone rotations for one independently animated IQM instance.
+#[derive(Clone, Debug)]
+pub struct SkeletalPose {
+    /// Interpolated lower-body animation.
+    pub lower: IqmFrameSample,
+    /// Interpolated upper-body animation.
+    pub upper: IqmFrameSample,
+    /// Root of the upper-body subtree, or the whole skeleton when absent.
+    pub upper_root: Option<usize>,
+    /// Additional local rotations applied before mounting the skeleton.
+    pub rotations: Vec<IqmBoneRotation>,
+    /// Lower-body pitch and roll in degrees, applied to the model transform.
+    pub root_pitch_roll: [f32; 2],
+}
 
 /// A render-only model instance associated with a mutable or entity-driven prop.
 ///
@@ -56,6 +74,8 @@ pub struct DynamicProp {
     pub yaw_degrees: f32,
     /// Whether the prop uses the shared item spin/bob transform.
     pub animated: bool,
+    /// Optional per-instance IQM skeletal pose.
+    pub skeletal_pose: Option<SkeletalPose>,
     /// Initial or current draw visibility.
     pub visible: bool,
     /// Baked and/or sampled light used by the model instance.
@@ -65,9 +85,8 @@ pub struct DynamicProp {
 impl DynamicProp {
     /// Constructs a non-attached, non-animated player model instance.
     ///
-    /// Player props do not spin or bob. Attachments can be represented through
-    /// [`Prop::attach_to_tag`] but this convenience constructor intentionally leaves
-    /// attachment unset.
+    /// Player props do not spin or bob. Set [`DynamicProp::skeletal_pose`] to animate
+    /// an IQM instance. This constructor leaves the pose and attachment unset.
     pub fn player(
         stable_id: u32,
         model: String,
@@ -85,6 +104,7 @@ impl DynamicProp {
             origin,
             yaw_degrees,
             animated: false,
+            skeletal_pose: None,
             visible,
             light,
         }
@@ -203,6 +223,12 @@ struct PlacedProp {
     model: Option<usize>,
     prop: Prop,
     local: Mat4,
+    skeletal_id: Option<u32>,
+}
+
+struct SkeletalBuffers {
+    model: usize,
+    vertices: Vec<wgpu::Buffer>,
 }
 
 /// GPU renderer for static, entity, attached, and dynamic MD3/IQM props.
@@ -233,6 +259,9 @@ pub struct ModelRenderer {
     instance_bg: wgpu::BindGroup,
     instance_stride: u64,
     models: Vec<Model>,
+    skeletal_rigs: HashMap<String, Result<Arc<IqmAnimationRig>, String>>,
+    skeletal_buffers: HashMap<u32, SkeletalBuffers>,
+    skeletal_errors: HashSet<u32>,
     props: Vec<PlacedProp>,
     dynamic_props: Vec<PlacedProp>,
     visible: Vec<bool>,
@@ -370,6 +399,9 @@ impl ModelRenderer {
             instance_bg,
             instance_stride,
             models: Vec::new(),
+            skeletal_rigs: HashMap::new(),
+            skeletal_buffers: HashMap::new(),
+            skeletal_errors: HashSet::new(),
             props: Vec::with_capacity(props.len()),
             dynamic_props: Vec::new(),
             visible: props.iter().map(|prop| prop.visible).collect(),
@@ -455,7 +487,7 @@ impl ModelRenderer {
                         }
                     }
                     StaticModel::Iqm(parsed) => {
-                        for surface in &parsed.surfaces {
+                        for (mesh_index, surface) in parsed.surfaces.iter().enumerate() {
                             build_iqm_surfaces(
                                 device,
                                 queue,
@@ -467,6 +499,7 @@ impl ModelRenderer {
                                 content,
                                 &mut self.textures,
                                 &mut self.pipelines,
+                                mesh_index,
                                 surface,
                                 &mut surfaces,
                             );
@@ -506,15 +539,100 @@ impl ModelRenderer {
                     })
             })
             .unwrap_or(Mat4::IDENTITY);
-        PlacedProp { model, prop, local }
+        PlacedProp {
+            model,
+            prop,
+            local,
+            skeletal_id: None,
+        }
+    }
+
+    fn update_skeletal_buffers(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        content: &Content,
+        dynamic: &DynamicProp,
+        model_id: usize,
+        pose: &SkeletalPose,
+    ) -> Result<(), String> {
+        if !pose.root_pitch_roll.iter().all(|angle| angle.is_finite()) {
+            return Err("non-finite skeletal root angles".to_owned());
+        }
+        let key = model_cache_key(&dynamic.model, None);
+        let rig = self
+            .skeletal_rigs
+            .entry(key)
+            .or_insert_with(|| {
+                let source = content
+                    .iqm(&dynamic.model)
+                    .map_err(|error| error.to_string())?;
+                IqmAnimationRig::new(source)
+                    .map(Arc::new)
+                    .map_err(|error| error.to_string())
+            })
+            .clone()?;
+        let baked = rig
+            .bake(pose.lower, pose.upper, pose.upper_root, &pose.rotations)
+            .map_err(|error| error.to_string())?;
+        let model = &self.models[model_id];
+        let vertices = model
+            .surfaces
+            .iter()
+            .map(|surface| {
+                let (mesh_index, color) = surface
+                    .iqm_mesh
+                    .ok_or_else(|| "skeletal pose supplied for a non-IQM model".to_owned())?;
+                let mesh = baked
+                    .surfaces
+                    .get(mesh_index)
+                    .ok_or_else(|| format!("missing animated IQM surface {mesh_index}"))?;
+                let vertices = iqm_vertices(mesh, color);
+                if bytemuck::cast_slice::<_, u8>(&vertices).len() as u64
+                    != surface.vertex_buf.size()
+                {
+                    return Err(format!("animated IQM surface {mesh_index} changed size"));
+                }
+                Ok(vertices)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+
+        if let Some(buffers) = self
+            .skeletal_buffers
+            .get_mut(&dynamic.stable_id)
+            .filter(|buffers| buffers.model == model_id && buffers.vertices.len() == vertices.len())
+        {
+            for (buffer, vertices) in buffers.vertices.iter().zip(&vertices) {
+                queue.write_buffer(buffer, 0, bytemuck::cast_slice(vertices));
+            }
+        } else {
+            let vertices = vertices
+                .iter()
+                .map(|vertices| {
+                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("animated IQM vertices"),
+                        contents: bytemuck::cast_slice(vertices),
+                        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    })
+                })
+                .collect();
+            self.skeletal_buffers.insert(
+                dynamic.stable_id,
+                SkeletalBuffers {
+                    model: model_id,
+                    vertices,
+                },
+            );
+        }
+        Ok(())
     }
 
     /// Replaces the dynamic-prop list and marks instance data dirty.
     ///
     /// Dynamic props are sorted by `stable_id` for deterministic placement, resolved
     /// against `content`, and appended after static props in the instance buffer.
-    /// Existing static props and visibility entries are unchanged.  A call can increase
-    /// instance capacity but does not upload data until [`crate::model::ModelRenderer::prepare`].
+    /// Existing static props and visibility entries are unchanged. Skeletal vertex data
+    /// is updated immediately; instance uniforms are uploaded by [`Self::prepare`].
     pub fn set_dynamic_props(
         &mut self,
         device: &wgpu::Device,
@@ -524,10 +642,38 @@ impl ModelRenderer {
     ) {
         let mut sorted = dynamic.to_vec();
         sort_dynamic_props(&mut sorted);
-        let placed = sorted
-            .iter()
-            .map(|dynamic| self.place_prop(device, queue, content, dynamic.as_prop()))
-            .collect();
+        let mut active_skeletons = HashSet::new();
+        let mut placed = Vec::with_capacity(sorted.len());
+        for dynamic in &sorted {
+            let mut prop = self.place_prop(device, queue, content, dynamic.as_prop());
+            if let (Some(pose), Some(model_id)) = (&dynamic.skeletal_pose, prop.model) {
+                active_skeletons.insert(dynamic.stable_id);
+                match self.update_skeletal_buffers(device, queue, content, dynamic, model_id, pose)
+                {
+                    Ok(()) => {
+                        prop.skeletal_id = Some(dynamic.stable_id);
+                        prop.local =
+                            helpers::root_pitch_roll_matrix(pose.root_pitch_roll) * prop.local;
+                        self.skeletal_errors.remove(&dynamic.stable_id);
+                    }
+                    Err(error) => {
+                        if self.skeletal_errors.insert(dynamic.stable_id) {
+                            tracing::error!(
+                                model = %dynamic.model,
+                                entity = dynamic.stable_id,
+                                %error,
+                                "failed to animate model; drawing its static pose"
+                            );
+                        }
+                    }
+                }
+            }
+            placed.push(prop);
+        }
+        self.skeletal_buffers
+            .retain(|id, _| active_skeletons.contains(id));
+        self.skeletal_errors
+            .retain(|id| active_skeletons.contains(id));
         self.replace_dynamic_props(device, queue, placed);
     }
 
@@ -724,17 +870,22 @@ impl ModelRenderer {
         };
         let offset = (index as u64 * self.instance_stride) as u32;
         pass.set_bind_group(1, &self.instance_bg, &[offset]);
-        for surface in model
-            .surfaces
-            .iter()
-            .filter(|surface| surface.blended == blended)
-        {
+        let animated = placed
+            .skeletal_id
+            .and_then(|id| self.skeletal_buffers.get(&id));
+        for (surface_index, surface) in model.surfaces.iter().enumerate() {
+            if surface.blended != blended {
+                continue;
+            }
             if *last_pipeline != Some(surface.pipeline) {
                 pass.set_pipeline(&self.pipelines[surface.pipeline].1);
                 *last_pipeline = Some(surface.pipeline);
             }
             pass.set_bind_group(2, &surface.texture_bg, &[]);
-            pass.set_vertex_buffer(0, surface.vertex_buf.slice(..));
+            let vertex_buf = animated
+                .map(|buffers| &buffers.vertices[surface_index])
+                .unwrap_or(&surface.vertex_buf);
+            pass.set_vertex_buffer(0, vertex_buf.slice(..));
             pass.set_index_buffer(surface.index_buf.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..surface.index_count, 0, 0..1);
         }

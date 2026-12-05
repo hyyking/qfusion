@@ -2,13 +2,13 @@
 //!
 //! The private ECS contains generic map entities, players, movers, projectiles,
 //! and simulation timers. Game-specific policy and presentation are owned by
-//! higher layers and are not retained by this simulation.
+//! higher layers. The generic team-based flag is retained for combat reactions.
 //!
 //! Full player ticks run the deterministic phases `Movement -> Weapons -> Touch
 //! -> Movers -> Timers -> Replication -> Finish`. The public API exposes stable
 //! lump indices and player slots, never Bevy entities.
 //!
-//! Spawn filtering is supplied transiently through [`MapSpawnFilter`](crate::entities::MapSpawnFilter):
+//! Spawn and team policy is supplied through [`MapSpawnFilter`](crate::entities::MapSpawnFilter):
 //!
 //! ```rust
 //! use qf_math::Vec3;

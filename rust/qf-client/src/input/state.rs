@@ -62,6 +62,8 @@ pub const MAX_PITCH: f32 = 89.0;
 pub struct InputState {
     /// Current pitch, yaw, roll in degrees; mouse and arrow updates accumulate here.
     pub view_angles: [f32; 3],
+    /// Server-written angle offset between the visible view and legacy usercmd angles.
+    command_angle_offset: [f32; 3],
     /// Physical Winit key codes currently held.
     pub pressed_keys: HashSet<KeyCode>,
     /// Whether the right mouse button is currently held.
@@ -95,6 +97,7 @@ impl InputState {
     pub fn new(view_angles: [f32; 3], sensitivity: f32, fov: f32) -> Self {
         Self {
             view_angles,
+            command_angle_offset: [0.0; 3],
             pressed_keys: HashSet::new(),
             right_mouse_down: false,
             weapon_input: WeaponInput::default(),
@@ -486,7 +489,9 @@ impl InputState {
             0.0
         };
 
-        let command = WalkCommand {
+        self.view_angles = view_angles;
+        let command_view_angles = self.command_view_angles();
+        WalkCommand {
             forward: if gameplay_allowed {
                 self.key_axis(KeyCode::KeyW, KeyCode::KeyS)
             } else {
@@ -500,17 +505,57 @@ impl InputState {
             up,
             special: gameplay_allowed && (self.pending_special_edge || self.right_mouse_down),
             zoom: gameplay_allowed && self.shift_held(),
-            view_angles: qf_math::ViewAngles::from_array(view_angles),
-        };
-        self.view_angles = view_angles;
-        command
+            view_angles: qf_math::ViewAngles::from_array(command_view_angles),
+        }
     }
-    /// Merge a simulation view with client look state after a simulation step.
+
+    /// Replace the visible and user-command baselines with the same camera-owned view.
+    pub fn adopt_view_angles(&mut self, view_angles: [f32; 3]) {
+        self.view_angles = view_angles;
+        self.command_angle_offset = [0.0; 3];
+    }
+
+    /// Merge a predicted and user-command view with client look state after a step.
     ///
     /// Explicit teleports or gametype respawns (`rewritten`) replace the client view with
-    /// `sim_angles`; otherwise normal frame/tick catch-up keeps the client-owned view.
-    pub fn sync_view_after_step(&mut self, sim_angles: [f32; 3], rewritten: bool) {
-        self.view_angles = view_after_frame(self.view_angles, sim_angles, rewritten);
+    /// `sim_angles` and derive the raw usercmd offset from `command_angles`; otherwise normal
+    /// frame/tick catch-up keeps the client-owned view.
+    pub fn sync_view_after_step(
+        &mut self,
+        sim_angles: [f32; 3],
+        command_angles: [f32; 3],
+        view_delta_active: bool,
+        rewritten: bool,
+    ) {
+        let mut next_view = view_after_frame(self.view_angles, sim_angles, rewritten);
+        if rewritten {
+            let command = if view_delta_active {
+                let current_command = self.command_view_angles();
+                for index in 0..3 {
+                    next_view[index] +=
+                        carried_angle_delta(current_command[index], command_angles[index], index);
+                }
+                current_command
+            } else {
+                command_angles
+            };
+            self.command_angle_offset =
+                std::array::from_fn(|index| next_view[index] - command[index]);
+        }
+        self.view_angles = next_view;
+    }
+
+    fn command_view_angles(&self) -> [f32; 3] {
+        std::array::from_fn(|index| self.view_angles[index] - self.command_angle_offset[index])
+    }
+}
+
+fn carried_angle_delta(current: f32, authority: f32, index: usize) -> f32 {
+    let delta = current - authority;
+    if index == 1 {
+        (delta + 180.0).rem_euclid(360.0) - 180.0
+    } else {
+        delta
     }
 }
 
@@ -534,7 +579,7 @@ mod tests {
             state.on_mouse_motion((0.5, 0.0));
             let stale = [0.0, 10.0, 0.0];
             let command = state.step_frame_input(Duration::ZERO, 0, true, true);
-            state.sync_view_after_step(stale, false);
+            state.sync_view_after_step(stale, stale, false, false);
             assert_eq!(command.view_angles.to_array()[1], state.view_angles[1]);
         }
         assert!((state.view_angles[1] - (10.0 - 99.0 * 0.033)).abs() < 0.001);
@@ -564,12 +609,53 @@ mod tests {
     #[test]
     fn teleport_or_spawn_overrides_client_view() {
         let mut state = InputState::new([0.0, 1.0, 0.0], 3.0, 100.0);
-        state.sync_view_after_step([0.0, 90.0, 0.0], true);
+        state.sync_view_after_step([0.0, 90.0, 0.0], [0.0, 1.0, 0.0], false, true);
         assert_eq!(state.view_angles, [0.0, 90.0, 0.0]);
         assert_eq!(
             view_after_frame([0.0, 1.0, 0.0], [0.0, 90.0, 0.0], true),
             [0.0, 90.0, 0.0]
         );
+    }
+
+    #[test]
+    fn teleport_rewrite_keeps_usercmd_angles_on_the_old_baseline() {
+        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        state.sync_view_after_step([0.0, 90.0, 0.0], [0.0; 3], true, true);
+
+        let exit = state.step_frame_input(Duration::ZERO, 0, true, true);
+        assert_eq!(exit.view_angles.to_array(), [0.0; 3]);
+        assert_eq!(state.view_angles, [0.0, 90.0, 0.0]);
+
+        let degrees = DEGREES_PER_COUNT * state.sensitivity;
+        state.mouse_delta = [-5.0_f64 / f64::from(degrees), 0.0];
+        let moved = state.step_frame_input(Duration::ZERO, 0, true, true);
+        assert!((moved.view_angles.to_array()[1] - 5.0).abs() < 0.001);
+        assert!((state.view_angles[1] - 95.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn teleport_rewrite_preserves_mouse_motion_from_a_zero_tick_frame() {
+        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        let degrees = DEGREES_PER_COUNT * state.sensitivity;
+        state.mouse_delta = [-5.0_f64 / f64::from(degrees), 0.0];
+        let pending = state.step_frame_input(Duration::ZERO, 0, true, true);
+        assert!((pending.view_angles.to_array()[1] - 5.0).abs() < 0.001);
+
+        state.sync_view_after_step([0.0, 90.0, 0.0], [0.0; 3], true, true);
+        assert!((state.view_angles[1] - 95.0).abs() < 0.001);
+
+        let replayed = state.step_frame_input(Duration::ZERO, 0, true, true);
+        assert!((replayed.view_angles.to_array()[1] - 5.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn spawn_rebase_adopts_the_authoritative_usercmd_baseline() {
+        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        state.sync_view_after_step([0.0, 90.0, 0.0], [0.0, 90.0, 0.0], false, true);
+
+        let command = state.step_frame_input(Duration::ZERO, 0, true, true);
+        assert_eq!(command.view_angles.to_array(), [0.0, 90.0, 0.0]);
+        assert_eq!(state.view_angles, [0.0, 90.0, 0.0]);
     }
 
     #[test]

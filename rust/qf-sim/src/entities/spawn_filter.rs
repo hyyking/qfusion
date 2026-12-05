@@ -1,11 +1,11 @@
-//! Transient, game-agnostic policy for selecting map entities at spawn time.
+//! Game-agnostic policy for map spawning and team-based combat.
 
-/// Pure map-spawn policy consumed during construction and not retained in the ECS.
+/// Map-spawn policy whose team-based flag is retained for combat reactions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MapSpawnFilter {
     /// Mode tag matched case-insensitively against entity `gametype` / `not_gametype` keys.
     pub mode_tag: String,
-    /// Whether team-only entity filtering applies.
+    /// Whether team-only entity filtering and friendly-hit rules apply.
     pub team_based: bool,
     /// Maximum players per team (`0` means unlimited).
     pub max_players_in_team: i32,

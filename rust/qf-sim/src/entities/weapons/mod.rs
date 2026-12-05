@@ -11,7 +11,8 @@ use qf_content::assets::paths::{models, sounds};
 use crate::combat::firing::{PlayerInput, Projectile, WeaponEvent};
 use crate::combat::weapons::WeaponId;
 
-use super::components::{Alive, Damageable, Health, Hitbox, Knockback, Slot};
+use super::components::{Alive, Damageable, Health, Hitbox, Knockback, Slot, WeaponReaction};
+use super::players::TeamC;
 
 pub(super) use fire::step_weapon_state_and_fire;
 pub(super) use projectiles::{apply_knockback, step_projectiles};
@@ -81,7 +82,9 @@ pub(super) type TargetQueryData = (
     &'static mut Health,
     &'static mut Alive,
     &'static mut Damageable,
+    &'static TeamC,
     Option<&'static mut Knockback>,
+    &'static mut WeaponReaction,
 );
 pub(super) type TargetQueryFilter = With<Slot>;
 pub(super) type ShotQueryData = (Entity, &'static mut Shot);

@@ -33,16 +33,17 @@ const MAX_SNAPSHOT_CANDIDATES: usize = 64;
 const MAX_DATAGRAM: usize = qf_protocol::types::MAX_DATAGRAM;
 type ServerEndpoint = SessionEndpoint<S2CReliable, C2SReliable>;
 const LEGACY_PROTOCOL_VERSION: u8 = 2;
-const LEGACY_VERSION_MISMATCH_TEXT: &str = "Server requires QFNP v3";
+const LEGACY_PROTOCOL_V3: u8 = 3;
+const LEGACY_VERSION_MISMATCH_TEXT: &str = "Server requires QFNP v4";
 
-// Read only the stable legacy Hello envelope; never pass a v2 body to the v3 decoder.
-fn legacy_v2_hello_nonce(bytes: &[u8]) -> Option<u64> {
+// Read only the stable legacy Hello envelope; never pass a v2/v3 body to the v4 decoder.
+fn legacy_hello_nonce(bytes: &[u8]) -> Option<u64> {
     let header_len = qf_protocol::types::HEADER_LEN;
     if bytes.len() < header_len + 12 || bytes.len() > MAX_DATAGRAM {
         return None;
     }
     if bytes.get(..4)? != &qf_protocol::types::PROTOCOL_MAGIC[..]
-        || bytes[4] != LEGACY_PROTOCOL_VERSION
+        || !matches!(bytes[4], LEGACY_PROTOCOL_VERSION | LEGACY_PROTOCOL_V3)
         || bytes[5] != PacketKind::Handshake as u8
     {
         return None;
@@ -58,6 +59,9 @@ fn legacy_v2_hello_nonce(bytes: &[u8]) -> Option<u64> {
         return None;
     }
     let client_nonce = u64::from_be_bytes(payload.get(1..9)?.try_into().ok()?);
+    if payload.get(9).copied()? != bytes[4] {
+        return None;
+    }
     let name_len = usize::from(u16::from_be_bytes(payload.get(10..12)?.try_into().ok()?));
     if client_nonce == 0 || payload.len() != 12 + name_len {
         return None;
@@ -66,10 +70,29 @@ fn legacy_v2_hello_nonce(bytes: &[u8]) -> Option<u64> {
     Some(client_nonce)
 }
 
+fn legacy_v2_hello_nonce(bytes: &[u8]) -> Option<u64> {
+    if bytes.get(4).copied() == Some(LEGACY_PROTOCOL_VERSION) {
+        legacy_hello_nonce(bytes)
+    } else {
+        None
+    }
+}
+
 fn legacy_v2_version_mismatch_datagram(
     client_nonce: u64,
     max_reply_len: usize,
 ) -> Result<Option<BoundedDatagram>, ProtocolError> {
+    legacy_version_mismatch_datagram(LEGACY_PROTOCOL_VERSION, client_nonce, max_reply_len)
+}
+
+fn legacy_version_mismatch_datagram(
+    legacy_version: u8,
+    client_nonce: u64,
+    max_reply_len: usize,
+) -> Result<Option<BoundedDatagram>, ProtocolError> {
+    if !matches!(legacy_version, LEGACY_PROTOCOL_VERSION | LEGACY_PROTOCOL_V3) {
+        return Ok(None);
+    }
     const REJECT_PREFIX_LEN: usize = 1 + 8 + 1 + 2;
     let header_len = qf_protocol::types::HEADER_LEN;
     if client_nonce == 0 || max_reply_len < header_len + REJECT_PREFIX_LEN {
@@ -79,8 +102,8 @@ fn legacy_v2_version_mismatch_datagram(
     let available_message_len = max_reply_len.saturating_sub(header_len + REJECT_PREFIX_LEN);
     let message = if available_message_len >= LEGACY_VERSION_MISMATCH_TEXT.len() {
         LEGACY_VERSION_MISMATCH_TEXT
-    } else if available_message_len >= "Use v3".len() {
-        "Use v3"
+    } else if available_message_len >= "Use v4".len() {
+        "Use v4"
     } else {
         ""
     };
@@ -92,10 +115,10 @@ fn legacy_v2_version_mismatch_datagram(
         return Ok(None);
     }
 
-    // Legacy v2 ConnectRejected: tag 4, nonce, VersionMismatch tag 0, then a u16 string.
+    // Legacy v2/v3 ConnectRejected: tag 4, nonce, VersionMismatch tag 0, then a u16 string.
     let mut bytes = [0_u8; MAX_DATAGRAM];
     bytes[..4].copy_from_slice(&qf_protocol::types::PROTOCOL_MAGIC);
-    bytes[4] = LEGACY_PROTOCOL_VERSION;
+    bytes[4] = legacy_version;
     bytes[5] = PacketKind::Handshake as u8;
     bytes[6..8].copy_from_slice(&(payload_len as u16).to_be_bytes());
     let mut offset = header_len;
@@ -333,6 +356,7 @@ pub(crate) struct Impl {
     poll_cursor: Option<SocketAddr>,
     next_command_id: u64,
     pending_command_replies: BTreeMap<u64, (SocketAddr, SlotId, bool)>,
+    pending_initial_team_feedback: VecDeque<(SocketAddr, SlotId, Team)>,
     replication_snapshot_cache: Option<ReplicationSnapshotCache>,
 }
 
@@ -399,6 +423,7 @@ impl Impl {
             poll_cursor: None,
             next_command_id: 1,
             pending_command_replies: BTreeMap::new(),
+            pending_initial_team_feedback: VecDeque::new(),
             replication_snapshot_cache: None,
         })
     }
@@ -421,11 +446,13 @@ impl Impl {
         }
         let header = match decode_header(bytes) {
             Ok(header) => header,
-            Err(ProtocolError::UnsupportedVersion(LEGACY_PROTOCOL_VERSION)) => {
+            Err(ProtocolError::UnsupportedVersion(legacy_version))
+                if matches!(legacy_version, LEGACY_PROTOCOL_VERSION | LEGACY_PROTOCOL_V3) =>
+            {
                 if self.outbound.len() < MAX_QUEUED_OUTBOUND
-                    && let Some(client_nonce) = legacy_v2_hello_nonce(bytes)
+                    && let Some(client_nonce) = legacy_hello_nonce(bytes)
                     && let Some(datagram) =
-                        legacy_v2_version_mismatch_datagram(client_nonce, bytes.len())
+                        legacy_version_mismatch_datagram(legacy_version, client_nonce, bytes.len())
                             .map_err(protocol_error)?
                 {
                     self.outbound.push_back(Outbound { addr, datagram });
@@ -1025,6 +1052,10 @@ impl Impl {
                             peer.phase = PeerPhase::Active(active);
                         }
                     }
+                    if team.is_playing() {
+                        self.pending_initial_team_feedback
+                            .push_back((addr, slot, team));
+                    }
                 }
             }
             C2SReliable::RequestFullSnapshot => {
@@ -1524,6 +1555,28 @@ impl Impl {
                 active.acked_cmd_seq = sequence;
             }
         }
+        let pending_initial_team_feedback = std::mem::take(&mut self.pending_initial_team_feedback);
+        for (addr, slot, requested_team) in pending_initial_team_feedback {
+            let peer_active = self
+                .peer(addr)
+                .is_some_and(|peer| peer.slot == slot && peer.is_active());
+            if peer_active && let Some(rejected_team) = self.game.take_initial_team_rejection(slot)
+            {
+                let team_name = match rejected_team {
+                    Team::Alpha => "Alpha",
+                    Team::Beta => "Beta",
+                    Team::Spectator => "Spectator",
+                };
+                debug_assert_eq!(rejected_team, requested_team);
+                self.queue_peer_message(
+                    addr,
+                    S2CReliable::ServerPrint {
+                        kind: PrintKind::CommandError,
+                        text: format!("Team {team_name} is FULL"),
+                    },
+                )?;
+            }
+        }
         self.resolve_game_command_results()?;
         let frame = self.game.frame(None)?;
         if frame.server_tick != frame.replication.server_tick {
@@ -2008,8 +2061,9 @@ fn protocol_error(error: impl std::fmt::Display) -> ServerError {
 #[cfg(test)]
 mod legacy_v2_version_mismatch_tests {
     use super::{
-        LEGACY_PROTOCOL_VERSION, MAX_DATAGRAM, legacy_v2_hello_nonce,
-        legacy_v2_version_mismatch_datagram,
+        LEGACY_PROTOCOL_V3, LEGACY_PROTOCOL_VERSION, MAX_DATAGRAM, legacy_hello_nonce,
+        legacy_v2_hello_nonce, legacy_v2_version_mismatch_datagram,
+        legacy_version_mismatch_datagram,
     };
     use qf_protocol::codec::{PacketHeader, PacketKind, decode_header};
     use qf_protocol::messages::handshake::{HandshakeMsg, RejectReason, decode_handshake};
@@ -2064,7 +2118,7 @@ mod legacy_v2_version_mismatch_tests {
             HandshakeMsg::ConnectRejected {
                 client_nonce: short_nonce,
                 reason: RejectReason::VersionMismatch,
-                message: "Use v3".into(),
+                message: "Use v4".into(),
             }
         );
         assert_eq!(bytes[4], LEGACY_PROTOCOL_VERSION);
@@ -2077,7 +2131,7 @@ mod legacy_v2_version_mismatch_tests {
             HandshakeMsg::ConnectRejected {
                 client_nonce: nonce,
                 reason: RejectReason::VersionMismatch,
-                message: "Server requires QFNP v3".into(),
+                message: "Server requires QFNP v4".into(),
             }
         );
 
@@ -2087,6 +2141,31 @@ mod legacy_v2_version_mismatch_tests {
         let (mut invalid_token, invalid_token_len) = legacy_hello("valid-name");
         invalid_token[20..24].copy_from_slice(&1_u32.to_be_bytes());
         assert!(legacy_v2_hello_nonce(&invalid_token[..invalid_token_len]).is_none());
+    }
+
+    #[test]
+    fn legacy_v3_hello_gets_v4_version_rejection() {
+        let (request, request_len) = legacy_hello("v3-client-name-long-enough");
+        let mut request = request;
+        request[4] = LEGACY_PROTOCOL_V3;
+        request[HEADER_LEN + 9] = LEGACY_PROTOCOL_V3;
+        let nonce = legacy_hello_nonce(&request[..request_len]).unwrap();
+        let reply = legacy_version_mismatch_datagram(
+            LEGACY_PROTOCOL_V3,
+            nonce,
+            request_len,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(reply.as_slice()[4], LEGACY_PROTOCOL_V3);
+        assert_eq!(
+            decode_handshake(&reply.as_slice()[HEADER_LEN..]).unwrap(),
+            HandshakeMsg::ConnectRejected {
+                client_nonce: nonce,
+                reason: RejectReason::VersionMismatch,
+                message: "Server requires QFNP v4".into(),
+            }
+        );
     }
 }
 

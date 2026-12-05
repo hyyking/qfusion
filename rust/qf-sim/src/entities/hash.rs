@@ -142,6 +142,7 @@ pub(super) fn state_hash(world: &World) -> u64 {
     hash.u64(level.tick);
     hash.f32_bits(level.gravity);
     hash.u64(world.resource::<SimRng>().seed);
+    hash.bool(world.resource::<CombatPolicy>().team_based);
 
     let mover_lumps = world
         .get_resource::<MoverIndex>()

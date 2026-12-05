@@ -258,6 +258,7 @@ pub struct FrameAudio<'a> {
 pub struct GameSound {
     _device: AudioDevice,
     system: AudioSystem<Arc<AssetManager>>,
+    pending_master_volume: Option<f32>,
     movers: MoverSounds,
     weapons: WeaponSounds,
     echo_policy: LocalEchoPolicy,
@@ -282,8 +283,32 @@ impl GameSound {
         speaker_warnings: &[qf_sim::sound::SpeakerWarning],
         mover_specs: Vec<qf_sim::sound::MoverSound>,
     ) -> Result<Self, AudioError> {
+        Self::from_ecs_with_volume(
+            assets,
+            static_assets,
+            speaker_sounds,
+            initial_speaker_events,
+            speaker_warnings,
+            mover_specs,
+            qf_audio::system::DEFAULT_MASTER_VOLUME,
+        )
+    }
+
+    fn from_ecs_with_volume(
+        assets: Arc<AssetManager>,
+        static_assets: Arc<[AssetReference]>,
+        speaker_sounds: &[String],
+        initial_speaker_events: &[SoundEvent],
+        speaker_warnings: &[qf_sim::sound::SpeakerWarning],
+        mover_specs: Vec<qf_sim::sound::MoverSound>,
+        master_volume: f32,
+    ) -> Result<Self, AudioError> {
         let (device, handle) = AudioDevice::start_default()?;
         let mut system = AudioSystem::new(handle, assets);
+        let mut pending_master_volume = Some(master_volume);
+        if !try_apply_master_volume(&mut system, &mut pending_master_volume) {
+            tracing::warn!("audio command queue full; retrying master volume");
+        }
         system.add_fallback(SOUND_TELEPORT_OUT, SOUND_TELEPORT_IN);
         system.preload(
             static_assets
@@ -310,6 +335,7 @@ impl GameSound {
         let mut sound = Self {
             _device: device,
             system,
+            pending_master_volume,
             movers: MoverSounds::from_specs(mover_specs),
             weapons: WeaponSounds::default(),
             echo_policy: LocalEchoPolicy::default(),
@@ -328,14 +354,33 @@ impl GameSound {
     ///
     /// Returns [`AudioError`] if default audio cannot be started or initialized.
     pub fn from_init(init: &AudioInitData) -> Result<Self, AudioError> {
-        Self::from_ecs(
+        Self::from_init_with_volume(init, qf_audio::system::DEFAULT_MASTER_VOLUME)
+    }
+
+    pub(crate) fn from_init_with_volume(
+        init: &AudioInitData,
+        master_volume: f32,
+    ) -> Result<Self, AudioError> {
+        Self::from_ecs_with_volume(
             Arc::clone(&init.assets),
             Arc::clone(&init.static_assets),
             &init.speaker_sounds,
             &init.initial_speaker_events,
             &init.speaker_warnings,
             init.mover_specs.clone(),
+            master_volume,
         )
+    }
+
+    /// Apply a master-volume change, retrying if the mixer queue is full.
+    pub fn set_master_volume(&mut self, volume: f32) {
+        let already_pending = self.pending_master_volume.is_some();
+        self.pending_master_volume = Some(volume);
+        if !try_apply_master_volume(&mut self.system, &mut self.pending_master_volume)
+            && !already_pending
+        {
+            tracing::warn!("audio command queue full; retrying master volume");
+        }
     }
 
     /// Record or advance the bounded local echo policy. This compatibility API is for callers
@@ -387,6 +432,7 @@ impl GameSound {
     /// as both the previous and new position.  Runtime reports and dropped/active voice statistics
     /// are emitted to tracing after the frame.
     pub fn update(&mut self, frame: FrameAudio<'_>) {
+        try_apply_master_volume(&mut self.system, &mut self.pending_master_volume);
         self.echo_policy.advance(frame.dt);
         for event in self.movers.update(frame.movers, frame.dt) {
             self.system.handle_event(&event);
@@ -468,12 +514,70 @@ impl GameSound {
     }
 }
 
+fn try_apply_master_volume(
+    system: &mut AudioSystem<Arc<AssetManager>>,
+    pending: &mut Option<f32>,
+) -> bool {
+    if let Some(volume) = *pending {
+        if !system.try_set_master_volume(volume) {
+            return false;
+        }
+        *pending = None;
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use qf_math::Vec3;
     use qf_sim::entities::Destination;
     use qf_sim::movement::pmove::{PmEvent, PredictedEvent};
+
+    #[test]
+    fn master_volume_retries_a_full_queue_and_changes_active_audio() {
+        use qf_audio::mixer::{self, Buffer, Command, Placement, PlayParams, Priority, VoiceId};
+
+        let (mut handle, mut mixer) = mixer::create(48_000);
+        let buffer = Arc::new(Buffer {
+            name: "volume-test".into(),
+            sample_rate: 48_000,
+            channels: 1,
+            samples: vec![0.5; 16].into_boxed_slice(),
+        });
+        assert!(handle.send(Command::Play {
+            buffer: Arc::clone(&buffer),
+            params: PlayParams {
+                id: VoiceId(1),
+                priority: Priority::Local,
+                placement: Placement::Local,
+                volume: 1.0,
+                pitch: 1.0,
+                looping: true,
+                channel_key: None,
+            },
+        }));
+        for _ in 0..510 {
+            assert!(handle.send(Command::SetMasterVolume(0.8)));
+        }
+        let mut system = AudioSystem::new(handle, Arc::new(AssetManager::new()));
+        let mut pending = Some(0.0);
+        assert!(!try_apply_master_volume(&mut system, &mut pending));
+        assert_eq!(pending, Some(0.0));
+
+        mixer.render(&mut []);
+        pending = Some(0.5);
+        assert!(try_apply_master_volume(&mut system, &mut pending));
+        assert_eq!(pending, None);
+        let mut output = [0.0; 2];
+        mixer.render(&mut output);
+        assert_eq!(output, [0.25, 0.25]);
+
+        pending = Some(0.0);
+        assert!(try_apply_master_volume(&mut system, &mut pending));
+        mixer.render(&mut output);
+        assert_eq!(output, [0.0, 0.0]);
+    }
 
     #[test]
     fn attributed_local_and_remote_movement_mix_is_actor_correct() {
@@ -486,6 +590,7 @@ mod tests {
             attributed_movement_sound(
                 AttributedMovementEvent {
                     actor: 2,
+                    server_tick: 0,
                     kind,
                     origin
                 },
@@ -497,6 +602,7 @@ mod tests {
         let remote = attributed_movement_sound(
             AttributedMovementEvent {
                 actor: 3,
+                server_tick: 0,
                 kind,
                 origin,
             },

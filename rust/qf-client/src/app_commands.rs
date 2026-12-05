@@ -50,7 +50,10 @@ impl App {
         let Some(active) = self.session.active() else {
             return;
         };
-        match GameSound::from_init(active.audio_init_data()) {
+        match GameSound::from_init_with_volume(
+            active.audio_init_data(),
+            self.audio_settings.master_volume,
+        ) {
             Ok(audio) => self.audio = Some(audio),
             Err(error) => tracing::warn!(%error, "audio unavailable (press B to retry)"),
         }
@@ -241,6 +244,56 @@ impl App {
         }
     }
 
+    /// Apply a master-volume change and persist it after keyboard or pointer interaction.
+    pub(crate) fn set_master_volume(&mut self, volume: f32) {
+        if !volume.is_finite() {
+            tracing::warn!(volume, "invalid master volume ignored");
+            return;
+        }
+        let volume = volume.clamp(0.0, 1.0);
+        self.ui.menu.set_master_volume(volume);
+        if self.audio_settings.master_volume == volume {
+            return;
+        }
+        self.audio_settings.master_volume = volume;
+        self.audio_settings_dirty = true;
+        if let Some(audio) = &mut self.audio {
+            audio.set_master_volume(volume);
+        }
+        if !self.ui.menu.is_dragging_slider() {
+            self.save_audio_settings();
+        }
+    }
+
+    /// Save a pending volume change; retain it for retry if saving fails.
+    pub(crate) fn save_audio_settings(&mut self) {
+        if !self.audio_settings_dirty {
+            return;
+        }
+        if let Some(path) = &self.audio_settings_path {
+            match self.audio_settings.save(path) {
+                Ok(()) => {
+                    self.audio_settings_dirty = false;
+                    if self
+                        .command_notice
+                        .as_deref()
+                        .is_some_and(|notice| notice.starts_with("SOUND SETTINGS NOT SAVED:"))
+                    {
+                        self.command_notice = None;
+                        self.refresh_window_title();
+                    }
+                }
+                Err(error) => {
+                    tracing::error!(path = %path.display(), %error, "audio settings not saved");
+                    self.set_command_notice(format!("SOUND SETTINGS NOT SAVED: {error}"));
+                }
+            }
+        } else {
+            tracing::warn!("audio settings not saved: configuration directory unavailable");
+            self.set_command_notice("SOUND SETTINGS NOT SAVED: NO CONFIGURATION DIRECTORY");
+        }
+    }
+
     /// Apply or cancel a HUD editor outcome.
     pub(crate) fn finish_editor(&mut self, outcome: EditorOutcome) {
         match outcome {
@@ -340,6 +393,7 @@ impl App {
             let selected = self.ui.menu.selected();
             match command {
                 ClientCommand::ResumeGame => {
+                    self.save_audio_settings();
                     self.ui.close_menu();
                     self.lobby_menu_open = false;
                     self.team_menu_open = false;
@@ -349,6 +403,7 @@ impl App {
                 }
                 ClientCommand::Quit => self.request_exit(event_loop),
                 ClientCommand::OpenPauseMenu | ClientCommand::BackToPause => {
+                    self.save_audio_settings();
                     self.open_in_game_menu();
                 }
                 ClientCommand::OpenHudSettings => {
@@ -360,6 +415,15 @@ impl App {
                         self.input.on_ui_transition(true);
                         self.set_mouse_grab(false);
                     }
+                }
+                ClientCommand::OpenSoundSettings => {
+                    self.ui
+                        .open_sound_settings(self.audio_settings.master_volume);
+                    self.lobby_menu_open = false;
+                    self.team_menu_open = false;
+                    self.last_lobby_context = None;
+                    self.input.on_ui_transition(true);
+                    self.set_mouse_grab(false);
                 }
                 ClientCommand::OpenHudEditor => {
                     if let Some(hud) = &self.hud {
@@ -435,6 +499,7 @@ impl App {
                         renderer.set_fov_x(value);
                     }
                 }
+                ClientCommand::SetMasterVolume(value) => self.set_master_volume(value),
                 ClientCommand::PlayTestSound => self.play_sound(),
                 ClientCommand::ToggleRecording => {
                     if self.session.latest().recording {
@@ -579,11 +644,80 @@ fn toggle_value(value: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::audio::AudioSettings;
     use crate::hud::layout::HudLayout;
     use crate::input::InputState;
-    use crate::ui::HudEditor;
+    use crate::ui::{HudEditor, MenuKey};
     use winit::event::ElementState;
     use winit::keyboard::KeyCode;
+
+    #[test]
+    fn volume_slider_changes_persist_without_an_audio_device_and_flush_on_shutdown() {
+        let action =
+            crate::cli::parse_args_from(["--connect".to_owned(), "127.0.0.1:12345".to_owned()])
+                .unwrap();
+        let crate::cli::CliAction::Run(options) = action else {
+            panic!("expected client options");
+        };
+        let mut app = App::new(&options, None);
+        let path = std::env::temp_dir().join(format!(
+            "qf-volume-app-{}-{}.toml",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        app.audio_settings_path = Some(path.clone());
+        app.audio_settings = AudioSettings::default();
+        app.ui.open_sound_settings(app.audio_settings.master_volume);
+        let Some(ClientCommand::SetMasterVolume(volume)) = app.ui.key(MenuKey::Left) else {
+            panic!("slider did not produce a volume change");
+        };
+        app.set_master_volume(volume);
+        assert!(app.audio.is_none());
+        assert_eq!(AudioSettings::load(&path).0.master_volume, 0.75);
+
+        app.audio_settings_path = Some(path.join("audio.toml"));
+        app.set_master_volume(0.65);
+        assert!(app.audio_settings_dirty);
+        assert!(
+            app.command_notice
+                .as_deref()
+                .is_some_and(|notice| notice.starts_with("SOUND SETTINGS NOT SAVED:"))
+        );
+        app.audio_settings_path = Some(path.clone());
+        app.save_audio_settings();
+        assert!(!app.audio_settings_dirty);
+        assert!(app.command_notice.is_none());
+        assert_eq!(AudioSettings::load(&path).0.master_volume, 0.65);
+
+        let screen = Screen {
+            width: 1000.0,
+            height: 600.0,
+            scale: 1.0,
+        };
+        let (_, rows) = app.ui.menu.layout(&screen);
+        let cursor = [rows[0].x + rows[0].w * 0.5, rows[0].y + rows[0].h * 0.5];
+        let Some(ClientCommand::SetMasterVolume(dragged)) = app.ui.pointer_click(&screen, cursor)
+        else {
+            panic!("slider did not start a volume drag");
+        };
+        app.set_master_volume(dragged);
+        assert!(app.audio_settings_dirty);
+        assert_eq!(AudioSettings::load(&path).0.master_volume, 0.65);
+        app.shutdown_session();
+        assert!(!app.ui.menu.is_dragging_slider());
+        assert_eq!(AudioSettings::load(&path).0.master_volume, dragged);
+        assert!(!app.audio_settings_dirty);
+        app.ui.open_sound_settings(dragged);
+        assert_eq!(
+            app.ui.menu.items()[0].action,
+            ClientCommand::SetMasterVolume(dragged)
+        );
+        drop(app);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn option_ack_matching_uses_authoritative_values_without_ordering_assumptions() {

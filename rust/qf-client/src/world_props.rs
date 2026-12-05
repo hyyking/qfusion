@@ -7,8 +7,9 @@
 use qf_content::assets::paths::models;
 use qf_content::bsp::lightgrid::GridLight;
 use qf_math::{Vec3, ViewAngles};
-use qf_render::model::DynamicProp;
+use qf_render::model::{DynamicProp, SkeletalPose};
 use qf_sim::entities::DynamicModelView;
+use std::collections::BTreeMap;
 
 use crate::session::{NetPlayerView, SessionPlayer, SessionSnapshot};
 
@@ -53,6 +54,7 @@ fn project_props(
                 origin: dynamic.origin,
                 yaw_degrees: dynamic.yaw_degrees,
                 animated: model.animated,
+                skeletal_pose: None,
                 visible: true,
                 light,
             });
@@ -89,12 +91,25 @@ fn project_props(
                 origin,
                 yaw_degrees: player.yaw,
                 animated: false,
+                skeletal_pose: None,
                 visible: true,
                 light: sample_light(origin),
             });
         }
     }
     props
+}
+
+pub(crate) fn apply_player_poses(props: &mut [DynamicProp], poses: &BTreeMap<usize, SkeletalPose>) {
+    for (&slot, pose) in poses {
+        let id = PLAYER_PROP_ID | slot as u32;
+        // Player props are appended after arbitrary server-assigned dynamic IDs.
+        if let Some(prop) = props.iter_mut().rev().find(|prop| prop.stable_id == id) {
+            prop.skeletal_pose = Some(pose.clone());
+        } else {
+            tracing::warn!(slot, "animated player has no projected model");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -109,6 +124,11 @@ mod tests {
             name: format!("PLAYER {slot}"),
             team: Team::Alpha,
             origin,
+            velocity: Vec3::ZERO,
+            held_weapon: None,
+            weapon_phase: None,
+            crouch: false,
+            teleport_seq: 0,
             yaw: 90.0,
             pitch: 0.0,
             alive: true,
@@ -123,6 +143,9 @@ mod tests {
             is_carrier: carrier,
             firing_laser: false,
             teleport_seq: 0,
+            held_weapon: None,
+            weapon_phase: None,
+            crouch: false,
             velocity: Vec3::ZERO,
             health: 100,
             armor: 0,
@@ -185,5 +208,48 @@ mod tests {
         );
         assert_eq!(props.len(), 1);
         assert_eq!(props[0].stable_id, PLAYER_PROP_ID | 1);
+    }
+
+    #[test]
+    fn animation_pose_is_applied_only_to_the_matching_player() {
+        use qf_content::iqm::IqmFrameSample;
+
+        let dynamic = DynamicModelView {
+            id: PLAYER_PROP_ID | 1,
+            origin: Vec3::new(4.0, 0.0, 0.0),
+            yaw_degrees: 0.0,
+            models: vec![EntityModelReference {
+                model: "models/test.md3".into(),
+                attach_to_tag: None,
+                animated: false,
+            }],
+            skin: None,
+        };
+        let mut props = project_props(
+            &[dynamic],
+            &[player(1, Vec3::new(1.0, 0.0, 0.0), false)],
+            None,
+            &[network_player(1, true)],
+            &mut |_| GridLight::default(),
+        );
+        let frame = IqmFrameSample {
+            old_frame: 2,
+            frame: 3,
+            fraction: 0.5,
+        };
+        let poses = BTreeMap::from([(
+            1,
+            SkeletalPose {
+                lower: frame,
+                upper: frame,
+                upper_root: None,
+                rotations: Vec::new(),
+                root_pitch_roll: [0.0; 2],
+            },
+        )]);
+        apply_player_poses(&mut props, &poses);
+        assert!(props[0].skeletal_pose.is_none());
+        assert_eq!(props[1].skeletal_pose.as_ref().unwrap().lower.frame, 3);
+        assert!(props[2].skeletal_pose.is_none());
     }
 }

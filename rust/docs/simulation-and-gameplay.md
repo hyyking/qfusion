@@ -12,7 +12,7 @@ Deterministic step inputs, stable iteration and seeded randomness are used for r
 
 ## Map entities and spawn filtering
 
-`MapSpawnFilter` is a generic map-entity selection policy used by `MapEntities::spawn_with_filter`; it does not itself define gameplay. The built-in server scripts provide the policy for Bomb and Freeplay. The client has its own presentation map projection after content verification.
+`MapSpawnFilter` is a generic map-entity selection policy used by `MapEntities::spawn_with_filter`. Its team-based flag also controls whether friendly hits cause stun. The built-in server scripts provide the policy for Bomb and Freeplay. The client has its own presentation map projection after content verification.
 
 The server's `ServerData` does not transmit an arbitrary custom-script spawn filter. For a custom gametype, the client prepares candidate presentation entities from the map, then applies the server's visibility full baseline before drawing and later deltas. Candidates outside the server's visibility index range default hidden. That projection is presentation-only: it does not create client-side simulation entities or assert which entities the script considers gameplay objects.
 
@@ -30,9 +30,30 @@ The server has a built-in practice bot script; `--bots`/`--enemy` request bots a
 
 ## Network replication and client prediction
 
-QFNP v2 snapshots carry local-player state, roster, mover/projectile/dynamic-model updates, gametype HUD values and visibility. Client prediction/reconciliation is local-player movement only; server rules, damage, objective timing and accepted menu commands remain authoritative. Remote models require a present, non-redacted pose. Visibility deltas and mover poses are applied to presentation, not fed back as rule authority.
+QFNP snapshots carry local-player state, roster, mover/projectile/dynamic-model updates, gametype HUD values and visibility. Client prediction/reconciliation is local-player movement only; server rules, damage, objective timing and accepted menu commands remain authoritative. Remote models require a present, non-redacted pose. Visibility deltas and mover poses are applied to presentation, not fed back as rule authority.
 
 Server gameplay events include typed weapon, trigger, pickup, sound, explosion, kill-feed and announcement data. This supports replicated sound events, but not every ambient loop can be reconstructed from snapshots. In particular custom server metadata omits ambient speaker initialization; no custom ambient authority is claimed.
+
+## Gameplay parity
+
+- `qf-server --instagib` gives players in built-in Bomb and Freeplay an instagun with unlimited ammunition and lethal weapon damage. Normal loadout options and map pickups are disabled.
+- Fall events and lava immersion cause authoritative damage; fall-damage exclusions such as jump pads and no-damage surfaces still apply.
+- Weapon hits apply knockback and stun timers as well as velocity, including the distinctions for self, teammate and soft-knockback hits.
+- Bomb players joining during the pre-round can participate in that round, spawn locations avoid occupied player bounds, and a full team rejects join requests. If no safe spawn can be found, the player remains ghosted and the server emits `spawn_failed`.
+
+## Known legacy behavior differences
+
+The legacy C++ engine and its AngelScript gametypes are the behavioral reference, but the Rust server is not yet a complete port. The [Rust Bomb rules](../qf-server/scripts/gametypes/bomb.rhai) can be compared with the [legacy Bomb rules](../../source/server/game/progs/gametypes/bomb/main.as). In particular:
+
+- Weapon traces use current server hitboxes; legacy anti-lag traces against collision history.
+- Slime and drowning do not yet cause the legacy world-effect damage. Instagun wall impacts apply knockback, but the legacy `g_instajump` toggle is not exposed.
+- World-death kill-feed entries still use the existing gunblade fallback; the event does not encode falling or lava as a cause.
+- Bomb can start with only one team ready and does not abort when a team becomes empty. After a match reaches postmatch, the built-in script does not restart or rotate the map.
+- During Bomb spawn protection, Rust damages the attacker but not the teammate. The legacy server also damages the teammate when team damage is enabled.
+- A Bomb site explosion activates indexed explosive targets, not arbitrary linked map targets. The legacy site activates its full target chain.
+- A planter's departure or death during the placement animation drops the bomb in Rust; legacy leaves the placed bomb in place.
+- Bomb loadout preferences are keyed by slot and persist after disconnect; the legacy gametype creates fresh preferences for a newly connected player.
+- Built-in Bomb cvar values are server defaults rather than the legacy server's configurable cvars. A custom gametype script can define different rules.
 
 ## Current limitations
 

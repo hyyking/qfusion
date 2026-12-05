@@ -58,6 +58,10 @@ pub enum MenuNavKey {
     Up,
     /// Move selection to the next/lower item.
     Down,
+    /// Decrease the selected slider value.
+    Left,
+    /// Increase the selected slider value.
+    Right,
     /// Activate the selected item.
     Activate,
     /// Trigger the menu's back action.
@@ -257,11 +261,13 @@ pub fn route_focused(state: &mut InputState, focused: bool, ui_active: bool) {
 /// Translate a menu logical key into a menu navigation key.
 ///
 /// Enter activates only when Alt is not held, and Escape goes back only when Shift is not
-/// held.  Arrow Up/Down and these modified Enter/Escape cases have no extra action.
+/// held. Arrow keys navigate rows or adjust a selected slider.
 pub fn menu_key_for(logical: &Key, shift: bool, alt: bool) -> Option<MenuNavKey> {
     match logical {
         Key::Named(NamedKey::ArrowUp) => Some(MenuNavKey::Up),
         Key::Named(NamedKey::ArrowDown) => Some(MenuNavKey::Down),
+        Key::Named(NamedKey::ArrowLeft) => Some(MenuNavKey::Left),
+        Key::Named(NamedKey::ArrowRight) => Some(MenuNavKey::Right),
         Key::Named(NamedKey::Enter) if !alt => Some(MenuNavKey::Activate),
         Key::Named(NamedKey::Escape) if !shift => Some(MenuNavKey::Back),
         _ => None,
@@ -437,6 +443,19 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn volume_slider_horizontal_arrow_keys_route_to_menu() {
+        assert_eq!(
+            menu_key_for(&Key::Named(NamedKey::ArrowLeft), false, false),
+            Some(MenuNavKey::Left)
+        );
+        assert_eq!(
+            menu_key_for(&Key::Named(NamedKey::ArrowRight), false, false),
+            Some(MenuNavKey::Right)
+        );
+    }
+
     #[test]
     fn mouse_wheel_mouse_and_focus_update_input() {
         let mut state = InputState::new([0.0; 3], 3.0, 100.0);

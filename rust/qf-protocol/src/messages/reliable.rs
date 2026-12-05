@@ -99,6 +99,11 @@ pub enum NetGameEvent {
         kind: PredictedEvent,
         origin: Vec3,
     },
+    /// A privacy-filtered pain animation marker with an authorized world-space victim origin.
+    Pain {
+        actor: SlotId,
+        origin: Vec3,
+    },
     /// Actual applied damage, delivered only on the victim's feedback channel.
     VictimDamage {
         victim: SlotId,
@@ -130,6 +135,20 @@ impl NetGameEvent {
         actor_pose_is_authorized: bool,
     ) -> Option<Self> {
         actor_pose_is_authorized.then(|| Self::attributed_pmove(actor, kind, origin))
+    }
+
+    /// Builds a privacy-filtered pain animation marker.
+    pub fn attributed_pain(actor: SlotId, origin: Vec3) -> Self {
+        Self::Pain { actor, origin }
+    }
+
+    /// Builds a pain marker only when this recipient may observe the victim pose.
+    pub fn attributed_pain_for_recipient(
+        actor: SlotId,
+        origin: Vec3,
+        actor_pose_is_authorized: bool,
+    ) -> Option<Self> {
+        actor_pose_is_authorized.then(|| Self::attributed_pain(actor, origin))
     }
 
     /// Includes a spatial trigger only for recipients authorized to observe its attributed actor.
@@ -208,7 +227,9 @@ impl NetGameEvent {
     /// Conservative admission class: only presentation events are cosmetic; unknown/stateful event types remain critical.
     pub fn reliability_class(&self) -> ReliableClass {
         match self {
-            Self::Pmove { .. } | Self::Explosion { .. } => ReliableClass::Cosmetic,
+            Self::Pmove { .. } | Self::Pain { .. } | Self::Explosion { .. } => {
+                ReliableClass::Cosmetic
+            }
             Self::Sound(SoundEvent::Play { .. }) => ReliableClass::Cosmetic,
             Self::Sound(SoundEvent::LoopStart { .. } | SoundEvent::LoopStop { .. }) => {
                 ReliableClass::Critical
@@ -557,6 +578,11 @@ fn write_net_event(w: &mut WireWriter<'_>, event: &NetGameEvent) -> Result<(), P
             w.write_i32(kind.parameter)?;
             sim_codec::write_vec3(w, origin)
         }
+        NetGameEvent::Pain { actor, origin } => {
+            w.write_u8(10)?;
+            w.write_u8(actor.as_u8())?;
+            sim_codec::write_vec3(w, origin)
+        }
         NetGameEvent::VictimDamage {
             victim,
             applied_damage,
@@ -646,6 +672,10 @@ fn read_net_event(r: &mut WireReader<'_>) -> Result<NetGameEvent, ProtocolError>
                 applied_damage,
             })
         }
+        10 => Ok(NetGameEvent::Pain {
+            actor: SlotId::new(r.read_u8()?)?,
+            origin: sim_codec::read_vec3(r)?,
+        }),
         _ => Err(invalid("net_game_event")),
     }
 }
@@ -1131,11 +1161,26 @@ mod tests {
             NetGameEvent::Announcement {
                 text: "round".into(),
             },
+            NetGameEvent::attributed_pain(slot(3), vec3(4.0, 5.0, 6.0)),
         ];
         check_s2c(
             S2CReliable::Events {
                 server_tick: u32::MAX,
                 events,
+            },
+            4,
+        );
+    }
+
+    #[test]
+    fn pain_animation_event_codec_roundtrips_without_damage_amount() {
+        check_s2c(
+            S2CReliable::Events {
+                server_tick: 91,
+                events: vec![NetGameEvent::attributed_pain(
+                    slot(4),
+                    vec3(12.0, -5.0, 32.0),
+                )],
             },
             4,
         );

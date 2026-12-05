@@ -237,13 +237,34 @@ fn render_active_snapshot(
     let (eye, angles) = resolve_camera(snapshot.eye, snapshot.sim_view_angles, shot);
     let network_players = active.network_players();
     let visibility = active.visibility();
-    let world = project_screenshot_world(
+    let mut world = project_screenshot_world(
         &snapshot,
         &network_players,
         Arc::clone(&active.audio_init_data().static_assets),
         &visibility,
         |origin| map.sample_prop_light(origin),
     );
+    if snapshot
+        .players
+        .iter()
+        .any(|player| {
+            !player.is_local && player.alive && snapshot.chase_target != Some(player.slot)
+        })
+    {
+        match crate::player_animation_runtime::PlayerAnimator::load(&assets) {
+            Ok(mut animator) => {
+                let now_ms = clock_origin.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                let poses = animator.update_snapshot(now_ms, &snapshot, &[], map);
+                crate::world_props::apply_player_poses(&mut world.dynamic_props, &poses);
+            }
+            Err(error) => {
+                tracing::error!(
+                    %error,
+                    "player animation unavailable for screenshot; using static poses"
+                );
+            }
+        }
+    }
     let dynamic_lights = screenshot_lights(shot);
     let size = (shot.size.0.max(1), shot.size.1.max(1));
 
@@ -495,7 +516,10 @@ mod tests {
             local_team: qf_sim::combat::Team::Alpha,
             eye: [0.0; 3],
             sim_view_angles: [0.0; 3],
+            usercmd_view_angles: [0.0; 3],
+            view_delta_active: false,
             velocity: Vec3::ZERO,
+            presentation_time: None,
             zoom_time: 0,
             health: 100,
             armor: 0,

@@ -8,7 +8,7 @@ use qf_protocol::{MonoTime, PlayerRosterEntry};
 use qf_sim::combat::Projectile;
 use qf_sim::entities::MoverPose;
 
-use super::types::AuthoritativeWorldState;
+use super::types::{AuthoritativeWorldState, PresentationTime};
 
 const HISTORY_LIMIT: usize = 8;
 const ANCHOR_WINDOW_LIMIT: usize = 8;
@@ -30,6 +30,8 @@ pub struct InterpolatedWorld {
     pub movers: Vec<MoverPose>,
     /// Interpolated or bounded-extrapolated in-flight projectiles.
     pub projectiles: Vec<Projectile>,
+    /// Presentation tick and source snapshot for the displayed state.
+    pub presentation_time: PresentationTime,
 }
 
 #[derive(Clone, Debug)]
@@ -468,6 +470,9 @@ fn interpolate_world(
                     pose.velocity = lerp_vec3(old_pose.velocity, new_pose.velocity, t);
                     pose.pitch = old_pose.pitch + (new_pose.pitch - old_pose.pitch) * t;
                     pose.yaw = interpolate_angle_component(old_pose.yaw, new_pose.yaw, t);
+                    pose.held_weapon = old_pose.held_weapon;
+                    pose.weapon_phase = old_pose.weapon_phase;
+                    pose.crouch = old_pose.crouch;
                 }
                 players.push(player);
             }
@@ -544,6 +549,17 @@ fn interpolate_world(
         players,
         movers,
         projectiles,
+        presentation_time: interpolated_presentation_time(older.server_tick, newer.server_tick, t),
+    }
+}
+
+fn interpolated_presentation_time(older: u32, newer: u32, fraction: f32) -> PresentationTime {
+    let position = signed_tick_delta(older, newer) as f64 * f64::from(fraction);
+    let whole = position.floor();
+    PresentationTime {
+        tick: older.wrapping_add(whole as u32),
+        fraction: (position - whole) as f32,
+        source_tick: newer,
     }
 }
 
@@ -597,6 +613,14 @@ fn sample_at_or_after(
         players,
         movers,
         projectiles,
+        presentation_time: PresentationTime {
+            tick: world
+                .server_tick
+                .wrapping_add((elapsed.as_nanos() / FIXED_TICK_DURATION.as_nanos()) as u32),
+            fraction: (elapsed.as_nanos() % FIXED_TICK_DURATION.as_nanos()) as f32
+                / FIXED_TICK_DURATION.as_nanos() as f32,
+            source_tick: world.server_tick,
+        },
     }
 }
 
@@ -660,6 +684,9 @@ mod tests {
                 velocity: qf_math::Vec3::ZERO,
                 yaw,
                 pitch: 0.0,
+                held_weapon: None,
+                weapon_phase: None,
+                crouch: false,
                 firing_laser: false,
                 health: 100,
                 armor: 50,
@@ -680,6 +707,52 @@ mod tests {
 
     fn mt(ms: u64) -> MonoTime {
         MonoTime(Duration::from_millis(ms))
+    }
+
+    #[test]
+    fn presentation_animation_clock_tracks_fixed_ticks_and_source_snapshot() {
+        let older = world(100);
+        let newer = world(106);
+        let sampled = interpolate_world(&older, &newer, 0.25);
+        assert_eq!(
+            sampled.presentation_time,
+            PresentationTime {
+                tick: 101,
+                fraction: 0.5,
+                source_tick: 106,
+            }
+        );
+        let wrapped = interpolated_presentation_time(u32::MAX - 1, 2, 0.5);
+        assert_eq!(wrapped.tick, 0);
+        assert_eq!(wrapped.fraction, 0.0);
+        let extrapolated =
+            sample_at_or_after(&newer, Duration::from_millis(20), Duration::from_millis(24));
+        assert_eq!(extrapolated.presentation_time.tick, 108);
+        assert_eq!(extrapolated.presentation_time.fraction, 0.5);
+        assert_eq!(extrapolated.presentation_time.source_tick, 106);
+    }
+
+    #[test]
+    fn animation_discrete_visual_state_changes_at_the_newer_snapshot() {
+        let mut older = world(100);
+        let mut newer = world(106);
+        let mut old_player = player(1, qf_math::Vec3::ZERO, 0.0, 0);
+        old_player.pose.as_mut().unwrap().held_weapon = Some(WeaponId::Gunblade);
+        let mut new_player = old_player.clone();
+        let pose = new_player.pose.as_mut().unwrap();
+        pose.held_weapon = Some(WeaponId::RocketLauncher);
+        pose.crouch = true;
+        older.players.insert(1, old_player);
+        newer.players.insert(1, new_player);
+
+        let before = interpolate_world(&older, &newer, 0.25);
+        let pose = before.players[0].pose.as_ref().unwrap();
+        assert_eq!(pose.held_weapon, Some(WeaponId::Gunblade));
+        assert!(!pose.crouch);
+        let at_new = interpolate_world(&older, &newer, 1.0);
+        let pose = at_new.players[0].pose.as_ref().unwrap();
+        assert_eq!(pose.held_weapon, Some(WeaponId::RocketLauncher));
+        assert!(pose.crouch);
     }
 
     #[test]

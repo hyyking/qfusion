@@ -6,7 +6,7 @@ The Rust runtime separates deterministic mechanics, protocol, authority, present
 
 ```mermaid
 flowchart LR
-  C[qf-client<br/>window, HUD, input, NetworkSession] <-->|QFNP v2| P[qf-protocol<br/>bounded Sans-I/O]
+  C[qf-client<br/>window, HUD, input, NetworkSession] <-->|QFNP v4| P[qf-protocol<br/>bounded Sans-I/O]
   P <-->|UDP runtime| S[qf-server<br/>authoritative host]
   S --> G[qf-server::gametype<br/>Rhai rules]
   S --> B[qf-server::bot<br/>Rhai bot]
@@ -26,7 +26,7 @@ flowchart LR
 | `qf-math` | Shared engine math and coordinate conventions. |
 | `qf-content` | PK3 and loose-directory VFS, BSP parsing, asset references and content identity. |
 | `qf-sim` | Deterministic movement, collision, ECS entities, weapons, pickups, movers and typed events. |
-| `qf-protocol` | QFNP v2 wire types, bounded codecs, sequencing, snapshot deltas and Sans-I/O session driver; no socket I/O. |
+| `qf-protocol` | QFNP v4 wire types, bounded codecs, sequencing, snapshot deltas and Sans-I/O session driver; no socket I/O. |
 | `qf-server` | UDP transport runtime, match facade, custom gametype host, separate bot host and optional HTTP PK3 serving. |
 | `qf-client` | Thin desktop shell, client `NetworkSession`, prediction/interpolation, menus/HUD, audio glue and screenshots. |
 | `qf-render` / `qf-audio` | GPU/headless presentation and audio device/mixer integration. |
@@ -43,7 +43,7 @@ The client starts a managed `qf-server` subprocess for local map launches; it ha
 
 ### Protocol and authority
 
-`qf-protocol` encodes QFNP v2 datagrams (1,200-byte maximum including a 28-byte header) and validates bounded messages. `qf-server` runs the authoritative simulation at 125 Hz; snapshots default to 125 Hz and can be configured from 1 through 125 Hz. Clients send bounded user-command batches, predict local movement, reconcile acknowledged state, and interpolate remote state. Full and delta snapshots include player/mover/projectile/model data, gametype HUD data and entity visibility.
+`qf-protocol` encodes QFNP v4 datagrams (1,200-byte maximum including a 28-byte header) and validates bounded messages. `qf-server` runs the authoritative simulation at 125 Hz; snapshots default to 125 Hz and can be configured from 1 through 125 Hz. Clients send bounded user-command batches, predict local movement, reconcile acknowledged state, and interpolate remote state. Full and delta snapshots include player/mover/projectile/model data, gametype HUD data and entity visibility.
 
 The client trusts an interpolated player pose only when it is present in the authoritative snapshot. A redacted/missing pose is not reconstructed from roster metadata and is never projected at the origin.
 
@@ -56,7 +56,7 @@ The client trusts an interpolated player pose only when it is present in the aut
 ## Explicit limits
 
 - `ServerData` carries the gametype name and schema, but not an arbitrary custom script's `MapSpawnFilter`. Custom maps therefore use a candidate-only client presentation projection; the replicated visibility baseline/deltas decide what's rendered. The candidate projection is not simulation authority, and indices outside the server's visibility bitset start hidden.
-- QFNP v2 carries sound events, but custom speaker/ambient initialization is not derivable from current `ServerData`; the client deliberately does not invent that state. Do not claim complete custom-gametype sound-loop parity.
+- QFNP v4 carries sound events, but custom speaker/ambient initialization is not derivable from current `ServerData`; the client deliberately does not invent that state. Do not claim complete custom-gametype sound-loop parity.
 - `ClientRenderer` has spawn-generation-aware attach/replacement logic on the same surface. The client phase machine does not currently demonstrate a new `ServerData`/active-generation transition during an established session, so live map changes are not a supported/verified behavior.
 - No server browser, matchmaking/account service, C++ wire compatibility or full base-client main menu is implemented.
 

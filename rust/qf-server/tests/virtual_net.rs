@@ -832,6 +832,123 @@ fn add_two_by_two_bomb_clients(net: &mut VirtualNet) {
     net.wait_bomb(first_slot, 400, |hud| hud.match_state == "countdown");
 }
 
+fn client_team(net: &VirtualNet, index: usize) -> Team {
+    let slot = net.clients[index].slot.expect("connected client slot");
+    net.core
+        .game()
+        .frame(None)
+        .expect("published frame")
+        .roster
+        .into_iter()
+        .find(|player| player.slot == slot)
+        .expect("connected player")
+        .team
+}
+
+#[test]
+fn full_team_rejects_initial_and_explicit_network_joins() {
+    let mut net = bomb_server(false, 0xC4A, false, 30.0);
+    for index in 0..6 {
+        net.add_client(index, Team::Alpha, &format!("alpha-{index}"));
+    }
+    net.wait_for_clients(6);
+    net.wait_until(500, |net| {
+        net.clients.iter().any(|client| {
+            client.reliable.iter().any(|message| {
+                matches!(
+                    message,
+                    S2CReliable::ServerPrint { kind: PrintKind::CommandError, text }
+                        if text.contains("FULL")
+                )
+            })
+        })
+    });
+
+    let rejected = (0..6)
+        .find(|&index| client_team(&net, index) == Team::Spectator)
+        .expect("one initial team request is rejected");
+    assert_eq!(
+        (0..6)
+            .filter(|&index| client_team(&net, index) == Team::Alpha)
+            .count(),
+        5
+    );
+    assert!(
+        net.clients[rejected]
+            .reliable
+            .iter()
+            .any(|message| matches!(
+                message,
+                S2CReliable::ServerPrint { kind: PrintKind::CommandError, text }
+                    if text.contains("FULL")
+            ))
+    );
+
+    net.queue_reliable(rejected, C2SReliable::JoinTeam(TeamChoiceWire::Beta));
+    net.wait_until(500, |net| client_team(net, rejected) == Team::Beta);
+    let previous_replies = net.clients[rejected].reliable.len();
+    net.queue_reliable(rejected, C2SReliable::JoinTeam(TeamChoiceWire::Alpha));
+    net.wait_until(500, |net| {
+        net.clients[rejected]
+            .reliable
+            .iter()
+            .skip(previous_replies)
+            .any(|message| {
+                matches!(
+                    message,
+                    S2CReliable::ServerPrint {
+                        kind: PrintKind::CommandError,
+                        ..
+                    }
+                )
+            })
+    });
+    assert_eq!(client_team(&net, rejected), Team::Beta);
+
+    net.queue_reliable(rejected, C2SReliable::JoinTeam(TeamChoiceWire::Spectator));
+    net.wait_until(500, |net| client_team(net, rejected) == Team::Spectator);
+}
+
+#[test]
+fn custom_initial_team_reaches_join_hook_without_a_join_command() {
+    let script = r#"
+        fn spawn_filter() { #{ mode_tag: "initial-team", team_based: true, spawn_pickups: false, max_players_in_team: 0 } }
+        fn init(g) { }
+        fn tick(g) { }
+        fn on_player_joined(g, id) {
+            if g.team(id) == 0 { g.spawn_at(id, [0.0, 0.0, 24.0], 0.0); }
+            else { g.ghost(id); }
+        }
+        fn hud(g, id) { #{ gametype: "freeplay", can_shoot: false } }
+    "#;
+    let models = world_models(false);
+    let game = test_match(
+        script,
+        &simple_map(),
+        &models,
+        SyntheticWorld::default(),
+        0xC4B,
+    );
+    let mut net = VirtualNet::new(
+        game,
+        0xC4C,
+        LossProfile::CLEAN,
+        false,
+        GametypeWire::Custom("initial-team".into()),
+    );
+    net.add_client(0, Team::Alpha, "custom");
+    net.wait_for_clients(1);
+    assert_eq!(client_team(&net, 0), Team::Alpha);
+    let slot = net.clients[0].slot.unwrap();
+    let frame = net.core.game().frame(None).unwrap();
+    assert!(
+        frame
+            .roster
+            .iter()
+            .any(|player| player.slot == slot && player.alive && player.pose.is_some())
+    );
+}
+
 const AUTO_READY_BOT: &str = r#"
 fn init_bot(b) { }
 fn tick_bot(b) {

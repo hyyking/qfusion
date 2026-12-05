@@ -15,7 +15,7 @@ use crate::combat::player::{START_HEALTH, Team};
 use crate::movement::pmove::PmoveStats;
 use crate::movement::walk::{WalkCommand, WalkPlayer};
 
-use super::components::{Alive, Damageable, Hitbox, Knockback, Slot};
+use super::components::{Alive, Damageable, Hitbox, Knockback, Slot, WeaponReaction};
 
 pub(super) use super::components::{Health, MaxHealth};
 
@@ -116,6 +116,20 @@ pub(super) fn spawn_preserving_teleport(world: &mut World, slot: u8, player: Wal
     spawn_with_teleport(world, slot, player, false);
 }
 
+pub(super) fn clear_weapon_reactions(world: &mut World, entity: Entity) {
+    if let Some(mut walker) = world.get_mut::<Walker>(entity) {
+        walker.0.state.stats.knockback = 0;
+        walker.0.state.stats.stun = 0;
+    }
+    if let Some(mut knockback) = world.get_mut::<Knockback>(entity) {
+        knockback.0 = Vec3::ZERO;
+    }
+    if let Some(mut reaction) = world.get_mut::<WeaponReaction>(entity) {
+        reaction.knockback_timer = None;
+        reaction.stun_actions.clear();
+    }
+}
+
 #[allow(clippy::collapsible_if)]
 fn spawn_with_teleport(world: &mut World, slot: u8, player: WalkPlayer, bump_teleport: bool) {
     assert!(
@@ -139,6 +153,7 @@ fn spawn_with_teleport(world: &mut World, slot: u8, player: WalkPlayer, bump_tel
             entity_mut.insert((
                 Cmd::default(),
                 Knockback::default(),
+                WeaponReaction::default(),
                 Noclip::default(),
                 LastTick::default(),
                 Inventory::default(),
@@ -157,6 +172,9 @@ fn spawn_with_teleport(world: &mut World, slot: u8, player: WalkPlayer, bump_tel
             }
             if !entity_mut.contains::<Knockback>() {
                 entity_mut.insert(Knockback::default());
+            }
+            if !entity_mut.contains::<WeaponReaction>() {
+                entity_mut.insert(WeaponReaction::default());
             }
             if !entity_mut.contains::<Noclip>() {
                 entity_mut.insert(Noclip::default());
