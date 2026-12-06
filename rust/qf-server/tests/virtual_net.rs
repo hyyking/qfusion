@@ -1,13 +1,17 @@
 // Cross-Area5 prerequisite: Area5's UI/render-side network consumer is outside
 // this area-4-only checkout; the virtual peers below are real qf_protocol endpoints.
 mod common;
+#[path = "virtual_net/legacy.rs"]
+mod legacy;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use common::{SyntheticWorld, bomb_map, simple_map, test_match, walk, world_models};
+use common::{
+    SyntheticWorld, bomb_map, simple_map, test_match, test_match_with_settings, walk, world_models,
+};
 use qf_content::bsp::entities::Entity;
 use qf_math::Vec3;
 use qf_protocol::driver::UnreliableBody;
@@ -20,6 +24,7 @@ use qf_protocol::{
 use qf_server::bot::RhaiBotHost;
 use qf_server::gametype::{BOMB_SCRIPT, FREEPLAY_SCRIPT};
 use qf_server::net::{ActiveSessions, NetConfig, ServerCore};
+use qf_server::settings::MatchSettings;
 use qf_server::{ServerMatch, SlotKind};
 use qf_sim::combat::{Inventory, PlayerInput, Team, WeaponId, WeaponState};
 use qf_sim::movement::walk::WalkCommand;
@@ -771,28 +776,7 @@ fn bomb_game(
         vec![Vec3::new(1_000.0, 0.0, 24.0), Vec3::new(1_020.0, 0.0, 24.0)]
     };
     let entities = bomb_map(&[site, Vec3::new(8.0, 0.0, 24.0)], &defend, site, false);
-    // The test cvars must override engine defaults, not just script fallbacks.
     let fast_script = BOMB_SCRIPT
-        .replace(
-            "to_num(g.cvar(key), fallback)",
-            "if key == \"g_bomb_armtime\" || key == \"g_bomb_defusetime\" || key == \"g_bomb_bombtimer\" || key == \"g_countdown_time\" { fallback } else { to_num(g.cvar(key), fallback) }",
-        )
-        .replace(
-            "cvar_float(g, \"g_bomb_armtime\", 4.0)",
-            "cvar_float(g, \"g_bomb_armtime\", 5.0)",
-        )
-        .replace(
-            "cvar_float(g, \"g_bomb_defusetime\", 7.0)",
-            "cvar_float(g, \"g_bomb_defusetime\", 0.016)",
-        )
-        .replace(
-            "cvar_float(g, \"g_bomb_bombtimer\", 30.0)",
-            &format!("cvar_float(g, \"g_bomb_bombtimer\", {bomb_timer:.3})"),
-        )
-        .replace(
-            "cvar_float(g, \"g_countdown_time\", 5.0)",
-            &format!("cvar_float(g, \"g_countdown_time\", {countdown_seconds:.3})"),
-        )
         .replace(
             "now - this.state_since >= 5000",
             "now - this.state_since >= 16",
@@ -805,14 +789,54 @@ fn bomb_game(
             "now - this.state_since >= 3000",
             "now - this.state_since >= 16",
         );
+    let mut settings = MatchSettings::new();
+    settings.set("g_bomb_armtime", "5").unwrap();
+    settings.set("g_bomb_defusetime", "0.016").unwrap();
+    settings
+        .set("g_bomb_bombtimer", format!("{bomb_timer:.3}"))
+        .unwrap();
+    settings
+        .set("g_countdown_time", format!("{countdown_seconds:.3}"))
+        .unwrap();
     let models = world_models(false);
-    test_match(
+    test_match_with_settings(
         &fast_script,
         &entities,
         &models,
         common::SyntheticWorld::default(),
         seed,
+        settings,
     )
+}
+
+#[test]
+fn effective_instagib_overrides_a_stale_server_data_template() {
+    let models = world_models(false);
+    let game = test_match_with_settings(
+        FREEPLAY_SCRIPT,
+        &simple_map(),
+        &models,
+        SyntheticWorld::default(),
+        0x517,
+        {
+            let mut settings = MatchSettings::new();
+            settings.set("g_instagib", "1").unwrap();
+            settings
+        },
+    );
+    let mut net = VirtualNet::new(
+        game,
+        0x518,
+        LossProfile::CLEAN,
+        false,
+        GametypeWire::Freeplay,
+    );
+    net.add_client(0, Team::Alpha, "instagib");
+    net.wait_for_clients(1);
+    assert!(net.clients[0].reliable.iter().any(|message| matches!(
+        message,
+        S2CReliable::ServerData { flags, .. } if flags.instagib
+    )));
 }
 
 fn bomb_server(defenders_near_site: bool, seed: u64, cheats: bool, bomb_timer: f32) -> VirtualNet {
@@ -1022,6 +1046,16 @@ fn bots_wait_for_an_active_human_before_readying_or_restarting_warmup() {
     let bot_hud = net.bomb_hud(bot_slot).unwrap();
     assert_eq!(bot_hud.match_state, "warmup");
     assert!(!bot_hud.ready, "a bot cannot ready a bot-only match");
+    let bot_local = net
+        .core
+        .game()
+        .frame(None)
+        .unwrap()
+        .locals
+        .into_iter()
+        .find_map(|(slot, local)| (slot == bot_slot).then_some(local))
+        .unwrap();
+    assert!(!bot_local.can_ready);
 
     net.add_client(0, Team::Alpha, "last-human");
     net.wait_for_clients(1);
@@ -1057,6 +1091,17 @@ fn bots_wait_for_an_active_human_before_readying_or_restarting_warmup() {
         "warmup",
         "the bot must not restart warmup after the last human spectates",
     );
+    let bot_local = net
+        .core
+        .game()
+        .frame(None)
+        .unwrap()
+        .locals
+        .into_iter()
+        .find_map(|(slot, local)| (slot == bot_slot).then_some(local))
+        .unwrap();
+    assert!(!bot_local.can_ready);
+    assert!(!bot_local.is_ready);
     net.add_client(1, Team::Alpha, "countdown-human");
     net.wait_until(500, |net| {
         net.clients[1].slot.is_some_and(|slot| {
@@ -1085,6 +1130,17 @@ fn bots_wait_for_an_active_human_before_readying_or_restarting_warmup() {
     net.wait_until(500, |net| {
         net.bomb_hud(bot_slot).is_some_and(|hud| hud.ready)
     });
+    let bot_local = net
+        .core
+        .game()
+        .frame(None)
+        .unwrap()
+        .locals
+        .into_iter()
+        .find_map(|(slot, local)| (slot == bot_slot).then_some(local))
+        .unwrap();
+    assert!(bot_local.can_ready);
+    assert!(bot_local.is_ready);
     net.queue_reliable(2, C2SReliable::ToggleReady);
     net.wait_bomb(bot_slot, 500, |hud| hud.match_state == "countdown");
 }

@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+mod empty_world;
+
 use std::sync::Arc;
 
 use qf_content::bsp::{Model, entities::Entity};
@@ -8,6 +10,7 @@ use qf_protocol::{GametypeHudWire, NetGameEvent, ServerFlags, SlotId};
 use qf_server::gametype::RhaiGametypeHost;
 use qf_server::{
     GameModels, GameWorld, MatchCommand, MatchInput, ServerConfig, ServerMatch, bot::BotProgram,
+    settings::MatchSettings,
 };
 use qf_sim::{
     combat::{PlayerInput, Team},
@@ -269,6 +272,17 @@ pub fn test_match(
     world: SyntheticWorld,
     seed: u64,
 ) -> ServerMatch {
+    test_match_with_settings(script, entities, models, world, seed, MatchSettings::new())
+}
+
+pub fn test_match_with_settings(
+    script: &str,
+    entities: &[Entity],
+    models: &[Model],
+    world: SyntheticWorld,
+    seed: u64,
+    settings: MatchSettings,
+) -> ServerMatch {
     let game_type = RhaiGametypeHost::compile(script).expect("valid synthetic gametype script");
     let config = ServerConfig {
         seed,
@@ -281,15 +295,37 @@ pub fn test_match(
     };
     let collision_world: Arc<dyn GameWorld> = Arc::new(world);
     let brush_models: Arc<dyn GameModels> = Arc::new(SyntheticModels::from_models(models));
-    ServerMatch::with_world(
+    ServerMatch::with_world_and_settings(
         config,
         collision_world,
         brush_models,
         entities,
         models,
         Box::new(game_type),
+        settings,
     )
     .expect("synthetic map and gametype should initialize")
+}
+
+pub fn empty_match(script: &str, seed: u64, max_clients: u8) -> ServerMatch {
+    let world = Arc::new(empty_world::EmptyWorld);
+    ServerMatch::with_world(
+        ServerConfig {
+            seed,
+            max_clients,
+            flags: ServerFlags {
+                pure: false,
+                cheats: false,
+                instagib: false,
+            },
+        },
+        world.clone(),
+        world,
+        &[],
+        &[],
+        Box::new(RhaiGametypeHost::compile(script).unwrap()),
+    )
+    .unwrap()
 }
 
 pub struct Harness {

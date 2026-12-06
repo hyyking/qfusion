@@ -18,16 +18,15 @@ use super::super::schedule::Borrowed;
 use super::super::weapons::{HasPendingKnockback, PendingShots, ShotIds, TargetQuery, WeaponCmd};
 use super::projectiles::detonate_on_targets;
 
-fn collect_target_order(target_order: &mut Vec<(u8, Entity)>, targets: &mut TargetQuery<'_, '_>) {
+pub(super) fn collect_target_order(
+    target_order: &mut Vec<(u8, Entity)>,
+    targets: &TargetQuery<'_, '_>,
+) {
     target_order.clear();
-    target_order.extend(
-        targets
-            .iter_mut()
-            .filter(|(_, _, _, health, alive, damageable, _, _, _, _)| {
-                alive.0 && damageable.0 && health.0 > 0.0
-            })
-            .map(|(entity, _, slot, _, _, _, _, _, _, _)| (slot.0, entity)),
-    );
+    target_order.extend(targets.iter().filter_map(|row| {
+        row.hittable()?;
+        Some((row.slot.0, row.entity))
+    }));
     target_order.sort_unstable_by_key(|&(slot, _)| slot);
 }
 
@@ -42,43 +41,27 @@ pub(super) fn target_of(target_order: &[(u8, Entity)], target: CombatTarget) -> 
 pub(super) fn fill_target_bounds(
     bounds: &mut Vec<TargetBounds>,
     target_order: &[(u8, Entity)],
-    targets: &mut TargetQuery<'_, '_>,
+    targets: &TargetQuery<'_, '_>,
 ) {
     bounds.clear();
     for &(slot, entity) in target_order {
-        let Ok((_, hitbox, _, health, alive, damageable, _, _, _, _)) = targets.get_mut(entity)
-        else {
+        let Ok(row) = targets.get(entity) else {
             continue;
         };
-        if !alive.0 || !damageable.0 || health.0 <= 0.0 {
+        let Some(target) = row.hittable() else {
             continue;
-        }
+        };
         bounds.push(TargetBounds {
             target: CombatTarget::Player(usize::from(slot)),
-            bounds: qf_math::Bounds::at(hitbox.origin, hitbox.mins, hitbox.maxs),
+            bounds: target.bounds(),
         });
     }
-}
-
-pub(super) fn target_active(
-    target_order: &[(u8, Entity)],
-    targets: &mut TargetQuery<'_, '_>,
-    target: CombatTarget,
-) -> bool {
-    let Some(entity) = target_of(target_order, target) else {
-        return false;
-    };
-    targets
-        .get(entity)
-        .is_ok_and(|(_, _, _, health, alive, damageable, _, _, _, _)| {
-            alive.0 && damageable.0 && health.0 > 0.0
-        })
 }
 
 fn shooter_alive(targets: &TargetQuery<'_, '_>, entity: Entity) -> bool {
     targets
         .get(entity)
-        .is_ok_and(|(_, _, _, health, alive, _, _, _, _, _)| alive.0 && health.0 > 0.0)
+        .is_ok_and(|row| row.alive.0 && row.health.0 > 0.0)
 }
 
 fn laser_is_eligible(command: &WeaponCmd, inventory: &Inventory, noclip: bool) -> bool {
@@ -258,39 +241,33 @@ pub(in crate::entities) fn step_weapon_state_and_fire(
     mut pending_shots: ResMut<PendingShots>,
     mut pending_knockback: ResMut<HasPendingKnockback>,
     mut outbox: ResMut<Outbox>,
-    mut shooter_order: Local<Vec<(u8, Entity)>>,
     mut target_order: Local<Vec<(u8, Entity)>>,
     mut active: Local<Vec<TargetBounds>>,
     mut shooters: Query<(
-        Entity,
         &Walker,
         &mut Inventory,
         &mut WeaponCmd,
-        &Noclip,
+        Has<Noclip>,
         &mut FiringLaser,
         &mut LastFiredWeapon,
     )>,
     mut targets: TargetQuery,
 ) {
     profiling::scope!("qf-sim::schedule::weapons");
-    shooter_order.clear();
-    shooter_order.extend(
-        slot_index
-            .0
-            .iter()
-            .copied()
-            .enumerate()
-            .filter_map(|(slot, entity)| entity.map(|entity| (slot as u8, entity))),
-    );
     let mut target_order_ready = false;
     let dt_ms = TICK_DURATION.as_millis() as u32;
-    for &(slot, entity) in shooter_order.iter() {
-        let Ok((_, walker, mut inventory, mut command, noclip, mut firing_laser, mut last_fired)) =
+    for (slot, entity) in slot_index
+        .0
+        .iter()
+        .copied()
+        .enumerate()
+        .filter_map(|(slot, entity)| entity.map(|entity| (slot as u8, entity)))
+    {
+        let Ok((walker, mut inventory, mut command, noclip, mut firing_laser, mut last_fired)) =
             shooters.get_mut(entity)
         else {
             continue;
         };
-        let inventory_before = inventory.clone();
         if !shooter_alive(&targets, entity) {
             command.0.select = None;
             command.0.cycle = 0;
@@ -300,14 +277,11 @@ pub(in crate::entities) fn step_weapon_state_and_fire(
             continue;
         }
         let Some(weapon) = advance_shooter_weapon(&mut inventory, &mut command.0, dt_ms) else {
-            if *inventory == inventory_before {
-                let _ = inventory.bypass_change_detection();
-            }
-            update_laser_state(&mut firing_laser, &command, &inventory, noclip.0);
+            update_laser_state(&mut firing_laser, &command, &inventory, noclip);
             continue;
         };
         if !target_order_ready {
-            collect_target_order(&mut target_order, &mut targets);
+            collect_target_order(&mut target_order, &targets);
             target_order_ready = true;
         }
         let spatial = collision_world(&borrowed, &movers);
@@ -336,9 +310,6 @@ pub(in crate::entities) fn step_weapon_state_and_fire(
         if last_fired.0 != Some(weapon) {
             last_fired.0 = Some(weapon);
         }
-        update_laser_state(&mut firing_laser, &command, &inventory, noclip.0);
-        if *inventory == inventory_before {
-            let _ = inventory.bypass_change_detection();
-        }
+        update_laser_state(&mut firing_laser, &command, &inventory, noclip);
     }
 }

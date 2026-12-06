@@ -32,6 +32,27 @@ fn upload_is_dirty(uploaded: &[u8], current: &[u8]) -> bool {
     uploaded != current
 }
 
+fn fit_pic_to_image(
+    pic: &crate::canvas::HudQuad,
+    image_width: u32,
+    image_height: u32,
+) -> crate::canvas::HudQuad {
+    let mut fitted = pic.clone();
+    if !pic.preserve_aspect || pic.w <= 0.0 || pic.h <= 0.0 {
+        return fitted;
+    }
+    let image_aspect = image_width.max(1) as f32 / image_height.max(1) as f32;
+    let bounds_aspect = pic.w / pic.h;
+    if image_aspect > bounds_aspect {
+        fitted.h = pic.w / image_aspect;
+        fitted.y += (pic.h - fitted.h) * 0.5;
+    } else {
+        fitted.w = pic.h * image_aspect;
+        fitted.x += (pic.w - fitted.w) * 0.5;
+    }
+    fitted
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 struct BlendKey(u8, u8);
 
@@ -467,6 +488,7 @@ impl HudPass {
                             color: bar.color,
                             team_colors: None,
                             blend: crate::canvas::HudBlend::Alpha,
+                            preserve_aspect: false,
                         },
                         time,
                     );
@@ -491,6 +513,7 @@ impl HudPass {
                                     color: nums.color,
                                     team_colors: None,
                                     blend: crate::canvas::HudBlend::Alpha,
+                                    preserve_aspect: false,
                                 },
                                 time,
                             );
@@ -566,8 +589,8 @@ impl HudPass {
             time,
             pic.blend,
         );
-        let corners = pic.corners();
         for stage in stages {
+            let corners = fit_pic_to_image(pic, stage.image.width, stage.image.height).corners();
             let blend = blend_key(stage.blend);
             let texture = self.ensure_image(device, queue, &stage);
             self.push_quad(corners, stage.uv, stage.color, blend, texture);
@@ -773,6 +796,27 @@ fn blend_key(blend: qf_content::shader::Blend) -> BlendKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fitted_pictures_keep_source_aspect_ratio_and_center_in_bounds() {
+        let pic = crate::canvas::HudQuad {
+            shader: "levelshots/arena".into(),
+            x: 10.0,
+            y: 20.0,
+            w: 200.0,
+            h: 200.0,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            rotation: 0.0,
+            color: [1.0; 4],
+            team_colors: None,
+            blend: crate::canvas::HudBlend::Alpha,
+            preserve_aspect: true,
+        };
+        let fitted = fit_pic_to_image(&pic, 16, 9);
+        assert!((fitted.w / fitted.h - 16.0 / 9.0).abs() < 0.001);
+        assert!((fitted.x - pic.x).abs() < 0.001);
+        assert!((fitted.y - (pic.y + (pic.h - fitted.h) * 0.5)).abs() < 0.001);
+    }
 
     #[test]
     fn identical_upload_bytes_are_clean() {

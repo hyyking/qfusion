@@ -5,8 +5,11 @@ use qf_protocol::{GametypeOptionDef, OptionChoice, OptionKind};
 use qf_sim::value::Value;
 use rhai::{Dynamic, Map};
 
-use super::{ObjectiveMarker, ScriptValue};
-use crate::{ServerError, ServerResult};
+use super::{ActionPermissions, ObjectiveMarker, ScriptValue};
+use crate::{
+    ServerError, ServerResult,
+    settings::{CvarDeclaration, CvarKind, validate_declaration},
+};
 
 pub(crate) const MAX_VALUE_DEPTH: usize = 32;
 pub(crate) const MAX_VALUE_NODES: usize = 16_384;
@@ -156,6 +159,33 @@ pub(crate) fn boolean(value: &ScriptValue, field: &str) -> ServerResult<bool> {
     }
 }
 
+pub(crate) fn movement_restriction(
+    value: &ScriptValue,
+) -> ServerResult<qf_sim::entities::MovementRestriction> {
+    let ScriptValue::Map(fields) = value else {
+        return Err(invalid("movement restriction must be a map"));
+    };
+    if fields.len() != 5
+        || fields.get("dash_speed") != Some(&ScriptValue::Int(0))
+        || fields.get("jump") != Some(&ScriptValue::Bool(false))
+        || fields.get("dash") != Some(&ScriptValue::Bool(false))
+        || fields.get("walljump") != Some(&ScriptValue::Bool(false))
+    {
+        return Err(invalid(
+            "movement restriction requires zero dash speed and disables jump, dash and walljump together",
+        ));
+    }
+    let Some(ScriptValue::Int(max_speed)) = fields.get("max_speed") else {
+        return Err(invalid(
+            "movement restriction requires an integer max_speed",
+        ));
+    };
+    i32::try_from(*max_speed)
+        .ok()
+        .and_then(qf_sim::entities::MovementRestriction::new)
+        .ok_or_else(|| invalid("movement restriction max_speed must be in 0..=2000"))
+}
+
 pub(crate) fn vector(value: &ScriptValue, field: &str) -> ServerResult<Vec3> {
     let ScriptValue::Array(values) = value else {
         return Err(invalid(format!("expected vector for `{field}`")));
@@ -207,12 +237,74 @@ pub(crate) fn spawn_filter(value: &ScriptValue) -> ServerResult<qf_sim::entities
     if max_players_in_team < 0 {
         return Err(invalid("max_players_in_team cannot be negative"));
     }
+    let map_category = values
+        .get("map_category")
+        .map(|value| {
+            let category = string(value, "map_category")?;
+            match category.as_str() {
+                "free" => Ok(qf_sim::entities::MapCategory::FreeForAll),
+                "duel" => Ok(qf_sim::entities::MapCategory::Duel),
+                "team" => Ok(qf_sim::entities::MapCategory::Team),
+                _ => Err(invalid(format!("unknown map category `{category}`"))),
+            }
+        })
+        .transpose()?;
+    let teammate_stun = values
+        .get("teammate_stun")
+        .map(|value| boolean(value, "teammate_stun"))
+        .transpose()?;
     Ok(qf_sim::entities::MapSpawnFilter {
         mode_tag,
         team_based,
         spawn_pickups,
         max_players_in_team,
+        map_category,
+        teammate_stun,
     })
+}
+
+pub(crate) fn settings_schema(value: &ScriptValue) -> ServerResult<Vec<CvarDeclaration>> {
+    let ScriptValue::Array(entries) = value else {
+        return Err(invalid("cvar_schema must return an array"));
+    };
+    if entries.len() > 256 {
+        return Err(invalid("cvar_schema exceeds 256 definitions"));
+    }
+    let mut declarations = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let fields = map(entry, "cvar declaration")?;
+        let key = string(required(fields, "key")?, "key")?;
+        let unit = string(required(fields, "unit")?, "unit")?;
+        let kind_name = string(required(fields, "type")?, "type")?;
+        let allowed = |name: &str| {
+            matches!(name, "key" | "unit" | "type" | "default")
+                || (kind_name != "bool" && matches!(name, "min" | "max"))
+        };
+        if let Some(field) = fields.keys().find(|field| !allowed(field)) {
+            return Err(invalid(format!("unknown cvar declaration field `{field}`")));
+        }
+        let default = required(fields, "default")?;
+        let kind = match kind_name.as_str() {
+            "bool" => CvarKind::Bool {
+                default: boolean(default, "default")?,
+            },
+            "int" => CvarKind::Integer {
+                default: int(default, "default")?,
+                min: int(required(fields, "min")?, "min")?,
+                max: int(required(fields, "max")?, "max")?,
+            },
+            "float" => CvarKind::Float {
+                default: number(default, "default")?,
+                min: number(required(fields, "min")?, "min")?,
+                max: number(required(fields, "max")?, "max")?,
+            },
+            _ => return Err(invalid(format!("unknown cvar type `{kind_name}`"))),
+        };
+        let declaration = CvarDeclaration { key, unit, kind };
+        validate_declaration(&declaration)?;
+        declarations.push(declaration);
+    }
+    Ok(declarations)
 }
 
 pub(crate) fn options_schema(value: &ScriptValue) -> ServerResult<Vec<GametypeOptionDef>> {
@@ -317,6 +409,15 @@ pub(crate) fn hud_values(value: &ScriptValue) -> ServerResult<BTreeMap<String, V
             Ok((key.clone(), converted))
         })
         .collect()
+}
+
+pub(crate) fn action_permissions(value: &ScriptValue) -> ServerResult<ActionPermissions> {
+    let values = map(value, "action_permissions")?;
+    Ok(ActionPermissions {
+        can_shoot: boolean(required(values, "can_shoot")?, "can_shoot")?,
+        can_ready: boolean(required(values, "can_ready")?, "can_ready")?,
+        ready: boolean(required(values, "ready")?, "ready")?,
+    })
 }
 
 pub(crate) fn objectives(value: &ScriptValue) -> ServerResult<Vec<ObjectiveMarker>> {

@@ -3,46 +3,22 @@
 use qf_content::bsp::entities::Entity;
 use qf_math::Vec3;
 use qf_sim::combat::{PlayerInput, WeaponEvent, WeaponId};
-use qf_sim::entities::{BrushModels, MapEntities};
+use qf_sim::entities::MapEntities;
 use qf_sim::movement::player::NoclipPlayer;
-use qf_sim::movement::pmove::{CONTENTS_SOLID, PmTrace, PmoveWorld};
 use qf_sim::movement::walk::{WalkCommand, WalkPlayer};
 use qf_sim::sim::{Sim, SimEvent};
 
-struct Models;
+use support::{empty::EmptyWorld as Models, floor::Floor};
 
-impl BrushModels for Models {
-    fn model_bounds(&self, _: usize) -> Option<(Vec3, Vec3)> {
-        None
-    }
-
-    fn box_touches_model(&self, _: usize, _: Vec3, _: Vec3, _: Vec3) -> bool {
-        false
-    }
+#[path = "support"]
+mod support {
+    pub(super) mod empty;
+    pub(super) mod floor;
+    pub(super) mod weapon_map;
 }
 
-/// An infinite floor at z = 0.
-struct Floor;
-
-impl PmoveWorld for Floor {
-    fn trace(&self, start: Vec3, mins: Vec3, _: Vec3, end: Vec3, _: u32) -> PmTrace {
-        let (from, to) = (start[2] + mins[2], end[2] + mins[2]);
-        if from < 0.0 || to >= 0.0 {
-            return PmTrace::miss(end);
-        }
-        let fraction = from / (from - to);
-        let mut hit = PmTrace::miss(end);
-        hit.fraction = fraction;
-        hit.end_position = start.lerp(end, fraction);
-        hit.plane_normal = Vec3::Z;
-        hit.contents = CONTENTS_SOLID;
-        hit
-    }
-
-    fn point_contents(&self, point: Vec3) -> u32 {
-        if point[2] < 0.0 { CONTENTS_SOLID } else { 0 }
-    }
-}
+#[path = "sim_weapons/map_fire.rs"]
+mod map_fire;
 
 fn sim(weapon: WeaponId, pitch_up: f32) -> Sim {
     let lump = [Entity {
@@ -120,6 +96,34 @@ fn hitscan_damages_and_pushes_the_player_in_front() {
     );
     assert_eq!(view.players[0].weapon, Some(WeaponId::Electrobolt));
     assert_eq!(view.players[0].ammo, 9);
+}
+
+#[test]
+fn fired_hit_reports_weapon_in_the_damage_request() {
+    let mut sim = sim(WeaponId::Electrobolt, 0.0);
+    fire(&mut sim, true);
+    sim.tick(&Floor, &Models).unwrap();
+    let events = sim.drain_events();
+    let amount = events
+        .iter()
+        .find_map(|event| match event {
+            SimEvent::Weapon(WeaponEvent::Damage {
+                victim: 1,
+                attacker: 0,
+                weapon: WeaponId::Electrobolt,
+                amount,
+            }) => Some(*amount),
+            _ => None,
+        })
+        .expect("weapon damage fact");
+    assert!(events.iter().any(|event| matches!(
+        event,
+        SimEvent::Damage(request)
+            if request.victim == 1
+                && request.attacker == Some(0)
+                && request.amount.to_bits() == amount.to_bits()
+                && request.weapon == Some(WeaponId::Electrobolt)
+    )));
 }
 
 #[test]

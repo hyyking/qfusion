@@ -2193,6 +2193,7 @@ dependencies = [
  "qf-math",
  "qf-protocol",
  "qf-render",
+ "qf-server",
  "qf-sim",
  "serde",
  "toml",

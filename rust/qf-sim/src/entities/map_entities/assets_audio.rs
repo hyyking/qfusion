@@ -213,19 +213,6 @@ impl MapEntities {
                 EntityVisible(true),
                 entity_skin,
             ));
-            if !self
-                .world
-                .entity(entity)
-                .contains::<super::super::replication::NetEntity>()
-            {
-                self.world.entity_mut(entity).insert((
-                    super::super::replication::NetEntity {
-                        key: super::super::replication::NetKey::DynamicModel(id),
-                        scope: super::super::replication::NetScope::Global,
-                    },
-                    super::super::replication::NetDirty::default(),
-                ));
-            }
         } else {
             self.world.spawn((
                 DynamicModelId(id),
@@ -233,16 +220,11 @@ impl MapEntities {
                 assets,
                 EntityVisible(true),
                 entity_skin,
-                super::super::replication::NetEntity {
-                    key: super::super::replication::NetKey::DynamicModel(id),
-                    scope: super::super::replication::NetScope::Global,
-                },
-                super::super::replication::NetDirty::default(),
             ));
         }
     }
 
-    /// Removes a caller-managed dynamic model, recording a replication tombstone.
+    /// Removes a caller-managed dynamic model; replication observes the next commit.
     pub fn clear_dynamic_model(&mut self, id: u32) {
         let entity = self
             .world
@@ -250,10 +232,6 @@ impl MapEntities {
             .iter(&self.world)
             .find_map(|(entity, value)| (value.0 == id).then_some(entity));
         if let Some(entity) = entity {
-            super::super::replication::record_despawn(
-                &mut self.world,
-                super::super::replication::NetKey::DynamicModel(id),
-            );
             self.world.despawn(entity);
         }
     }

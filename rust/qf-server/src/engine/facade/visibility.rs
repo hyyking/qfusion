@@ -1,5 +1,11 @@
 use super::*;
 
+#[derive(Clone, Copy, Default)]
+struct WirePlayerTrace {
+    valid_origin: Option<bool>,
+    lookahead_eye: Option<Vec3>,
+}
+
 impl Impl {
     pub(super) fn are_teammates(&self, left: Team, right: Team) -> bool {
         self.filter.team_based && left == right && left.is_playing()
@@ -11,19 +17,13 @@ impl Impl {
         events: &[NetGameEvent],
     ) -> Vec<NetGameEvent> {
         let recipient_slot = slot.as_u8();
-        let Some(recipient) = self.sim.map().get_player(usize::from(recipient_slot)) else {
+        let Some(recipient) = self.live_roster_player(recipient_slot) else {
             self.authorized_active_loops
                 .borrow_mut()
                 .remove(&recipient_slot);
             return Vec::new();
         };
-        let Some(recipient_walk) = self.sim.map().player(recipient_slot) else {
-            self.authorized_active_loops
-                .borrow_mut()
-                .remove(&recipient_slot);
-            return Vec::new();
-        };
-        let movers = self.sim.map().mover_poses().to_vec();
+        let movers = self.sim.map().mover_poses();
         for event in events {
             self.update_active_world_loop(event);
         }
@@ -58,12 +58,7 @@ impl Impl {
                         }
                     }
                     if stopped_before_restart
-                        && self.sound_event_visible(
-                            &recipient,
-                            recipient_walk,
-                            sound_event,
-                            &movers,
-                        )
+                        && self.sound_event_visible(recipient, sound_event, movers)
                     {
                         projected.push(event.clone());
                     }
@@ -84,67 +79,35 @@ impl Impl {
                 _ => {}
             }
             let visible = match event {
-                NetGameEvent::Pmove { actor, origin, .. } => self.actor_spatial_origin_visible(
-                    recipient_slot,
-                    &recipient,
-                    recipient_walk,
-                    actor.as_u8(),
-                    *origin,
-                    &movers,
-                ),
-                NetGameEvent::Pain { actor, origin } => self.actor_spatial_origin_visible(
-                    recipient_slot,
-                    &recipient,
-                    recipient_walk,
-                    actor.as_u8(),
-                    *origin,
-                    &movers,
-                ),
-                NetGameEvent::Trigger(event) => self.trigger_event_visible(
-                    recipient_slot,
-                    &recipient,
-                    recipient_walk,
-                    event,
-                    &movers,
-                ),
+                NetGameEvent::Pmove { actor, origin, .. } => {
+                    self.actor_spatial_origin_visible(recipient, actor.as_u8(), *origin, movers)
+                }
+                NetGameEvent::Pain { actor, origin } => {
+                    self.actor_spatial_origin_visible(recipient, actor.as_u8(), *origin, movers)
+                }
+                NetGameEvent::Trigger(event) => {
+                    self.trigger_event_visible(recipient, event, movers)
+                }
                 NetGameEvent::VictimDamage { victim, .. } => recipient_slot == victim.as_u8(),
                 NetGameEvent::HitConfirm { attacker, .. } => recipient_slot == attacker.as_u8(),
                 NetGameEvent::Weapon(WeaponEvent::Damage { .. }) => false,
-                NetGameEvent::Weapon(WeaponEvent::Fired { player, origin, .. }) => self
-                    .weapon_event_visible(
-                        recipient_slot,
-                        &recipient,
-                        recipient_walk,
-                        &movers,
-                        *player,
-                        *origin,
-                    ),
+                NetGameEvent::Weapon(WeaponEvent::Fired { player, origin, .. }) => {
+                    self.weapon_event_visible(recipient, movers, *player, *origin)
+                }
                 NetGameEvent::Weapon(
                     WeaponEvent::Projectile { origin, .. } | WeaponEvent::Impact { origin, .. },
-                ) => self.world_origin_visible(&recipient, recipient_walk, *origin, &movers),
-                NetGameEvent::Weapon(WeaponEvent::Tracer { player, from, .. }) => self
-                    .weapon_event_visible(
-                        recipient_slot,
-                        &recipient,
-                        recipient_walk,
-                        &movers,
-                        *player,
-                        *from,
-                    ),
+                ) => self.world_origin_visible(recipient, *origin, movers),
+                NetGameEvent::Weapon(WeaponEvent::Tracer { player, from, .. }) => {
+                    self.weapon_event_visible(recipient, movers, *player, *from)
+                }
                 NetGameEvent::Explosion { origin } => {
-                    self.world_origin_visible(&recipient, recipient_walk, *origin, &movers)
+                    self.world_origin_visible(recipient, *origin, movers)
                 }
-                NetGameEvent::Sound(event) => {
-                    self.sound_event_visible(&recipient, recipient_walk, event, &movers)
+                NetGameEvent::Sound(event) => self.sound_event_visible(recipient, event, movers),
+                NetGameEvent::Pickup { event, origin } => {
+                    self.pickup_event_visible(recipient, event, *origin, movers)
                 }
-                NetGameEvent::Pickup { event, origin } => self.pickup_event_visible(
-                    recipient_slot,
-                    &recipient,
-                    recipient_walk,
-                    event,
-                    *origin,
-                    &movers,
-                ),
+                NetGameEvent::Award { player, .. } => recipient_slot == player.as_u8(),
                 NetGameEvent::KillFeed { .. } | NetGameEvent::Announcement { .. } => true,
             };
             if visible {
@@ -153,10 +116,8 @@ impl Impl {
         }
 
         projected.extend(self.project_active_world_loops(
-            recipient_slot,
-            &recipient,
-            recipient_walk,
-            &movers,
+            recipient,
+            movers,
             &explicit_stops,
             &local_loop_starts,
         ));
@@ -186,63 +147,56 @@ impl Impl {
 
     pub(super) fn project_active_world_loops(
         &self,
-        recipient_slot: u8,
-        recipient: &qf_sim::combat::player::Player,
-        recipient_walk: &WalkPlayer,
+        recipient: PlayerRead<'_>,
         movers: &[qf_sim::entities::MoverPose],
         explicit_stops: &BTreeSet<u32>,
         local_loop_starts: &BTreeSet<u32>,
     ) -> Vec<NetGameEvent> {
-        let active = self.active_world_loops.borrow().clone();
-        let visibility = active
-            .iter()
-            .filter_map(|(&key, event)| {
-                let qf_sim::sound::SoundEvent::LoopStart {
-                    position: qf_sim::sound::SoundPosition::World { origin, .. },
-                    ..
-                } = event
-                else {
-                    return None;
-                };
-                Some((
-                    key,
-                    event.clone(),
-                    self.world_origin_visible(recipient, recipient_walk, *origin, movers),
-                ))
-            })
-            .collect::<Vec<_>>();
-
-        let replaced_keys = explicit_stops
-            .union(local_loop_starts)
-            .copied()
-            .collect::<BTreeSet<_>>();
+        let active = self.active_world_loops.borrow();
         let mut authorized_by_recipient = self.authorized_active_loops.borrow_mut();
-        let previous = authorized_by_recipient
-            .remove(&recipient_slot)
-            .unwrap_or_default();
-        let mut current = BTreeMap::new();
+        if active.is_empty() && !authorized_by_recipient.contains_key(&recipient.slot) {
+            return Vec::new();
+        }
+        let current = authorized_by_recipient.entry(recipient.slot).or_default();
         let mut transitions = Vec::new();
-        for (key, event, visible) in visibility {
-            if visible {
-                if previous.get(&key) != Some(&event) || replaced_keys.contains(&key) {
+        for (&key, event) in active.iter() {
+            let qf_sim::sound::SoundEvent::LoopStart {
+                position: qf_sim::sound::SoundPosition::World { origin, .. },
+                ..
+            } = event
+            else {
+                current.remove(&key);
+                continue;
+            };
+            let replaced = explicit_stops.contains(&key) || local_loop_starts.contains(&key);
+            if self.world_origin_visible(recipient, *origin, movers) {
+                let changed = current.get(&key) != Some(event);
+                if changed || replaced {
                     transitions.push(NetGameEvent::Sound(event.clone()));
                 }
-                current.insert(key, event);
-            } else if previous.contains_key(&key) && !replaced_keys.contains(&key) {
+                if changed {
+                    current.insert(key, event.clone());
+                }
+            } else if current.remove(&key).is_some() && !replaced {
                 transitions.push(NetGameEvent::Sound(qf_sim::sound::SoundEvent::LoopStop {
                     key,
                 }));
             }
         }
-        for key in previous.keys() {
-            if !active.contains_key(key) && !replaced_keys.contains(key) {
-                transitions.push(NetGameEvent::Sound(qf_sim::sound::SoundEvent::LoopStop {
-                    key: *key,
-                }));
+        current.retain(|key, _| {
+            if active.contains_key(key) {
+                true
+            } else {
+                if !explicit_stops.contains(key) && !local_loop_starts.contains(key) {
+                    transitions.push(NetGameEvent::Sound(qf_sim::sound::SoundEvent::LoopStop {
+                        key: *key,
+                    }));
+                }
+                false
             }
-        }
-        if !current.is_empty() {
-            authorized_by_recipient.insert(recipient_slot, current);
+        });
+        if current.is_empty() {
+            authorized_by_recipient.remove(&recipient.slot);
         }
         transitions
     }
@@ -267,33 +221,29 @@ impl Impl {
 
     pub(super) fn actor_spatial_origin_visible(
         &self,
-        recipient_slot: u8,
-        recipient: &qf_sim::combat::player::Player,
-        recipient_walk: &WalkPlayer,
+        recipient: PlayerRead<'_>,
         actor_slot: u8,
         origin: Vec3,
         movers: &[qf_sim::entities::MoverPose],
     ) -> bool {
-        recipient_slot == actor_slot
+        recipient.slot == actor_slot
             || recipient.team.is_spectator()
-            || self.trace_los(recipient_walk.eye_position(), origin, movers)
+            || self.trace_los(recipient.movement.eye_position(), origin, movers)
     }
 
     pub(super) fn world_origin_visible(
         &self,
-        recipient: &qf_sim::combat::player::Player,
-        recipient_walk: &WalkPlayer,
+        recipient: PlayerRead<'_>,
         origin: Vec3,
         movers: &[qf_sim::entities::MoverPose],
     ) -> bool {
         recipient.team.is_spectator()
-            || self.trace_los(recipient_walk.eye_position(), origin, movers)
+            || self.trace_los(recipient.movement.eye_position(), origin, movers)
     }
 
     pub(super) fn sound_event_visible(
         &self,
-        recipient: &qf_sim::combat::player::Player,
-        recipient_walk: &WalkPlayer,
+        recipient: PlayerRead<'_>,
         event: &qf_sim::sound::SoundEvent,
         movers: &[qf_sim::entities::MoverPose],
     ) -> bool {
@@ -303,7 +253,7 @@ impl Impl {
             | qf_sim::sound::SoundEvent::LoopStart { position, .. } => match position {
                 qf_sim::sound::SoundPosition::Local => true,
                 qf_sim::sound::SoundPosition::World { origin, .. } => {
-                    self.world_origin_visible(recipient, recipient_walk, *origin, movers)
+                    self.world_origin_visible(recipient, *origin, movers)
                 }
             },
         }
@@ -312,9 +262,7 @@ impl Impl {
     /// Snapshot lump visibility still carries pickup state; this gates event presentation only.
     pub(super) fn pickup_event_visible(
         &self,
-        recipient_slot: u8,
-        recipient: &qf_sim::combat::player::Player,
-        recipient_walk: &WalkPlayer,
+        recipient: PlayerRead<'_>,
         event: &qf_sim::combat::pickups::PickupEvent,
         origin: Vec3,
         movers: &[qf_sim::entities::MoverPose],
@@ -327,25 +275,26 @@ impl Impl {
                 if actor_slot >= qf_protocol::types::MAX_SLOTS {
                     return false;
                 }
-                let Some(actor) = self.sim.map().get_player(usize::from(actor_slot)) else {
+                let Some(actor) = self.live_roster_player(actor_slot) else {
                     return false;
                 };
-                recipient_slot == actor_slot
+                recipient.slot == actor_slot
                     || recipient.team.is_spectator()
-                    || (self.trace_los(recipient_walk.eye_position(), actor.origin, movers)
-                        && self.trace_los(recipient_walk.eye_position(), origin, movers))
+                    || (self.trace_los(
+                        recipient.movement.eye_position(),
+                        actor.movement.state.origin,
+                        movers,
+                    ) && self.trace_los(recipient.movement.eye_position(), origin, movers))
             }
             qf_sim::combat::pickups::PickupEvent::Respawned { .. } => {
-                self.world_origin_visible(recipient, recipient_walk, origin, movers)
+                self.world_origin_visible(recipient, origin, movers)
             }
         }
     }
 
     pub(super) fn trigger_event_visible(
         &self,
-        recipient_slot: u8,
-        recipient: &qf_sim::combat::player::Player,
-        recipient_walk: &WalkPlayer,
+        recipient: PlayerRead<'_>,
         event: &qf_sim::entities::TriggerEvent,
         movers: &[qf_sim::entities::MoverPose],
     ) -> bool {
@@ -369,31 +318,24 @@ impl Impl {
                 victim: Some(actor),
                 ..
             } => {
-                let Some(player) = self.sim.map().get_player(usize::from(*actor)) else {
+                let Some(player) = self.live_roster_player(*actor) else {
                     return false;
                 };
-                (*actor, player.origin)
+                (*actor, player.movement.state.origin)
             }
             qf_sim::entities::TriggerEvent::Telefrag {
                 victim: qf_sim::entities::Victim::Slot(actor),
                 ..
             } => {
                 let actor = *actor;
-                let Some(player) = self.sim.map().get_player(usize::from(actor)) else {
+                let Some(player) = self.live_roster_player(actor) else {
                     return false;
                 };
-                (actor, player.origin)
+                (actor, player.movement.state.origin)
             }
             _ => return true,
         };
-        let actor_visible = self.actor_spatial_origin_visible(
-            recipient_slot,
-            recipient,
-            recipient_walk,
-            actor,
-            origin,
-            movers,
-        );
+        let actor_visible = self.actor_spatial_origin_visible(recipient, actor, origin, movers);
         if !actor_visible {
             return false;
         }
@@ -403,38 +345,33 @@ impl Impl {
             return false;
         };
         match event {
-            qf_sim::entities::TriggerEvent::Teleport { destination, .. } => self
-                .actor_spatial_origin_visible(
-                    recipient_slot,
-                    recipient,
-                    recipient_walk,
-                    actor,
-                    destination.origin,
-                    movers,
-                ),
+            qf_sim::entities::TriggerEvent::Teleport { destination, .. } => {
+                self.actor_spatial_origin_visible(recipient, actor, destination.origin, movers)
+            }
             _ => true,
         }
     }
 
     pub(super) fn weapon_event_visible(
         &self,
-        recipient_slot: u8,
-        recipient: &qf_sim::combat::player::Player,
-        recipient_walk: &WalkPlayer,
+        recipient: PlayerRead<'_>,
         movers: &[qf_sim::entities::MoverPose],
         shooter: usize,
         origin: Vec3,
     ) -> bool {
-        if recipient.team.is_spectator() || shooter == usize::from(recipient_slot) {
+        if recipient.team.is_spectator() || shooter == usize::from(recipient.slot) {
             return true;
         }
-        let Some(shooter_player) = self.sim.map().get_player(shooter) else {
+        let Ok(shooter) = u8::try_from(shooter) else {
+            return false;
+        };
+        let Some(shooter_player) = self.live_roster_player(shooter) else {
             return false;
         };
         if self.are_teammates(recipient.team, shooter_player.team) {
             return true;
         }
-        self.trace_los(recipient_walk.eye_position(), origin, movers)
+        self.trace_los(recipient.movement.eye_position(), origin, movers)
     }
     pub(super) fn visibility_identity(
         &self,
@@ -443,47 +380,37 @@ impl Impl {
     ) -> Option<VisibilityIdentity> {
         Some(VisibilityIdentity {
             revision: self.slot_revisions[usize::from(slot)],
-            team: projection.player.team,
+            team: projection.team,
             kind: self.slots.get(&slot)?.kind,
-            alive: projection.player.alive,
+            alive: projection.alive,
             noclip: projection.noclip,
             teleport_seq: self.sim.player_teleport_seq(slot).unwrap_or(0),
         })
     }
 
     pub(super) fn project_roster_views(
-        &self,
         mut context: RosterProjectionContext<'_>,
-    ) -> Vec<(SlotId, Vec<PlayerRosterEntry>)> {
+    ) -> Vec<(SlotId, Vec<RosterDisclosure>)> {
         let slots = context.slots;
-        let identities = context
-            .players
-            .iter()
-            .filter_map(|(&slot, projection)| {
-                self.visibility_identity(slot, projection)
-                    .map(|identity| (slot, identity))
-            })
-            .collect::<BTreeMap<_, _>>();
         slots
             .iter()
             .filter_map(|&recipient_slot| {
                 let slot = SlotId::new(recipient_slot).ok()?;
                 Some((
                     slot,
-                    self.project_roster_for_recipient(recipient_slot, &mut context, &identities)?,
+                    Self::project_roster_for_recipient(recipient_slot, &mut context)?,
                 ))
             })
             .collect()
     }
 
     pub(super) fn project_roster_for_recipient(
-        &self,
         recipient_slot: u8,
         context: &mut RosterProjectionContext<'_>,
-        identities: &BTreeMap<u8, VisibilityIdentity>,
-    ) -> Option<Vec<PlayerRosterEntry>> {
+    ) -> Option<Vec<RosterDisclosure>> {
         let roster = context.roster;
         let players = context.players;
+        let identities = context.identities;
         let strict_player_los = context.strict_player_los;
         let wire_visibility = context.wire_visibility;
         let wire_lookahead = context.wire_lookahead;
@@ -495,19 +422,20 @@ impl Impl {
             roster
                 .iter()
                 .map(|entry| {
-                    let mut projected = entry.clone();
                     let target_slot = entry.slot.as_u8();
                     let target = players.get(&target_slot);
                     let same_slot = target_slot == recipient_slot;
                     let same_team = target.is_some_and(|target| {
-                        self.are_teammates(recipient.player.team, target.player.team)
+                        context.team_based
+                            && recipient.team == target.team
+                            && recipient.team.is_playing()
                     });
                     let key = usize::from(recipient_slot) * qf_protocol::types::MAX_SLOTS as usize
                         + usize::from(target_slot);
                     let enemy_pair = !same_slot
                         && entry.alive
-                        && recipient.player.alive
-                        && !recipient.player.team.is_spectator()
+                        && recipient.alive
+                        && !recipient.team.is_spectator()
                         && !same_team;
                     let visible_enemy = if enemy_pair {
                         match (recipient_identity, identities.get(&target_slot).copied()) {
@@ -539,29 +467,17 @@ impl Impl {
                         holds[key] = None;
                         false
                     };
-                    let authorized = !same_slot
-                        && entry.alive
-                        && (recipient.player.team.is_spectator() || same_team);
+                    let authorized =
+                        !same_slot && entry.alive && (recipient.team.is_spectator() || same_team);
                     let strict_visible_enemy = enemy_pair && strict_player_los[key];
-                    if authorized || visible_enemy {
-                        if !same_slot
-                            && !same_team
-                            && let Some(pose) = &mut projected.pose
-                        {
-                            pose.inventory = InventoryWire::Absent;
-                        }
-                    } else {
-                        projected.pose = None;
-                    }
-                    if !authorized
-                        && !strict_visible_enemy
-                        && !same_slot
-                        && !same_team
-                        && !recipient.player.team.is_spectator()
-                    {
-                        projected.is_carrier = false;
-                    }
-                    projected
+                    let pose = authorized || visible_enemy;
+                    let inventory = pose && (same_slot || same_team);
+                    let carrier = authorized
+                        || strict_visible_enemy
+                        || same_slot
+                        || same_team
+                        || recipient.team.is_spectator();
+                    RosterDisclosure::new(pose, inventory, carrier)
                 })
                 .collect(),
         )
@@ -580,10 +496,10 @@ impl Impl {
             let left = &players[&left_slot];
             for &right_slot in slots.iter().skip(index + 1) {
                 let right = &players[&right_slot];
-                let visible = left.player.team.is_spectator()
-                    || right.player.team.is_spectator()
-                    || self.are_teammates(left.player.team, right.player.team)
-                    || self.trace_los(left.walk.eye_position(), right.walk.eye_position(), movers);
+                let visible = left.team.is_spectator()
+                    || right.team.is_spectator()
+                    || self.are_teammates(left.team, right.team)
+                    || self.trace_los(left.eye_position(), right.eye_position(), movers);
                 result[usize::from(left_slot) * width + usize::from(right_slot)] = visible;
                 result[usize::from(right_slot) * width + usize::from(left_slot)] = visible;
             }
@@ -598,52 +514,78 @@ impl Impl {
     ) -> ([bool; PLAYER_LOS_CELLS], [bool; PLAYER_LOS_CELLS]) {
         let mut current = [false; PLAYER_LOS_CELLS];
         let mut lookahead = [false; PLAYER_LOS_CELLS];
+        let mut traces = [WirePlayerTrace::default(); qf_protocol::types::MAX_SLOTS as usize];
         let width = qf_protocol::types::MAX_SLOTS as usize;
         for (&viewer_slot, viewer) in players {
-            if !viewer.player.alive || viewer.player.team.is_spectator() {
+            if !viewer.alive || viewer.team.is_spectator() {
                 continue;
             }
+            let viewer_id = SlotId::new(viewer_slot).expect("valid wire visibility viewer slot");
             for (&target_slot, target) in players {
                 if viewer_slot == target_slot
-                    || !target.player.alive
-                    || self.are_teammates(viewer.player.team, target.player.team)
+                    || !target.alive
+                    || self.are_teammates(viewer.team, target.team)
                 {
                     continue;
                 }
-                let key = usize::from(viewer_slot) * width + usize::from(target_slot);
-                (current[key], lookahead[key]) = self.wire_pair_visibility(viewer, target, movers);
+                let target_id =
+                    SlotId::new(target_slot).expect("valid wire visibility target slot");
+                let key = viewer_id.as_usize() * width + target_id.as_usize();
+                (current[key], lookahead[key]) = self.wire_pair_visibility(
+                    viewer,
+                    target,
+                    movers,
+                    &mut traces,
+                    viewer_id,
+                    target_id,
+                );
             }
         }
         (current, lookahead)
     }
 
-    pub(super) fn wire_pair_visibility(
+    fn wire_pair_visibility(
         &self,
         viewer: &PlayerProjection,
         target: &PlayerProjection,
         movers: &[qf_sim::entities::MoverPose],
+        traces: &mut [WirePlayerTrace; qf_protocol::types::MAX_SLOTS as usize],
+        viewer_id: SlotId,
+        target_id: SlotId,
     ) -> (bool, bool) {
-        let viewer_eye = viewer.walk.eye_position();
-        let target_eye = target.walk.eye_position();
+        let viewer_eye = viewer.eye_position();
+        let target_eye = target.eye_position();
         if self.trace_los(viewer_eye, target_eye, movers) {
             return (true, false);
         }
-        if !self.valid_trace_origin(viewer_eye, movers)
-            || !self.valid_trace_origin(target_eye, movers)
+        if !*traces[viewer_id.as_usize()]
+            .valid_origin
+            .get_or_insert_with(|| self.valid_trace_origin(viewer_eye, movers))
+            || !*traces[target_id.as_usize()]
+                .valid_origin
+                .get_or_insert_with(|| self.valid_trace_origin(target_eye, movers))
         {
             return (false, false);
         }
 
         // The slow path is capped at seven hull traces and five lookahead rays.
-        let target_samples = Self::wire_hull_sample_points(&target.walk);
+        let target_samples = Self::wire_hull_sample_points(&target.pmove);
         for point in target_samples {
             if self.trace_los(viewer_eye, point, movers) {
                 return (true, false);
             }
         }
 
-        let viewer_future = self.clamped_lookahead(viewer_eye, viewer.walk.state.velocity, movers);
-        let target_future = self.clamped_lookahead(target_eye, target.walk.state.velocity, movers);
+        let viewer_future = *traces[viewer_id.as_usize()]
+            .lookahead_eye
+            .get_or_insert_with(|| {
+                self.clamped_lookahead(viewer_eye, viewer.pmove.velocity, movers)
+            });
+        let target_future = *traces[target_id.as_usize()]
+            .lookahead_eye
+            .get_or_insert_with(|| {
+                self.clamped_lookahead(target_eye, target.pmove.velocity, movers)
+            });
         let viewer_offset = viewer_future - viewer_eye;
         let target_offset = target_future - target_eye;
         if viewer_offset.length_squared() <= f32::EPSILON
@@ -660,10 +602,10 @@ impl Impl {
         (false, lookahead_visible)
     }
 
-    pub(super) fn wire_hull_sample_points(walk: &WalkPlayer) -> [Vec3; 7] {
-        let origin = walk.state.origin;
-        let mins = walk.state.mins;
-        let maxs = walk.state.maxs;
+    pub(super) fn wire_hull_sample_points(pmove: &PmoveState) -> [Vec3; 7] {
+        let origin = pmove.origin;
+        let mins = pmove.mins;
+        let maxs = pmove.maxs;
         let mid_z = (mins[2] + maxs[2]) * 0.5;
         [
             origin + Vec3::new(0.0, 0.0, mins[2] + 2.0),
@@ -685,7 +627,7 @@ impl Impl {
             .to_array()
             .iter()
             .all(|coordinate| coordinate.is_finite())
-            && self.trace_fraction(point, point, movers) >= 1.0
+            && self.trace_los(point, point, movers)
     }
 
     pub(super) fn clamped_lookahead(
@@ -728,6 +670,24 @@ impl Impl {
         end: Vec3,
         movers: &[qf_sim::entities::MoverPose],
     ) -> f32 {
+        self.trace_ray::<false>(start, end, movers)
+    }
+
+    pub(super) fn trace_los(
+        &self,
+        start: Vec3,
+        end: Vec3,
+        movers: &[qf_sim::entities::MoverPose],
+    ) -> bool {
+        self.trace_ray::<true>(start, end, movers) >= 1.0
+    }
+
+    fn trace_ray<const STOP_WHEN_BLOCKED: bool>(
+        &self,
+        start: Vec3,
+        end: Vec3,
+        movers: &[qf_sim::entities::MoverPose],
+    ) -> f32 {
         if !start
             .to_array()
             .iter()
@@ -746,6 +706,10 @@ impl Impl {
             return 0.0;
         }
         let mut fraction = world_trace.fraction.clamp(0.0, 1.0);
+        // LOS needs any blocker; lookahead sweeps still need the nearest fraction.
+        if STOP_WHEN_BLOCKED && fraction < 1.0 {
+            return fraction;
+        }
         for mover in movers {
             let angles = Angles::from_array(mover.angles.to_array());
             let pose = ModelPose {
@@ -770,6 +734,9 @@ impl Impl {
                     return 0.0;
                 }
                 fraction = fraction.min(trace.fraction.clamp(0.0, 1.0));
+                if STOP_WHEN_BLOCKED && fraction < 1.0 {
+                    return fraction;
+                }
             }
         }
         fraction
@@ -790,12 +757,12 @@ impl Impl {
                 let visible = projectiles
                     .iter()
                     .filter(|projectile| {
-                        if recipient.player.team.is_spectator()
+                        if recipient.team.is_spectator()
                             || projectile.owner == usize::from(recipient_slot)
                         {
                             return true;
                         }
-                        self.trace_los(recipient.walk.eye_position(), projectile.origin, movers)
+                        self.trace_los(recipient.eye_position(), projectile.origin, movers)
                     })
                     .cloned()
                     .collect();
@@ -804,3 +771,9 @@ impl Impl {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod disclosure_tests;

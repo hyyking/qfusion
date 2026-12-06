@@ -70,7 +70,7 @@ pub(crate) fn player_bodies(
         else {
             continue;
         };
-        if !alive.0 || world.get::<Noclip>(entity).is_some_and(|value| value.0) {
+        if !alive.0 || world.get::<Noclip>(entity).is_some() {
             continue;
         }
         bodies[slot] = Some(PlayerBody {

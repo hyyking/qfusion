@@ -1,11 +1,29 @@
 // Bomb and Defuse gametype. The script owns all objective and match state.
 
+fn cvar_schema() {
+    [
+        #{ key: "g_bomb_roundtime", type: "float", unit: "seconds", "default": 60.0, min: 0.001, max: 86400.0 },
+        #{ key: "g_bomb_bombtimer", type: "float", unit: "seconds", "default": 30.0, min: 0.001, max: 86400.0 },
+        #{ key: "g_bomb_armtime", type: "float", unit: "seconds", "default": 4.0, min: 0.001, max: 86400.0 },
+        #{ key: "g_bomb_defusetime", type: "float", unit: "seconds", "default": 7.0, min: 0.001, max: 86400.0 },
+        #{ key: "g_bomb_carriers", type: "bool", unit: "flag", "default": true },
+        #{ key: "g_bomb_spawnprotection", type: "float", unit: "seconds", "default": 3.0, min: 0.0, max: 3600.0 },
+        #{ key: "g_scorelimit", type: "int", unit: "rounds", "default": 16, min: 0, max: 10000 },
+        #{ key: "g_countdown_time", type: "float", unit: "seconds", "default": 5.0, min: 0.0, max: 3600.0 },
+        #{ key: "g_timelimit", type: "float", unit: "minutes", "default": 0.0, min: 0.0, max: 1440.0 }
+    ]
+}
+
 fn spawn_filter() {
     #{ mode_tag: "bomb", team_based: true, spawn_pickups: false, max_players_in_team: 5 }
 }
 
 fn ms(seconds) {
     (seconds * 1000.0).to_int()
+}
+
+fn restrict_movement(g) {
+    g.set_movement_restriction(#{ max_speed: 100, dash_speed: 0, jump: false, dash: false, walljump: false });
 }
 
 fn speed(value) {
@@ -63,39 +81,20 @@ fn cvar_int(g, key, fallback) {
     cvar_float(g, key, fallback).to_int()
 }
 
-fn cvar_bool(g, key, fallback) {
-    let value = g.cvar(key);
-    if value == "" {
-        return fallback;
-    }
-    let lower = value.to_lower();
-    if lower == "0" || lower == "off" || lower == "false" || lower == "no" {
-        false
-    } else if lower == "1" || lower == "on" || lower == "true" || lower == "yes" {
-        true
-    } else {
-        fallback
-    }
-}
-
-fn player_bounds(origin) {
-    #{ mins: vadd(origin, [-16.0, -16.0, -24.0]), maxs: vadd(origin, [16.0, 16.0, 40.0]) }
-}
-
 fn spawn_is_safe(g, id, origin, require_support) {
     if !g.in_world(origin) {
         return false;
     }
 
-    let bounds = player_bounds(origin);
-    let trace = g.trace(origin, origin, [-16.0, -16.0, -24.0], [16.0, 16.0, 40.0]);
+    let bounds = g.standing_bounds(origin);
+    let trace = g.trace_standing(origin, origin);
     if trace.start_solid || trace.fraction < 1.0 {
         return false;
     }
 
     if require_support {
-        let foot = [origin[0], origin[1], origin[2] - 23.0];
-        let support = g.trace(foot, [origin[0], origin[1], origin[2] - 55.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
+        let foot = [origin[0], origin[1], bounds.mins[2] + 1.0];
+        let support = g.trace(foot, [foot[0], foot[1], foot[2] - 32.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]);
         if support.start_solid || support.fraction >= 1.0 {
             return false;
         }
@@ -103,7 +102,7 @@ fn spawn_is_safe(g, id, origin, require_support) {
 
     for p in g.players() {
         if p.id != id && g.alive(p.id) {
-            let other_bounds = player_bounds(g.origin(p.id));
+            let other_bounds = g.standing_bounds(g.origin(p.id));
             if g.box_overlaps(bounds.mins, bounds.maxs, other_bounds.mins, other_bounds.maxs) {
                 return false;
             }
@@ -117,25 +116,21 @@ fn bomb_bounds(origin) {
 }
 
 fn init(g) {
-    let declared_team_limit = 5;
     let configured_team_limit = cvar_int(g, "g_teams_maxplayers", 0);
-    let team_limit = if configured_team_limit > 0 && configured_team_limit < declared_team_limit {
-        configured_team_limit
-    } else {
-        declared_team_limit
-    };
+    if configured_team_limit > 0 {
+        g.set_team_limit(min(configured_team_limit, 64));
+    }
     this.cfg = #{
-        round: ms(cvar_float(g, "g_bomb_roundtime", 60.0)),
-        bomb: ms(cvar_float(g, "g_bomb_bombtimer", 30.0)),
-        arm: ms(cvar_float(g, "g_bomb_armtime", 4.0)),
-        defuse: ms(cvar_float(g, "g_bomb_defusetime", 7.0)),
-        carriers: cvar_bool(g, "g_bomb_carriers", true),
-        protect: cvar_float(g, "g_bomb_spawnprotection", 3.0),
-        score_limit: cvar_int(g, "g_scorelimit", 16),
-        countdown: ms(cvar_float(g, "g_countdown_time", 5.0)),
-        time_limit: ms(cvar_float(g, "g_timelimit", 0.0) * 60.0),
-        team_limit: team_limit,
-        instagib: cvar_bool(g, "g_instagib", false),
+        round: ms(g.setting("g_bomb_roundtime")),
+        bomb: ms(g.setting("g_bomb_bombtimer")),
+        arm: ms(g.setting("g_bomb_armtime")),
+        defuse: ms(g.setting("g_bomb_defusetime")),
+        carriers: g.setting("g_bomb_carriers"),
+        protect: g.setting("g_bomb_spawnprotection"),
+        score_limit: g.setting("g_scorelimit"),
+        countdown: ms(g.setting("g_countdown_time")),
+        time_limit: ms(g.setting("g_timelimit") * 60.0),
+        instagib: g.setting("g_instagib"),
     };
 
     this.started = false;
@@ -198,6 +193,7 @@ fn scan_map(g) {
             flags = to_num(e.spawnflags, 0.0).to_int();
         }
         if (flags & 1) == 0 {
+            // Capture indicators use a shorter grounding hull than standing players.
             let t = g.trace(vadd(origin, [0.0, 0.0, 16.0]), vadd(origin, [0.0, 0.0, -512.0]), [-16.0, -16.0, -24.0], [16.0, 16.0, 32.0]);
             if t.start_solid {
                 continue;
@@ -326,24 +322,14 @@ fn spawn_player(g, id) {
     for s in spawns {
         let base = s.origin;
         if !s.floating {
-            let ground = g.trace(
-                s.origin,
-                vadd(s.origin, [0.0, 0.0, -1024.0]),
-                [-16.0, -16.0, -24.0],
-                [16.0, 16.0, 40.0]
-            );
+            let ground = g.trace_standing(s.origin, vadd(s.origin, [0.0, 0.0, -1024.0]));
             if !ground.start_solid && ground.fraction < 1.0 {
                 base = ground.end;
             }
         }
         for offset in offsets {
             let origin = [base[0] + offset[0], base[1] + offset[1], base[2]];
-            let sweep = g.trace(
-                base,
-                origin,
-                [-16.0, -16.0, -24.0],
-                [16.0, 16.0, 40.0]
-            );
+            let sweep = g.trace_standing(base, origin);
             if !sweep.start_solid && sweep.fraction >= 1.0 &&
                spawn_is_safe(g, id, origin, !s.floating) {
                 safe_offsets.push(#{ origin: origin, yaw: s.yaw });
@@ -386,12 +372,68 @@ fn team_size(g, team) {
     n
 }
 
+fn select_team(g, id) {
+    let alpha = 0;
+    let beta = 0;
+    for p in g.players() {
+        if p.id != id && g.team(p.id) == 0 { alpha += 1; }
+        if p.id != id && g.team(p.id) == 1 { beta += 1; }
+    }
+    let alpha_open = g.can_join_team(id, 0);
+    let beta_open = g.can_join_team(id, 1);
+    if !alpha_open && !beta_open { -1 }
+    else if !alpha_open { 1 }
+    else if !beta_open { 0 }
+    else if beta < alpha { 1 }
+    else { 0 }
+}
+
+fn has_active_human(g) {
+    for p in g.players() {
+        if !g.is_bot(p.id) && !g.is_spectator(p.id) {
+            return true;
+        }
+    }
+    false
+}
+
+fn action_permissions(g, id) {
+    let key = id.to_string();
+    #{
+        can_shoot: this.match_state == "warmup"
+            || (this.match_state == "playing" && this.round_state == "round"),
+        can_ready: !g.is_spectator(id)
+            && (this.match_state == "warmup" || this.match_state == "countdown")
+            && (!g.is_bot(id) || this.has_active_human(g)),
+        ready: this.ready.contains(key) && this.ready[key],
+    }
+}
+
+fn round_reset_epoch(g) {
+    this.round_count
+}
+
+fn on_roster_changed(g) {
+    if this.has_active_human(g) {
+        return;
+    }
+    if this.match_state != "warmup" && this.match_state != "countdown" {
+        return;
+    }
+    for p in g.players() {
+        let key = p.id.to_string();
+        if g.is_bot(p.id) && this.ready.contains(key) && this.ready[key] {
+            this.on_command(g, p.id, "notready", "");
+        }
+    }
+}
+
 fn start_match(g) {
     this.started = true;
     this.match_state = "countdown";
     this.state_since = g.now();
     this.match_started = g.now();
-    g.set_movement_locked(true);
+    restrict_movement(g);
     g.emit("countdown", #{});
     for p in g.players() {
         let id = p.id;
@@ -407,15 +449,6 @@ fn on_player_joined(g, id) {
         g.ghost(id);
         g.clear_weapons(id);
         g.set_noclip(id, true);
-    } else if (g.team(id) == 0 || g.team(id) == 1) &&
-              this.cfg.team_limit > 0 &&
-              this.team_size(g, g.team(id)) - 1 >= this.cfg.team_limit {
-        let team_name = if g.team(id) == 0 { "Alpha" } else { "Beta" };
-        g.set_team(id, 2);
-        g.ghost(id);
-        g.clear_weapons(id);
-        g.set_noclip(id, true);
-        g.emit("announcement", #{ text: "Team " + team_name + " is FULL" });
     } else if this.match_state == "warmup" {
         this.spawn_player(g, id);
     } else if this.started && this.match_state == "countdown" {
@@ -467,7 +500,7 @@ fn check_all_ready(g) {
             }
         }
     }
-    if active > 0 && all_ready {
+    if active > 0 && all_ready && this.has_active_human(g) {
         this.start_match(g);
     }
 }
@@ -482,13 +515,9 @@ fn on_team_change(g, id, team) {
     if g.team(id) == team {
         return true;
     }
-    if team == 0 || team == 1 {
-        let limit = this.cfg.team_limit;
-        if limit > 0 && this.team_size(g, team) >= limit {
-            let team_name = if team == 0 { "Alpha" } else { "Beta" };
-            g.emit("announcement", #{ text: "Team " + team_name + " is FULL" });
-            return false;
-        }
+    if !g.can_join_team(id, team) {
+        g.try_set_team(id, team);
+        return false;
     }
     this.cancel_planting_departure(g, id);
     if this.bomb.carrier == id {
@@ -554,19 +583,7 @@ fn on_command(g, id, name, args) {
         } else if choice == "spec" || choice == "spectate" || choice == "spectator" || name == "spec" || name == "spectate" || name == "spectator" {
             target = 2;
         } else if choice == "any" || choice == "" {
-            let alpha = this.team_size(g, 0);
-            let beta = this.team_size(g, 1);
-            let alpha_full = this.cfg.team_limit > 0 && alpha >= this.cfg.team_limit;
-            let beta_full = this.cfg.team_limit > 0 && beta >= this.cfg.team_limit;
-            if alpha_full && beta_full {
-                return false;
-            } else if alpha_full {
-                target = 1;
-            } else if beta_full {
-                target = 0;
-            } else {
-                target = if beta < alpha { 1 } else { 0 };
-            }
+            target = this.select_team(g, id);
         }
         if target >= 0 {
             return this.on_team_change(g, id, target);
@@ -575,7 +592,8 @@ fn on_command(g, id, name, args) {
     }
 
     if name == "ready" {
-        if g.is_spectator(id) || this.match_state != "warmup" {
+        if g.is_spectator(id) || this.match_state != "warmup"
+           || (g.is_bot(id) && !this.has_active_human(g)) {
             return false;
         }
         this.ready[id.to_string()] = true;
@@ -615,6 +633,9 @@ fn on_command(g, id, name, args) {
                 g.emit("warmup", #{});
             }
         } else {
+            if g.is_bot(id) && !this.has_active_human(g) {
+                return false;
+            }
             this.ready[key] = true;
             g.emit("player_ready", #{ player: id, ready: true });
             if this.match_state == "warmup" {
@@ -758,10 +779,11 @@ fn on_damage(g, victim, attacker, amount, cause) {
         }
         return;
     }
-    if this.match_state != "playing" {
+    let world_damage = cause == "world";
+    if this.match_state != "playing" && !world_damage {
         return;
     }
-    if this.round_state != "round" && this.round_state != "finished" {
+    if this.round_state != "round" && this.round_state != "finished" && !world_damage {
         return;
     }
     if attacker >= 0 && attacker != victim && g.alive(attacker)
@@ -838,7 +860,7 @@ fn end_match(g) {
     }
     this.match_state = "postmatch";
     this.state_since = g.now();
-    g.set_movement_locked(true);
+    restrict_movement(g);
     g.emit("match_won", #{ team: this.winner });
 }
 
@@ -877,7 +899,7 @@ fn begin_pre(g) {
     }
 
     this.team_at_start = [this.team_size(g, 0), this.team_size(g, 1)];
-    g.set_movement_locked(true);
+    restrict_movement(g);
     g.emit("round_starting", #{ round: this.round_count, attacker: this.attacker });
     this.give_bomb(g);
 }
@@ -1011,7 +1033,7 @@ fn try_pickup(g) {
         if this.bomb.dropper == id && g.now() < this.bomb.retake_at {
             continue;
         }
-        let pb = player_bounds(g.origin(id));
+        let pb = g.standing_bounds(g.origin(id));
         if g.box_overlaps(pb.mins, pb.maxs, b.mins, b.maxs) {
             this.bomb.phase = "carried";
             this.bomb.carrier = id;
@@ -1032,7 +1054,7 @@ fn on_ground(g, origin) {
 
 fn plant_site(g, carrier) {
     let carrier_origin = g.origin(carrier);
-    let pb = player_bounds(carrier_origin);
+    let pb = g.standing_bounds(carrier_origin);
     for i in 0..this.sites.len() {
         let site = this.sites[i];
         let triggered = false;
@@ -1348,9 +1370,6 @@ fn hud(g, id) {
         }
     }
 
-    let can_shoot = g.alive(id) && !g.is_spectator(id)
-        && (this.match_state == "warmup" || (this.match_state == "playing" && this.round_state == "round"));
-
     let show_bomb_origin = true;
     if bomb_phase == "carried" {
         let carrier = this.bomb.carrier;
@@ -1388,7 +1407,6 @@ fn hud(g, id) {
         progress: min(max(progress, 0.0), 1.0),
         winner: this.winner,
         spectating: g.is_spectator(id),
-        can_shoot: can_shoot,
         ready: is_ready,
         carrier_pref: carrier_pref,
     };

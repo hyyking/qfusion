@@ -1,7 +1,7 @@
 use qf_content::bsp::entities::Entity;
 use qf_math::Vec3;
 use qf_sim::combat::{KnockbackScales, PlayerInput, Team, WeaponEvent, WeaponId};
-use qf_sim::entities::{BrushModels, MapEntities, MapSpawnFilter};
+use qf_sim::entities::{BrushModels, MapCategory, MapEntities, MapSpawnFilter};
 use qf_sim::movement::player::{NoclipPlayer, TICK_DURATION};
 use qf_sim::movement::pmove::{CONTENTS_SOLID, CONTENTS_WATER, PMF_ON_GROUND, PmTrace, PmoveWorld};
 use qf_sim::movement::walk::{WalkCommand, WalkPlayer};
@@ -115,13 +115,17 @@ impl PmoveWorld for Screen {
 }
 
 fn sim(team_based: bool, weapon: WeaponId) -> Sim {
+    let mut filter = MapSpawnFilter::new("weapon-reactions", team_based, false);
+    filter.max_players_in_team = if team_based { 5 } else { 0 };
+    sim_with_filter(filter, weapon)
+}
+
+fn sim_with_filter(filter: MapSpawnFilter, weapon: WeaponId) -> Sim {
     let lump = [Entity {
         properties: [("classname".to_owned(), "worldspawn".to_owned())]
             .into_iter()
             .collect(),
     }];
-    let mut filter = MapSpawnFilter::new("weapon-reactions", team_based, false);
-    filter.max_players_in_team = if team_based { 5 } else { 0 };
     let mut sim = Sim::new(MapEntities::spawn_with_filter(&lump, &Models, &filter), 17);
     for (slot, x) in [(0_u8, 0.0), (1_u8, 300.0)] {
         sim.add_player(
@@ -525,6 +529,102 @@ fn team_mode_suppresses_teammate_stun_but_not_hard_knockback_timer() {
     let victim = sim.map().player(1).unwrap();
     assert_eq!(victim.state.stats.knockback, 204);
     assert_eq!(victim.state.stats.stun, 0);
+}
+
+#[test]
+fn explicit_teammate_stun_is_independent_of_team_mode_category_and_cap() {
+    for team_based in [false, true] {
+        for category in [
+            MapCategory::FreeForAll,
+            MapCategory::Duel,
+            MapCategory::Team,
+        ] {
+            for cap in [1, 5] {
+                for allow_stun in [false, true] {
+                    let mut filter = MapSpawnFilter::new("weapon-reactions", team_based, false);
+                    filter.map_category = Some(category);
+                    filter.max_players_in_team = cap;
+                    filter.teammate_stun = Some(allow_stun);
+                    let mut sim = sim_with_filter(filter, WeaponId::Electrobolt);
+                    for slot in [0, 1] {
+                        sim.map_mut()
+                            .with_player_mut(slot, |player| player.team = Team::Alpha);
+                    }
+                    fire(&mut sim);
+                    let victim = sim.map().player(1).unwrap();
+                    assert_eq!(victim.state.stats.stun, if allow_stun { 1000 } else { 0 });
+                    assert_eq!(victim.state.stats.knockback, 204);
+                    assert_eq!(victim.state.velocity.x, 340.0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn teammate_stun_policy_keeps_enemy_and_self_reactions_unchanged() {
+    for allow_stun in [false, true] {
+        let mut filter = MapSpawnFilter::new("weapon-reactions", true, false);
+        filter.teammate_stun = Some(allow_stun);
+        let mut enemy = sim_with_filter(filter.clone(), WeaponId::Electrobolt);
+        enemy
+            .map_mut()
+            .with_player_mut(0, |player| player.team = Team::Alpha);
+        enemy
+            .map_mut()
+            .with_player_mut(1, |player| player.team = Team::Beta);
+        fire(&mut enemy);
+        assert_eq!(enemy.map().player(1).unwrap().state.stats.stun, 1000);
+
+        let mut owner = sim_with_filter(filter, WeaponId::RocketLauncher);
+        owner.push_input(
+            0,
+            WalkCommand {
+                view_angles: qf_math::ViewAngles::new(-89.0, 0.0, 0.0),
+                ..Default::default()
+            },
+        );
+        fire(&mut owner);
+        let player = owner.map().player(0).unwrap();
+        assert_eq!(player.state.stats.knockback, 0);
+        assert_eq!(player.state.stats.stun, 0);
+        assert!((player.state.velocity.length() - 585.0).abs() < 0.2);
+    }
+}
+
+#[test]
+fn teammate_stun_policy_applies_to_projectile_splash_and_corona() {
+    for allow_stun in [false, true] {
+        let mut filter = MapSpawnFilter::new("weapon-reactions", true, false);
+        filter.teammate_stun = Some(allow_stun);
+        let mut rocket = sim_with_filter(filter.clone(), WeaponId::RocketLauncher);
+        for slot in [0, 1] {
+            rocket
+                .map_mut()
+                .with_player_mut(slot, |player| player.team = Team::Alpha);
+        }
+        fire(&mut rocket);
+        for _ in 0..40 {
+            if rocket.map().player(1).unwrap().state.stats.knockback > 0 {
+                break;
+            }
+            rocket.tick(&Floor, &Models).unwrap();
+        }
+        let victim = rocket.map().player(1).unwrap();
+        assert!(victim.state.stats.knockback > 0);
+        assert_eq!(victim.state.stats.stun > 0, allow_stun);
+
+        let mut corona = sim_with_filter(filter, WeaponId::Shockwave);
+        for slot in [0, 1] {
+            corona
+                .map_mut()
+                .with_player_mut(slot, |player| player.team = Team::Alpha);
+        }
+        first_shockwave_corona(&mut corona, &Floor);
+        let victim = corona.map().player(1).unwrap();
+        assert_eq!(victim.state.stats.knockback, 100);
+        assert_eq!(victim.state.stats.stun, if allow_stun { 4 } else { 0 });
+    }
 }
 
 #[test]

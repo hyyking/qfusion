@@ -12,7 +12,7 @@ use crate::movement::pmove::{
 
 use super::components::{
     Enabled, Level, Links, LumpIndex, Occupants, Outbox, PendingTouches, Placement, Player,
-    SpeakerComp, Think, ThinkKind, Timing, TouchKind, UseKind, Volume,
+    SpeakerComp, TargetName, Think, ThinkKind, Timing, TouchKind, UseKind, Volume,
 };
 use super::parse::seconds_to_ms;
 use super::{BrushModels, Destination, TriggerEvent, Victim};
@@ -28,6 +28,7 @@ type TouchQuery = (
 pub(super) struct LogicQueries {
     thinks: QueryState<(Entity, &'static Think, Option<&'static LumpIndex>)>,
     touches: QueryState<TouchQuery, With<TouchKind>>,
+    targets: QueryState<(Entity, &'static LumpIndex, &'static TargetName)>,
     due_scratch: Vec<(i64, usize, u64, Entity, ThinkKind)>,
     touch_scratch: Vec<(usize, Entity)>,
 }
@@ -35,9 +36,11 @@ pub(super) struct LogicQueries {
 pub(super) fn install(world: &mut World) {
     let thinks = QueryState::new(world);
     let touches = QueryState::new(world);
+    let targets = QueryState::new(world);
     world.insert_resource(LogicQueries {
         thinks,
         touches,
+        targets,
         due_scratch: Vec::new(),
         touch_scratch: Vec::new(),
     });
@@ -61,17 +64,16 @@ fn exists(world: &World, entity: Entity) -> bool {
 
 /// Live entities whose `targetname` matches, in lump order (`G_Find`).
 fn find_by_targetname(world: &mut World, name: &str) -> Vec<Entity> {
-    let mut query = world.query::<(Entity, &LumpIndex, &Links)>();
-    let mut found: Vec<(usize, Entity)> = query
-        .iter(world)
-        .filter(|(_, _, links)| {
-            links
-                .targetname
-                .as_deref()
-                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(name))
-        })
-        .map(|(entity, lump, _)| (lump.0, entity))
-        .collect();
+    let mut found: Vec<(usize, Entity)> =
+        world.resource_scope(|world, mut queries: Mut<LogicQueries>| {
+            queries
+                .bypass_change_detection()
+                .targets
+                .iter(world)
+                .filter(|(_, _, target)| target.0.eq_ignore_ascii_case(name))
+                .map(|(entity, lump, _)| (lump.0, entity))
+                .collect()
+        });
     found.sort_unstable();
     found.into_iter().map(|(_, entity)| entity).collect()
 }
@@ -100,7 +102,6 @@ pub(super) fn use_targets(world: &mut World, source: Entity) {
         world.spawn((
             LumpIndex(lump),
             Links {
-                targetname: None,
                 delay_ms: 0,
                 ..links
             },

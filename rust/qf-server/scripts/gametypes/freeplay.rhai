@@ -185,15 +185,24 @@ fn on_team_change(g, id, team) {
     }
 }
 
-fn team_size(g, team) {
-    let n = 0;
+fn select_team(g, id) {
+    let alpha = 0;
+    let beta = 0;
     for p in g.players() {
-        let id = p.id;
-        if g.team(id) == team {
-            n += 1;
-        }
+        if p.id != id && g.team(p.id) == 0 { alpha += 1; }
+        if p.id != id && g.team(p.id) == 1 { beta += 1; }
     }
-    n
+    let alpha_open = g.can_join_team(id, 0);
+    let beta_open = g.can_join_team(id, 1);
+    if !alpha_open && !beta_open { -1 }
+    else if !alpha_open { 1 }
+    else if !beta_open { 0 }
+    else if beta < alpha { 1 }
+    else { 0 }
+}
+
+fn action_permissions(g, id) {
+    #{ can_shoot: true, can_ready: false, ready: false }
 }
 
 fn on_damage(g, victim, attacker, amount, cause) {
@@ -249,9 +258,8 @@ fn on_command(g, id, name, args) {
         } else if choice == "spec" || choice == "spectator" {
             target = 2;
         } else if choice == "any" || choice == "" {
-            let alpha = this.team_size(g, 0);
-            let beta = this.team_size(g, 1);
-            target = if beta < alpha { 1 } else { 0 };
+            target = this.select_team(g, id);
+            if target < 0 { return false; }
         } else {
             return false;
         }
@@ -278,7 +286,6 @@ fn hud(g, id) {
         alive: g.alive(id),
         health: g.health(id),
         armor: g.armor(id),
-        can_shoot: g.alive(id) && !g.is_spectator(id),
         kills: g.stat(id, "kills"),
         deaths: g.stat(id, "deaths"),
     }

@@ -1,16 +1,28 @@
-//! Game-agnostic policy for map spawning and team-based combat.
+//! Game-agnostic startup policy for map spawning and combat reactions.
 
-/// Map-spawn policy whose team-based flag is retained for combat reactions.
+/// Category used for the map's `notfree`, `notduel`, and `notteam` keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MapCategory {
+    FreeForAll,
+    Duel,
+    Team,
+}
+
+/// Startup policy. Absent overrides preserve the original team/cap combinations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MapSpawnFilter {
     /// Mode tag matched case-insensitively against entity `gametype` / `not_gametype` keys.
     pub mode_tag: String,
-    /// Whether team-only entity filtering and friendly-hit rules apply.
+    /// Whether the mode uses teams for roster and visibility decisions.
     pub team_based: bool,
     /// Maximum players per team (`0` means unlimited).
     pub max_players_in_team: i32,
     /// Whether map item pickups are instantiated.
     pub spawn_pickups: bool,
+    /// Map category; `None` derives it from the legacy team flag and team cap.
+    pub map_category: Option<MapCategory>,
+    /// Whether a hit can stun a teammate; `None` uses the legacy team flag.
+    pub teammate_stun: Option<bool>,
 }
 
 impl MapSpawnFilter {
@@ -21,7 +33,27 @@ impl MapSpawnFilter {
             team_based,
             max_players_in_team: 0,
             spawn_pickups,
+            map_category: None,
+            teammate_stun: None,
         }
+    }
+
+    /// Resolves the map category independently of the team capacity.
+    pub fn map_category(&self) -> MapCategory {
+        self.map_category.unwrap_or_else(|| {
+            if !self.team_based {
+                MapCategory::FreeForAll
+            } else if self.max_players_in_team == 1 {
+                MapCategory::Duel
+            } else {
+                MapCategory::Team
+            }
+        })
+    }
+
+    /// Resolves whether hits on other players on the same playing team can stun.
+    pub fn teammate_stun(&self) -> bool {
+        self.teammate_stun.unwrap_or(!self.team_based)
     }
 
     /// The generic non-team deathmatch policy, including map pickups.
@@ -31,32 +63,4 @@ impl MapSpawnFilter {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::MapSpawnFilter;
-
-    #[test]
-    fn free_for_all_uses_generic_dm_policy_and_spawns_pickups() {
-        assert_eq!(
-            MapSpawnFilter::free_for_all(),
-            MapSpawnFilter {
-                mode_tag: "dm".into(),
-                team_based: false,
-                max_players_in_team: 0,
-                spawn_pickups: true,
-            }
-        );
-    }
-
-    #[test]
-    fn new_filter_defaults_team_capacity_to_unlimited() {
-        assert_eq!(
-            MapSpawnFilter::new("custom", true, false),
-            MapSpawnFilter {
-                mode_tag: "custom".into(),
-                team_based: true,
-                max_players_in_team: 0,
-                spawn_pickups: false,
-            }
-        );
-    }
-}
+mod tests;

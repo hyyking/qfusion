@@ -16,9 +16,13 @@
 //! ```
 #![allow(dead_code)]
 
+use std::cell::Cell;
+use std::time::Instant;
+
 use crate::command::{FrontendCommand, FrontendPage, InputContext, TeamChoice};
+use crate::config::keybinds::{BindingAction, Keybinds};
 use crate::session::GametypeKind;
-use qf_render::canvas::{Canvas, Screen};
+use qf_render::canvas::{Canvas, HudModelDraw, Screen};
 
 use super::style;
 
@@ -99,18 +103,175 @@ impl Bounds {
     }
 }
 
-const PANEL_WIDTH: f32 = 480.0;
-const ROW_HEIGHT: f32 = 44.0;
-const PAD: f32 = 12.0;
-const SLIDER_STEP_PERCENT: f32 = 5.0;
+const PANEL_WIDTH_RATIO: f32 = 0.72;
+const ROW_HEIGHT_RATIO: f32 = 0.075;
+const MIN_ROW_HEIGHT: f32 = 32.0;
+const PREVIEW_LIST_RATIO: f32 = 0.62;
+const SENSITIVITY_SLIDER_MAX: f32 = 20.0;
 
-fn slider_bounds(row: &Bounds, _label: &str, _screen: &Screen) -> Bounds {
+fn slider_bounds(row: &Bounds) -> Bounds {
     Bounds {
-        x: row.x + row.w * 0.48,
+        x: row.x + row.w * 0.46,
         y: row.y,
-        w: row.w * 0.32,
+        w: row.w * 0.30,
         h: row.h,
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SliderRange {
+    min: f32,
+    max: f32,
+    pointer_step: f32,
+    key_step: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum MenuPreview {
+    Image(String),
+    Model {
+        model: String,
+        skin: Option<String>,
+        animation_config: String,
+    },
+}
+
+impl SliderRange {
+    fn fraction(self, value: f32) -> f32 {
+        ((value - self.min) / (self.max - self.min)).clamp(0.0, 1.0)
+    }
+}
+
+fn slider_range(action: &UiAction) -> Option<SliderRange> {
+    let (min, max, pointer_step, key_step) = match action {
+        UiAction::SetMasterVolume(value) if value.is_finite() => (0.0, 1.0, 0.01, 0.05),
+        UiAction::SetFov(value) if value.is_finite() => {
+            (value.min(2.0), value.max(178.0), 0.1, 5.0)
+        }
+        UiAction::SetSensitivity(value) if value.is_finite() && *value > 0.0 => (
+            value.min(crate::input::MIN_SENSITIVITY),
+            SENSITIVITY_SLIDER_MAX,
+            0.1,
+            0.5,
+        ),
+        UiAction::Frontend(FrontendCommand::SetBots(_)) => (0.0, 63.0, 1.0, 1.0),
+        _ => return None,
+    };
+    (max > min).then_some(SliderRange {
+        min,
+        max,
+        pointer_step,
+        key_step,
+    })
+}
+
+fn slider_value(action: &UiAction) -> Option<f32> {
+    match action {
+        UiAction::SetMasterVolume(value)
+        | UiAction::SetFov(value)
+        | UiAction::SetSensitivity(value) => Some(*value),
+        UiAction::Frontend(FrontendCommand::SetBots(value)) => Some(f32::from(*value)),
+        _ => None,
+    }
+}
+
+fn slider_action(action: &UiAction, value: f32) -> Option<UiAction> {
+    match action {
+        UiAction::SetMasterVolume(_) => Some(UiAction::SetMasterVolume(value)),
+        UiAction::SetFov(_) => Some(UiAction::SetFov(value)),
+        UiAction::SetSensitivity(_) => Some(UiAction::SetSensitivity(value)),
+        UiAction::Frontend(FrontendCommand::SetBots(_)) => Some(UiAction::Frontend(
+            FrontendCommand::SetBots(value.round().clamp(0.0, 63.0) as u8),
+        )),
+        _ => None,
+    }
+}
+
+fn slider_value_label(action: &UiAction) -> Option<String> {
+    match action {
+        UiAction::SetMasterVolume(value) => Some(format!("{}%", (value * 100.0).round() as u32)),
+        UiAction::SetFov(value) => Some(format!("{value:.1}")),
+        UiAction::SetSensitivity(value) => Some(format!("{value:.1}")),
+        UiAction::Frontend(FrontendCommand::SetBots(value)) => Some(value.to_string()),
+        _ => None,
+    }
+}
+
+fn same_slider_kind(left: &UiAction, right: &UiAction) -> bool {
+    matches!(
+        (left, right),
+        (UiAction::SetMasterVolume(_), UiAction::SetMasterVolume(_))
+            | (UiAction::SetFov(_), UiAction::SetFov(_))
+            | (UiAction::SetSensitivity(_), UiAction::SetSensitivity(_))
+            | (
+                UiAction::Frontend(FrontendCommand::SetBots(_)),
+                UiAction::Frontend(FrontendCommand::SetBots(_))
+            )
+    )
+}
+
+fn weapon_icon_paths(action: &UiAction) -> Vec<&'static str> {
+    let UiAction::SetOption { command, args } = action else {
+        return Vec::new();
+    };
+    if !matches!(command.as_str(), "primary" | "secondary") {
+        return Vec::new();
+    }
+    args.split_whitespace()
+        .filter_map(|name| {
+            qf_content::items::DEFAULT_ITEM_DEFS
+                .iter()
+                .find(|item| {
+                    item.kind == qf_content::items::ItemKind::Weapon
+                        && item.short_name.eq_ignore_ascii_case(name)
+                })
+                .and_then(|item| item.icon)
+        })
+        .collect()
+}
+
+fn menu_pad(width: f32, screen: &Screen) -> f32 {
+    let margin = screen.width.min(screen.height).max(0.0) * 0.04;
+    let available_height = (screen.height - margin * 2.0).max(1.0);
+    (width.min(available_height) * 0.02).min(available_height * 0.05)
+}
+
+fn preview_pane_bounds(panel: Bounds, screen: &Screen, pad: f32) -> Bounds {
+    let list_width = (panel.w - pad * 3.0).max(0.0) * PREVIEW_LIST_RATIO;
+    let margin = screen.width.min(screen.height).max(0.0) * 0.04;
+    let available_height = (screen.height - margin * 2.0).max(1.0);
+    let header = (available_height * 0.12).min(available_height * 0.4);
+    let x = panel.x + pad * 2.0 + list_width;
+    let y = panel.y + header + pad;
+    Bounds {
+        x,
+        y,
+        w: (panel.x + panel.w - pad - x).max(0.0),
+        h: (panel.y + panel.h - pad - y).max(0.0),
+    }
+}
+
+fn draw_model_preview_background(canvas: &mut Canvas, panel: Bounds, pane: Bounds) {
+    let right = panel.x + panel.w;
+    let bottom = panel.y + panel.h;
+    let background = style::PANEL;
+    for (x, y, w, h) in [
+        (panel.x, panel.y, pane.x - panel.x, panel.h),
+        (pane.x + pane.w, panel.y, right - pane.x - pane.w, panel.h),
+        (pane.x, panel.y, pane.w, pane.y - panel.y),
+        (pane.x, pane.y + pane.h, pane.w, bottom - pane.y - pane.h),
+    ] {
+        if w > 0.0 && h > 0.0 {
+            canvas.draw_solid_rect(x, y, w, h, background);
+        }
+    }
+    canvas.draw_solid_rect(
+        pane.x,
+        pane.y,
+        pane.w,
+        pane.h,
+        [background[0], background[1], background[2], 0.14],
+    );
 }
 
 fn options_item() -> MenuItem {
@@ -129,7 +290,12 @@ pub struct Menu {
     title: String,
     items: Vec<MenuItem>,
     selected: usize,
+    scroll_offset: Cell<usize>,
+    slider_ranges: Vec<Option<SliderRange>>,
+    row_previews: Vec<Option<MenuPreview>>,
+    preview_started: Instant,
     dragging_slider: Option<usize>,
+    dragging_scrollbar: bool,
     dim_background: bool,
     /// Command produced by Escape/back navigation.
     pub back_action: UiAction,
@@ -138,12 +304,22 @@ pub struct Menu {
 impl Menu {
     /// Create a closed menu with a title, items, and resume as the default back action.
     pub fn new(title: &str, items: Vec<MenuItem>) -> Self {
+        let slider_ranges = items
+            .iter()
+            .map(|item| slider_range(&item.action))
+            .collect();
+        let row_previews = vec![None; items.len()];
         Self {
             open: false,
             title: title.to_owned(),
             items,
             selected: 0,
+            scroll_offset: Cell::new(0),
+            slider_ranges,
+            row_previews,
+            preview_started: Instant::now(),
             dragging_slider: None,
+            dragging_scrollbar: false,
             dim_background: true,
             back_action: UiAction::ResumeGame,
         }
@@ -298,6 +474,30 @@ impl Menu {
         .set_back_action(UiAction::BackToPause)
     }
 
+    /// Build the scrollable keyboard, mouse, and wheel binding editor.
+    pub fn keybindings(keybinds: &Keybinds) -> Self {
+        let mut items = BindingAction::ALL
+            .into_iter()
+            .map(|action| MenuItem {
+                label: format!(
+                    "{}: {}",
+                    action.label(),
+                    keybinds.binding(action).display_name()
+                ),
+                action: UiAction::BeginKeybindingCapture(action),
+            })
+            .collect::<Vec<_>>();
+        items.push(MenuItem {
+            label: "RESET ALL TO DEFAULTS".into(),
+            action: UiAction::ResetKeybindings,
+        });
+        items.push(MenuItem {
+            label: "BACK".into(),
+            action: UiAction::BackToPause,
+        });
+        Self::new("KEY BINDINGS", items).set_back_action(UiAction::BackToPause)
+    }
+
     /// Build the HUD settings menu from layout toggles and available preset names.
     ///
     /// Speed modes `0`, `1`, `2`, and other values display OFF, BOTTOM, CENTER, and SWAP
@@ -437,13 +637,17 @@ impl Menu {
     pub fn open(&mut self) {
         self.open = true;
         self.selected = 0;
+        self.scroll_offset.set(0);
+        self.preview_started = Instant::now();
         self.dragging_slider = None;
+        self.dragging_scrollbar = false;
     }
 
     /// Close the menu without changing its title/items/selection.
     pub fn close(&mut self) {
         self.open = false;
         self.dragging_slider = None;
+        self.dragging_scrollbar = false;
     }
 
     /// Close an open menu or open a closed menu.
@@ -464,6 +668,39 @@ impl Menu {
         }
     }
 
+    /// Scroll the visible list by `steps`, keeping the selection inside the viewport.
+    pub fn scroll_by(&mut self, screen: &Screen, steps: i32) {
+        if !self.open || self.items.is_empty() || steps == 0 {
+            return;
+        }
+        let (_, rows) = self.layout(screen);
+        let visible = rows.iter().filter(|row| row.w > 0.0 && row.h > 0.0).count();
+        if visible == 0 {
+            return;
+        }
+        if self.items.len() <= visible {
+            let count = self.items.len();
+            let distance = steps.unsigned_abs() as usize % count;
+            self.selected = if steps > 0 {
+                (self.selected + distance) % count
+            } else {
+                (self.selected + count - distance) % count
+            };
+            return;
+        }
+        let max_first = self.items.len() - visible;
+        let current = self.scroll_offset.get().min(max_first);
+        let distance = steps.unsigned_abs() as usize;
+        let first = if steps > 0 {
+            current.saturating_add(distance).min(max_first)
+        } else {
+            current.saturating_sub(distance)
+        };
+        self.scroll_offset.set(first);
+        let last = first + visible - 1;
+        self.selected = self.selected.clamp(first, last);
+    }
+
     /// Return the current item index.
     pub fn selected(&self) -> usize {
         self.selected
@@ -474,11 +711,41 @@ impl Menu {
         &self.items
     }
 
+    pub(crate) fn model_preview_bounds(&self, screen: &Screen) -> Option<Bounds> {
+        if !self.open
+            || !matches!(
+                self.row_previews
+                    .get(self.selected)
+                    .and_then(Option::as_ref),
+                Some(MenuPreview::Model { .. })
+            )
+        {
+            return None;
+        }
+        let (panel, _) = self.layout(screen);
+        Some(preview_pane_bounds(
+            panel,
+            screen,
+            menu_pad(panel.w, screen),
+        ))
+    }
+
+    pub(crate) fn set_row_previews(&mut self, mut previews: Vec<Option<MenuPreview>>) {
+        previews.resize_with(self.items.len(), || None);
+        previews.truncate(self.items.len());
+        self.row_previews = previews;
+    }
+
     /// Update any displayed master-volume slider without emitting an action.
     pub(crate) fn set_master_volume(&mut self, volume: f32) {
+        self.set_slider_value(UiAction::SetMasterVolume(volume));
+    }
+
+    /// Update a displayed slider value without emitting an action or ending a pointer drag.
+    pub(crate) fn set_slider_value(&mut self, value: UiAction) {
         for item in &mut self.items {
-            if let UiAction::SetMasterVolume(current) = &mut item.action {
-                *current = volume;
+            if same_slider_kind(&item.action, &value) {
+                item.action = value.clone();
             }
         }
     }
@@ -488,21 +755,42 @@ impl Menu {
         self.dragging_slider.is_some()
     }
 
-    /// Calculate panel and item bounds in the supplied screen-pixel coordinate system.
+    pub fn is_dragging_pointer(&self) -> bool {
+        self.is_dragging_slider() || self.dragging_scrollbar
+    }
+
+    /// Calculate responsive panel and item bounds in screen pixels.
     ///
-    /// Layout width/height scale with [`qf_render::canvas::Screen::scale`]; the panel is centered in the screen.
-    /// The returned item bounds exclude the outer panel padding.
+    /// The selected item is kept within the visible viewport. Item bounds exclude the outer panel padding.
     pub fn layout(&self, screen: &Screen) -> (Bounds, Vec<Bounds>) {
         let scale = screen.scale.max(0.1);
-        let margin = (PAD * scale).min(screen.width.min(screen.height) * 0.1);
-        let width = (PANEL_WIDTH * scale).min((screen.width - margin * 2.0).max(0.0));
+        let short_edge = screen.width.min(screen.height).max(0.0);
+        let margin = short_edge * 0.04;
+        let width = (screen.width * PANEL_WIDTH_RATIO)
+            .min((screen.width - margin * 2.0).max(0.0))
+            .max(0.0);
         let available_height = (screen.height - margin * 2.0).max(1.0);
-        let header = (64.0 * scale).min(available_height * 0.4);
-        let pad = (PAD * scale).min(available_height * 0.05);
+        let header = (available_height * 0.12).min(available_height * 0.4);
+        let pad = (width.min(available_height) * 0.02).min(available_height * 0.05);
         let row_space = (available_height - header - pad * 2.0).max(1.0);
-        let row = (ROW_HEIGHT * scale).min(row_space);
+        let row = (available_height * ROW_HEIGHT_RATIO)
+            .max(MIN_ROW_HEIGHT * scale)
+            .min(row_space);
         let visible = ((row_space / row).floor() as usize).max(1);
-        let count = self.items.len().min(visible);
+        let row_width = if self.row_previews.iter().any(Option::is_some) {
+            ((width - pad * 3.0).max(0.0) * PREVIEW_LIST_RATIO).max(0.0)
+        } else {
+            (width - pad * 2.0).max(0.0)
+        };
+        let max_first = self.items.len().saturating_sub(visible);
+        let mut first = self.scroll_offset.get().min(max_first);
+        if self.selected < first {
+            first = self.selected;
+        } else if self.selected >= first.saturating_add(visible) {
+            first = self.selected.saturating_sub(visible.saturating_sub(1));
+        }
+        self.scroll_offset.set(first);
+        let count = self.items.len().saturating_sub(first).min(visible);
         let height = header + pad * 2.0 + row * count as f32;
         let panel = Bounds {
             x: (screen.width - width) * 0.5,
@@ -510,7 +798,6 @@ impl Menu {
             w: width,
             h: height,
         };
-        let first = self.selected.saturating_sub(visible.saturating_sub(1));
         let items = (0..self.items.len())
             .map(|i| {
                 if i < first || i >= first + visible {
@@ -524,7 +811,7 @@ impl Menu {
                 Bounds {
                     x: panel.x + pad,
                     y: panel.y + header + pad + row * (i - first) as f32,
-                    w: (width - pad * 2.0).max(0.0),
+                    w: row_width,
                     h: row,
                 }
             })
@@ -534,7 +821,7 @@ impl Menu {
 
     /// Selects the item under the cursor, if any.
     pub fn hover(&mut self, screen: &Screen, cursor: [f32; 2]) {
-        if !self.open || self.is_dragging_slider() {
+        if !self.open || self.is_dragging_pointer() {
             return;
         }
         let (_, items) = self.layout(screen);
@@ -550,12 +837,25 @@ impl Menu {
         if !self.open {
             return None;
         }
-        let (_, items) = self.layout(screen);
+        let (panel, items) = self.layout(screen);
+        let pad = menu_pad(panel.w, screen);
+        if let Some((track, _)) = self.scrollbar_bounds(&items, pad) {
+            let hit_bounds = Bounds {
+                x: track.x - pad * 0.2,
+                w: track.w + pad * 0.4,
+                ..track
+            };
+            if hit_bounds.contains(cursor) {
+                self.dragging_scrollbar = true;
+                self.scrollbar_to(screen, cursor[1]);
+                return None;
+            }
+        }
         let i = items.iter().position(|b| b.contains(cursor))?;
         self.selected = i;
-        if matches!(self.items[i].action, UiAction::SetMasterVolume(_)) {
-            let track = slider_bounds(&items[i], &self.items[i].label, screen);
-            let half_thumb = 4.0 * screen.scale;
+        if self.slider_ranges[i].is_some() {
+            let track = slider_bounds(&items[i]);
+            let half_thumb = items[i].h * 0.1;
             if cursor[0] < track.x - half_thumb || cursor[0] > track.x + track.w + half_thumb {
                 return None;
             }
@@ -578,31 +878,46 @@ impl Menu {
 
     /// Update a captured slider drag, clamping positions beyond either end of the track.
     pub fn drag(&mut self, screen: &Screen, cursor: [f32; 2]) -> Option<UiAction> {
+        if self.dragging_scrollbar {
+            self.scrollbar_to(screen, cursor[1]);
+            return None;
+        }
         let i = self.dragging_slider?;
         let (_, items) = self.layout(screen);
-        let track = slider_bounds(items.get(i)?, &self.items[i].label, screen);
+        let track = slider_bounds(items.get(i)?);
         self.slider_at(i, &track, cursor[0])
     }
 
     /// Release any captured slider drag.
     pub fn pointer_up(&mut self) {
         self.dragging_slider = None;
+        self.dragging_scrollbar = false;
     }
 
     fn slider_at(&mut self, index: usize, track: &Bounds, x: f32) -> Option<UiAction> {
-        let percent = ((x - track.x) / track.w * 100.0).round().clamp(0.0, 100.0);
-        self.update_slider(index, percent / 100.0)
-    }
-
-    fn update_slider(&mut self, index: usize, volume: f32) -> Option<UiAction> {
-        let UiAction::SetMasterVolume(current) = &mut self.items[index].action else {
-            return None;
-        };
-        if *current == volume {
+        let range = self.slider_ranges.get(index).copied().flatten()?;
+        if track.w <= 0.0 {
             return None;
         }
-        *current = volume;
-        Some(UiAction::SetMasterVolume(volume))
+        let fraction = ((x - track.x) / track.w).clamp(0.0, 1.0);
+        self.update_slider(index, range.min + (range.max - range.min) * fraction)
+    }
+
+    fn update_slider(&mut self, index: usize, value: f32) -> Option<UiAction> {
+        let range = self.slider_ranges.get(index).copied().flatten()?;
+        if !value.is_finite() {
+            return None;
+        }
+        let steps = ((value.clamp(range.min, range.max) - range.min) / range.pointer_step).round();
+        let precision = (1.0 / range.pointer_step).round();
+        let value = ((range.min * precision + steps) / precision).clamp(range.min, range.max);
+        let item = self.items.get_mut(index)?;
+        let action = slider_action(&item.action, value.clamp(range.min, range.max))?;
+        if item.action == action {
+            return None;
+        }
+        item.action = action.clone();
+        Some(action)
     }
 
     /// Apply menu-key navigation, slider adjustment, activation, or back.
@@ -619,23 +934,23 @@ impl Menu {
             MenuKey::Down => self.selected = (self.selected + 1) % count,
             MenuKey::Left | MenuKey::Right => {
                 let direction = if key == MenuKey::Left { -1 } else { 1 };
-                if let UiAction::SetMasterVolume(volume) = self.items[self.selected].action {
-                    let step = if key == MenuKey::Left {
-                        -SLIDER_STEP_PERCENT
-                    } else {
-                        SLIDER_STEP_PERCENT
-                    };
-                    let percent = (volume * 100.0).round();
-                    return self
-                        .update_slider(self.selected, (percent + step).clamp(0.0, 100.0) / 100.0);
+                if let Some(range) = self.slider_ranges[self.selected] {
+                    if let Some(value) = slider_value(&self.items[self.selected].action) {
+                        if value < range.min || value > range.max {
+                            return adjusted_action(&self.items[self.selected].action, direction);
+                        }
+                        return self.update_slider(
+                            self.selected,
+                            value + f32::from(direction) * range.key_step,
+                        );
+                    }
                 }
                 return adjusted_action(&self.items[self.selected].action, direction);
             }
             MenuKey::Activate => {
-                if !matches!(
-                    self.items[self.selected].action,
-                    UiAction::SetMasterVolume(_) | UiAction::Unavailable(_)
-                ) {
+                if self.slider_ranges[self.selected].is_none()
+                    && !matches!(self.items[self.selected].action, UiAction::Unavailable(_))
+                {
                     return Some(self.items[self.selected].action.clone());
                 }
             }
@@ -644,18 +959,78 @@ impl Menu {
         None
     }
 
+    fn scrollbar_bounds(&self, rows: &[Bounds], pad: f32) -> Option<(Bounds, Bounds)> {
+        let visible = rows.iter().filter(|row| row.w > 0.0 && row.h > 0.0).count();
+        if visible == 0 || self.items.len() <= visible {
+            return None;
+        }
+        let first = rows.iter().find(|row| row.w > 0.0 && row.h > 0.0)?;
+        let last = rows.iter().rev().find(|row| row.w > 0.0 && row.h > 0.0)?;
+        let track = Bounds {
+            x: first.x + first.w + pad * 0.25,
+            y: first.y,
+            w: (pad * 0.35).max(1.0),
+            h: last.y + last.h - first.y,
+        };
+        let max_first = self.items.len() - visible;
+        let thumb_height = (track.h * visible as f32 / self.items.len() as f32)
+            .max((track.h * 0.08).min(1.0))
+            .min(track.h);
+        let offset = self.scroll_offset.get().min(max_first) as f32 / max_first as f32;
+        let thumb = Bounds {
+            x: track.x,
+            y: track.y + (track.h - thumb_height) * offset,
+            w: track.w,
+            h: thumb_height,
+        };
+        Some((track, thumb))
+    }
+
+    fn scrollbar_to(&mut self, screen: &Screen, cursor_y: f32) {
+        let (panel, rows) = self.layout(screen);
+        let Some((track, thumb)) = self.scrollbar_bounds(&rows, menu_pad(panel.w, screen)) else {
+            return;
+        };
+        let visible = rows.iter().filter(|row| row.w > 0.0 && row.h > 0.0).count();
+        let max_first = self.items.len().saturating_sub(visible);
+        let travel = track.h - thumb.h;
+        let fraction = if travel > 0.0 {
+            ((cursor_y - track.y - thumb.h * 0.5) / travel).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let first = (fraction * max_first as f32).round() as usize;
+        self.scroll_offset.set(first.min(max_first));
+        self.selected = self.selected.clamp(first, first + visible - 1);
+    }
+
     /// Draw a dimmed-screen panel, styled text, selection, and optional cursor.
     pub fn draw(&self, screen: &Screen, _cursor: Option<[f32; 2]>, canvas: &mut Canvas) {
         if !self.open {
             return;
         }
         let scale = screen.scale.max(0.1);
-        let pad = PAD * scale;
         if self.dim_background {
             canvas.draw_solid_rect(0.0, 0.0, screen.width, screen.height, [0.0, 0.0, 0.0, 0.55]);
         }
         let (panel, items) = self.layout(screen);
-        panel.draw(canvas, style::PANEL);
+        let margin = screen.width.min(screen.height).max(0.0) * 0.04;
+        let available_height = (screen.height - margin * 2.0).max(1.0);
+        let header = (available_height * 0.12).min(available_height * 0.4);
+        let pad = (panel.w.min(available_height) * 0.02).min(available_height * 0.05);
+        let has_preview = self.row_previews.iter().any(Option::is_some);
+        let preview = self
+            .row_previews
+            .get(self.selected)
+            .and_then(Option::as_ref);
+        let preview_pane = has_preview.then(|| preview_pane_bounds(panel, screen, pad));
+        if let Some(pane) =
+            preview_pane.filter(|_| matches!(preview, Some(MenuPreview::Model { .. })))
+        {
+            draw_model_preview_background(canvas, panel, pane);
+        } else {
+            panel.draw(canvas, style::PANEL);
+        }
         canvas.draw_solid_rect(panel.x, panel.y, panel.w, 3.0 * scale, style::ACCENT);
         if panel.w > 100.0 * scale && panel.h > 80.0 * scale {
             for offset in [0.0, 8.0] {
@@ -670,20 +1045,53 @@ impl Menu {
                 );
             }
         }
-        let title_size = (24.0 * scale).min(panel.h * 0.15).max(1.0);
+        let title_size = (24.0 * scale).min(header * 0.6).max(1.0);
         let title = style::fit_label(&self.title, (panel.w - pad * 6.0).max(1.0), title_size);
         style::text(
             canvas,
             title,
-            [
-                panel.x + pad * 2.0,
-                panel.y + (32.0 * scale).min(panel.h * 0.2),
-            ],
+            [panel.x + pad * 2.0, panel.y + header * 0.5],
             title_size,
             style::TEXT,
             true,
             Some((panel.w - pad * 6.0).max(1.0)),
         );
+        if let Some(pane) = preview_pane {
+            match preview {
+                Some(MenuPreview::Image(image)) => {
+                    canvas.draw_pic_fit(image, pane.x, pane.y, pane.w, pane.h, style::TEXT);
+                }
+                Some(MenuPreview::Model {
+                    model,
+                    skin,
+                    animation_config,
+                }) => {
+                    let elapsed = self.preview_started.elapsed().as_secs_f32();
+                    canvas.draw_model(HudModelDraw {
+                        models: vec![model.clone()],
+                        skin: skin.clone(),
+                        shader_override: None,
+                        animation_config: Some(animation_config.clone()),
+                        animation_time_seconds: elapsed,
+                        x: pane.x,
+                        y: pane.y,
+                        w: pane.w,
+                        h: pane.h,
+                        yaw_degrees: (elapsed * 36.0).rem_euclid(360.0),
+                        frame: 0,
+                    });
+                }
+                None => style::text(
+                    canvas,
+                    "NO PREVIEW",
+                    [pane.x + pad, pane.y + pane.h * 0.5],
+                    (pane.h * 0.08).max(1.0),
+                    style::MUTED,
+                    false,
+                    Some((pane.w - pad * 2.0).max(1.0)),
+                ),
+            }
+        }
         for (i, (bounds, item)) in items.iter().zip(&self.items).enumerate() {
             if bounds.w <= 0.0 || bounds.h <= 0.0 {
                 continue;
@@ -708,9 +1116,15 @@ impl Menu {
                     style::MUTED,
                 );
             }
-            if let UiAction::SetMasterVolume(volume) = &item.action {
-                let track = slider_bounds(bounds, &item.label, screen);
+            if let Some(range) = self.slider_ranges[i] {
+                let (Some(value), Some(value_label)) =
+                    (slider_value(&item.action), slider_value_label(&item.action))
+                else {
+                    continue;
+                };
+                let track = slider_bounds(bounds);
                 let center_y = bounds.y + bounds.h * 0.5;
+                let label_width = (track.x - bounds.x - pad * 2.0).max(1.0);
                 style::text(
                     canvas,
                     &item.label,
@@ -718,41 +1132,69 @@ impl Menu {
                     size,
                     color,
                     false,
-                    Some((track.x - bounds.x - pad * 2.0).max(1.0)),
+                    Some(label_width),
                 );
+                let bar_height = (bounds.h * 0.09).max(1.0);
                 let bar = Bounds {
                     x: track.x,
-                    y: center_y - 2.0 * screen.scale,
+                    y: center_y - bar_height * 0.5,
                     w: track.w,
-                    h: 4.0 * screen.scale,
+                    h: bar_height,
                 };
                 bar.draw(canvas, [0.3, 0.34, 0.4, 1.0]);
-                if *volume > 0.0 {
+                let fraction = range.fraction(value);
+                if fraction > 0.0 {
                     Bounds {
-                        w: bar.w * volume,
+                        w: bar.w * fraction,
                         ..bar
                     }
                     .draw(canvas, style::ACCENT);
                 }
+                let thumb_width = (bounds.h * 0.18).max(2.0);
+                let thumb_height = (bounds.h * 0.28).max(2.0);
                 Bounds {
-                    x: bar.x + bar.w * volume - 4.0 * scale,
-                    y: center_y - 6.0 * scale,
-                    w: 8.0 * scale,
-                    h: 12.0 * scale,
+                    x: bar.x + bar.w * fraction - thumb_width * 0.5,
+                    y: center_y - thumb_height * 0.5,
+                    w: thumb_width,
+                    h: thumb_height,
                 }
                 .draw(canvas, style::TEXT);
+                let value_x = track.x + track.w + pad;
+                let value_width = (bounds.x + bounds.w - pad - value_x).max(1.0);
                 style::text(
                     canvas,
-                    format!("{}%", (volume * 100.0).round() as u32),
-                    [track.x + track.w + pad, center_y],
+                    value_label,
+                    [value_x, center_y],
                     size,
                     color,
                     false,
-                    None,
+                    Some(value_width),
                 );
                 continue;
             }
-            let label = style::fit_label(&item.label, (bounds.w - pad * 2.0).max(1.0), size);
+            let icons = weapon_icon_paths(&item.action);
+            let icon_size = (bounds.h * 0.58).min(bounds.w * 0.12).max(0.0);
+            let icon_gap = icon_size * 0.12;
+            let icons_width =
+                icon_size * icons.len() as f32 + icon_gap * icons.len().saturating_sub(1) as f32;
+            for (index, icon) in icons.iter().enumerate() {
+                let x =
+                    bounds.x + bounds.w - pad - icon_size - index as f32 * (icon_size + icon_gap);
+                canvas.draw_pic(
+                    *icon,
+                    x,
+                    bounds.y + (bounds.h - icon_size) * 0.5,
+                    icon_size,
+                    icon_size,
+                    style::TEXT,
+                );
+            }
+            let label_width = (bounds.w
+                - pad * 2.0
+                - icons_width
+                - if icons.is_empty() { 0.0 } else { pad * 0.25 })
+            .max(1.0);
+            let label = style::fit_label(&item.label, label_width, size);
             style::text(
                 canvas,
                 label,
@@ -760,8 +1202,12 @@ impl Menu {
                 size,
                 color,
                 false,
-                Some((bounds.w - pad * 2.0).max(1.0)),
+                Some(label_width),
             );
+        }
+        if let Some((track, thumb)) = self.scrollbar_bounds(&items, pad) {
+            track.draw(canvas, [0.15, 0.18, 0.22, 0.9]);
+            thumb.draw(canvas, style::ACCENT);
         }
     }
 }
@@ -992,19 +1438,17 @@ mod tests {
     }
 
     #[test]
-    fn layout_scales_with_dpi() {
+    fn layout_width_scales_with_the_screen() {
         let menu = open_menu();
         let large = Screen {
             width: 1400.0,
             height: 900.0,
             ..SCREEN
         };
-        let (a, _) = menu.layout(&large);
-        let (b, _) = menu.layout(&Screen {
-            scale: 2.0,
-            ..large
-        });
-        assert!((b.w - a.w * 2.0).abs() < 0.01);
+        let (small_panel, _) = menu.layout(&SCREEN);
+        let (large_panel, _) = menu.layout(&large);
+        assert!(large_panel.w > small_panel.w);
+        assert!((small_panel.w / SCREEN.width - large_panel.w / large.width).abs() < 0.01);
     }
 
     #[test]
@@ -1029,7 +1473,7 @@ mod tests {
         let mut menu = Menu::sound_settings(0.8);
         menu.open();
         let (_, rows) = menu.layout(&SCREEN);
-        let track = slider_bounds(&rows[0], "VOLUME", &SCREEN);
+        let track = slider_bounds(&rows[0]);
         let y = rows[0].y + rows[0].h * 0.5;
 
         assert_eq!(menu.click(&SCREEN, [rows[0].x + 1.0, y]), None);
@@ -1062,6 +1506,67 @@ mod tests {
         assert!(menu.is_dragging_slider());
         menu.close();
         assert!(!menu.is_dragging_slider());
+    }
+
+    #[test]
+    fn settings_sliders_adjust_and_display_the_current_values() {
+        let mut menu = Menu::new(
+            "SETTINGS",
+            vec![
+                MenuItem {
+                    label: "FIELD OF VIEW".into(),
+                    action: UiAction::SetFov(90.5),
+                },
+                MenuItem {
+                    label: "SENSITIVITY".into(),
+                    action: UiAction::SetSensitivity(3.2),
+                },
+                MenuItem {
+                    label: "BOTS".into(),
+                    action: UiAction::Frontend(FrontendCommand::SetBots(31)),
+                },
+            ],
+        );
+        menu.open();
+        assert_eq!(
+            slider_value_label(&menu.items[0].action).as_deref(),
+            Some("90.5")
+        );
+        assert_eq!(
+            slider_value_label(&menu.items[1].action).as_deref(),
+            Some("3.2")
+        );
+        assert_eq!(
+            slider_value_label(&menu.items[2].action).as_deref(),
+            Some("31")
+        );
+
+        let (_, rows) = menu.layout(&SCREEN);
+        let y = |row: &Bounds| row.y + row.h * 0.5;
+        let fov_track = slider_bounds(&rows[0]);
+        assert_eq!(
+            menu.click(&SCREEN, [fov_track.x + fov_track.w, y(&rows[0])]),
+            Some(UiAction::SetFov(178.0))
+        );
+        menu.pointer_up();
+
+        let (_, rows) = menu.layout(&SCREEN);
+        let sensitivity_track = slider_bounds(&rows[1]);
+        assert_eq!(
+            menu.click(
+                &SCREEN,
+                [sensitivity_track.x + sensitivity_track.w, y(&rows[1])],
+            ),
+            Some(UiAction::SetSensitivity(20.0))
+        );
+        menu.pointer_up();
+
+        let (_, rows) = menu.layout(&SCREEN);
+        let bots_track = slider_bounds(&rows[2]);
+        assert_eq!(
+            menu.click(&SCREEN, [bots_track.x + bots_track.w * 0.51, y(&rows[2])]),
+            Some(UiAction::Frontend(FrontendCommand::SetBots(32)))
+        );
     }
 
     #[test]
@@ -1103,7 +1608,7 @@ mod tests {
             muted.open();
             full.open();
             let (panel, rows) = muted.layout(&screen);
-            let track = slider_bounds(&rows[0], "VOLUME", &screen);
+            let track = slider_bounds(&rows[0]);
             assert!(panel.contains([track.x, track.y]));
             assert!(panel.contains([track.x + track.w, track.y + track.h - 1.0]));
             let point = [track.x + track.w * 0.5, track.y + track.h * 0.5];
@@ -1161,6 +1666,182 @@ mod tests {
             menu.click(&screen, [rows[19].x + 1.0, rows[19].y + 1.0]),
             None
         );
+    }
+
+    #[test]
+    fn scroll_position_survives_hover_and_moves_up_from_the_bottom() {
+        let screen = Screen {
+            width: 320.0,
+            height: 180.0,
+            scale: 1.0,
+        };
+        let mut menu = Menu::new(
+            "TEST",
+            (0..20)
+                .map(|index| MenuItem {
+                    label: format!("ITEM {index}"),
+                    action: UiAction::ResumeGame,
+                })
+                .collect(),
+        );
+        menu.open();
+        menu.set_selected(19);
+
+        let (_, rows) = menu.layout(&screen);
+        assert_eq!(rows.iter().position(|row| row.w > 0.0), Some(16));
+        let top_y = rows[16].y;
+        menu.hover(&screen, [rows[16].x + 1.0, rows[16].y + 1.0]);
+        assert_eq!(menu.selected(), 16);
+        let (_, hovered_rows) = menu.layout(&screen);
+        assert_eq!(hovered_rows[16].y, top_y);
+
+        menu.set_selected(19);
+        for _ in 0..4 {
+            menu.key(MenuKey::Up);
+        }
+        let (_, scrolled_rows) = menu.layout(&screen);
+        assert_eq!(scrolled_rows.iter().position(|row| row.w > 0.0), Some(15));
+        assert_eq!(scrolled_rows[15].y, top_y);
+    }
+
+    #[test]
+    fn scrollbar_thumb_tracks_the_visible_window() {
+        let screen = Screen {
+            width: 320.0,
+            height: 180.0,
+            scale: 1.0,
+        };
+        let short = Menu::new(
+            "SHORT",
+            (0..3)
+                .map(|index| MenuItem {
+                    label: format!("ITEM {index}"),
+                    action: UiAction::ResumeGame,
+                })
+                .collect(),
+        );
+        let (panel, rows) = short.layout(&screen);
+        let margin = screen.width.min(screen.height) * 0.04;
+        let available_height = (screen.height - margin * 2.0).max(1.0);
+        let pad = (panel.w.min(available_height) * 0.02).min(available_height * 0.05);
+        assert!(short.scrollbar_bounds(&rows, pad).is_none());
+
+        let mut long = Menu::new(
+            "LONG",
+            (0..20)
+                .map(|index| MenuItem {
+                    label: format!("ITEM {index}"),
+                    action: UiAction::ResumeGame,
+                })
+                .collect(),
+        );
+        long.open();
+        long.set_selected(19);
+        let (panel, rows) = long.layout(&screen);
+        let pad = (panel.w.min(available_height) * 0.02).min(available_height * 0.05);
+        let (track, thumb) = long.scrollbar_bounds(&rows, pad).unwrap();
+        assert!(track.contains([thumb.x, thumb.y]));
+        assert!(thumb.y > track.y);
+
+        long.set_selected(0);
+        let (_, rows) = long.layout(&screen);
+        let (_, top_thumb) = long.scrollbar_bounds(&rows, pad).unwrap();
+        assert_eq!(top_thumb.y, track.y);
+    }
+
+    #[test]
+    fn wheel_and_dragged_scrollbar_move_the_visible_rows() {
+        let screen = Screen {
+            width: 320.0,
+            height: 180.0,
+            scale: 1.0,
+        };
+        let mut menu = Menu::new(
+            "LONG",
+            (0..20)
+                .map(|index| MenuItem {
+                    label: format!("ITEM {index}"),
+                    action: UiAction::ResumeGame,
+                })
+                .collect(),
+        );
+        menu.open();
+        let (_, initial_rows) = menu.layout(&screen);
+        assert_eq!(initial_rows.iter().position(|row| row.w > 0.0), Some(0));
+
+        menu.scroll_by(&screen, 1);
+        let (_, wheel_rows) = menu.layout(&screen);
+        assert_eq!(wheel_rows.iter().position(|row| row.w > 0.0), Some(1));
+        menu.scroll_by(&screen, -1);
+        let (_, top_rows) = menu.layout(&screen);
+        assert_eq!(top_rows.iter().position(|row| row.w > 0.0), Some(0));
+
+        let (panel, rows) = menu.layout(&screen);
+        let pad = menu_pad(panel.w, &screen);
+        let (track, _) = menu.scrollbar_bounds(&rows, pad).unwrap();
+        let cursor = [track.x + track.w * 0.5, track.y + track.h * 0.75];
+        assert_eq!(menu.click(&screen, cursor), None);
+        assert!(menu.is_dragging_pointer());
+        menu.drag(&screen, [cursor[0], track.y + track.h * 0.9]);
+        let (_, dragged_rows) = menu.layout(&screen);
+        assert!(dragged_rows.iter().position(|row| row.w > 0.0).unwrap() > 0);
+        menu.pointer_up();
+        assert!(!menu.is_dragging_pointer());
+    }
+
+    #[test]
+    fn bomb_loadout_values_resolve_to_their_weapon_icons() {
+        let primary = UiAction::SetOption {
+            command: "primary".into(),
+            args: "rl eb".into(),
+        };
+        assert_eq!(
+            weapon_icon_paths(&primary),
+            [
+                "gfx/hud/icons/weapon/rocket",
+                "gfx/hud/icons/weapon/electro"
+            ]
+        );
+        assert!(
+            weapon_icon_paths(&UiAction::SetOption {
+                command: "carrier".into(),
+                args: "on".into(),
+            })
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn model_preview_emits_a_rotating_animated_iqm_draw() {
+        let mut menu = Menu::new(
+            "PLAYER MODEL",
+            vec![MenuItem {
+                label: "VICIOUS".into(),
+                action: UiAction::ResumeGame,
+            }],
+        );
+        menu.set_row_previews(vec![Some(MenuPreview::Model {
+            model: "models/players/viciious/tris.iqm".into(),
+            skin: Some("models/players/viciious/default.skin".into()),
+            animation_config: "models/players/viciious/animation.cfg".into(),
+        })]);
+        menu.open();
+        let mut canvas = Canvas::default();
+        menu.draw(&SCREEN, None, &mut canvas);
+
+        assert_eq!(canvas.models_3d.len(), 1);
+        let draw = &canvas.models_3d[0];
+        assert_eq!(draw.models, ["models/players/viciious/tris.iqm"]);
+        assert_eq!(
+            draw.skin.as_deref(),
+            Some("models/players/viciious/default.skin")
+        );
+        assert_eq!(
+            draw.animation_config.as_deref(),
+            Some("models/players/viciious/animation.cfg")
+        );
+        assert!(draw.animation_time_seconds >= 0.0);
+        assert!(draw.w > 0.0 && draw.h > 0.0);
     }
 
     #[test]

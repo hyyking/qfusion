@@ -12,6 +12,9 @@ use qf_sim::movement::bsp_world::BspWorld;
 use qf_sim::movement::pmove::PmoveRules;
 use qf_sim::recording::{Recording, TickResult, replay};
 
+#[path = "movement_compare/recording.rs"]
+mod recording;
+
 const SAMPLE: &str = include_str!("fixtures/wbomb1_sample.qfrec");
 const LEGACY: &str = include_str!("fixtures/wbomb1_sample.legacy.qfrec");
 

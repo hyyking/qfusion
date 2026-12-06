@@ -162,32 +162,6 @@ impl Drop for ConnectionGuard {
     }
 }
 
-#[cfg(test)]
-mod limiter_tests {
-    use super::*;
-
-    #[test]
-    fn global_limit_rejects_seventeenth_connection_across_ips() {
-        let limiter = Arc::new(Limiter {
-            state: Mutex::new(LimiterState::default()),
-        });
-        let mut guards = Vec::new();
-        for host in 1..=16 {
-            let ip = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, host));
-            guards.push(
-                limiter
-                    .acquire(ip)
-                    .expect("connection is under the global cap"),
-            );
-        }
-
-        let seventeenth_ip = IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 1, 1));
-        assert!(limiter.acquire(seventeenth_ip).is_none());
-
-        drop(guards);
-        assert!(limiter.acquire(seventeenth_ip).is_some());
-    }
-}
 pub struct HttpContentServer {
     listener: Arc<TcpListener>,
     stop: Arc<AtomicBool>,
@@ -859,76 +833,6 @@ fn sha256_reader(reader: &mut impl Read) -> io::Result<[u8; 32]> {
 }
 
 #[cfg(test)]
-mod http_content_tests {
-    use super::*;
-    use qf_content::{sha256::sha256_bytes, vfs::MountedPak};
-    use std::path::PathBuf;
-
-    struct FixtureDir(PathBuf);
-
-    impl FixtureDir {
-        fn new() -> Self {
-            let root = std::env::var_os("CARGO_TARGET_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"))
-                .join("http-content-required-tests")
-                .join(std::process::id().to_string());
-            let _ = std::fs::remove_dir_all(&root);
-            std::fs::create_dir_all(&root).unwrap();
-            Self(root)
-        }
-    }
-
-    impl Drop for FixtureDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn selected_map_pack_is_required_and_remains_last_in_manifest_order() {
-        let fixture = FixtureDir::new();
-        let base_path = fixture.0.join("base.pk3");
-        let map_path = fixture.0.join("arena.pk3");
-        let base_bytes = b"optional pack bytes";
-        let map_bytes = b"active map pack bytes";
-        std::fs::write(&base_path, base_bytes).unwrap();
-        std::fs::write(&map_path, map_bytes).unwrap();
-        let base_sha = sha256_bytes(base_bytes);
-        let map_sha = sha256_bytes(map_bytes);
-        let paks = [
-            MountedPak {
-                pak_name: "base.pk3".into(),
-                path: base_path,
-                size_bytes: base_bytes.len() as u64,
-                sha256: base_sha,
-            },
-            MountedPak {
-                pak_name: "arena.pk3".into(),
-                path: map_path,
-                size_bytes: map_bytes.len() as u64,
-                sha256: map_sha,
-            },
-        ];
-        let allowed = HashSet::from([base_sha, map_sha]);
-        let required = HashSet::from([map_sha]);
-
-        let manifest = ContentIndex::from_paks_with_required(&paks, &allowed, &required)
-            .unwrap()
-            .manifest();
-
-        assert_eq!(manifest.len(), 2);
-        assert_eq!(manifest[0].pak_name, "base.pk3");
-        assert!(!manifest[0].required);
-        assert_eq!(manifest[1].pak_name, "arena.pk3");
-        assert!(manifest[1].required);
-    }
-
-    #[test]
-    fn range_accepts_open_and_bounded_suffixes() {
-        assert_eq!(parse_range("bytes=3-", 10), Ok((3, 9)));
-        assert_eq!(parse_range("bytes=3-7", 10), Ok((3, 7)));
-        assert!(parse_range("bytes=8-3", 10).is_err());
-        assert!(parse_range("bytes=3-10", 10).is_err());
-    }
-}
+mod http_content_tests;
+#[cfg(test)]
+mod limiter_tests;

@@ -1,12 +1,23 @@
-//! `Sim` against the `ModeSimulation` adapter on the same usercmd stream.
+//! Public player state and fixed-tick movement through `Sim`, `MapEntities` and the adapter.
 
-use qf_content::bsp::entities::Entity;
 use qf_math::Vec3;
 use qf_sim::entities::{BrushModels, MapEntities};
 use qf_sim::movement::player::{NoclipPlayer, TICK_DURATION};
-use qf_sim::movement::pmove::{CONTENTS_SOLID, PmTrace, PmoveWorld};
 use qf_sim::movement::walk::{ModeSimulation, MovementMode, WalkCommand, WalkPlayer};
 use qf_sim::sim::{Sim, SimEvent};
+
+use support::{entity::ent, floor::Floor};
+
+#[path = "support"]
+mod support {
+    pub(super) mod entity;
+    pub(super) mod floor;
+    pub(super) mod player_level;
+    pub(super) mod players;
+}
+
+#[path = "sim_interface/players.rs"]
+mod players;
 
 struct Models;
 
@@ -24,37 +35,6 @@ impl BrushModels for Models {
         (0..3).all(|axis| {
             mins[axis] <= hi[axis] + origin[axis] && maxs[axis] >= lo[axis] + origin[axis]
         })
-    }
-}
-
-struct Floor;
-
-impl PmoveWorld for Floor {
-    fn trace(&self, start: Vec3, mins: Vec3, _: Vec3, end: Vec3, _: u32) -> PmTrace {
-        let (from, to) = (start[2] + mins[2], end[2] + mins[2]);
-        if from < 0.0 || to >= 0.0 {
-            return PmTrace::miss(end);
-        }
-        let fraction = from / (from - to);
-        let mut hit = PmTrace::miss(end);
-        hit.fraction = fraction;
-        hit.end_position = start.lerp(end, fraction);
-        hit.plane_normal = Vec3::Z;
-        hit.contents = CONTENTS_SOLID;
-        hit
-    }
-
-    fn point_contents(&self, point: Vec3) -> u32 {
-        if point[2] < 0.0 { CONTENTS_SOLID } else { 0 }
-    }
-}
-
-fn ent(properties: &[(&str, &str)]) -> Entity {
-    Entity {
-        properties: properties
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect(),
     }
 }
 
@@ -156,4 +136,43 @@ fn same_inputs_give_the_same_hash_and_different_inputs_do_not() {
     };
     assert_eq!(run(0.0), run(0.0));
     assert_ne!(run(0.0), run(15.0));
+}
+
+#[test]
+fn fixed_ticks_are_independent_of_render_frame_grouping() {
+    use qf_math::ViewAngles;
+    use qf_sim::movement::player::{FixedStepSimulation, PlayerCommand};
+    use std::time::Duration;
+
+    let player = NoclipPlayer {
+        position: Vec3::ZERO,
+        view_angles: ViewAngles::ZERO,
+    };
+    let command = PlayerCommand {
+        forward: 1.0,
+        right: 0.25,
+        view_angles: ViewAngles::new(5.0, 30.0, 0.0),
+        ..Default::default()
+    };
+    let mut thirty_hz = FixedStepSimulation::new(player);
+    let mut one_forty_four_hz = FixedStepSimulation::new(player);
+    for _ in 0..29 {
+        thirty_hz
+            .advance_frame(Duration::from_nanos(33_333_333), command)
+            .unwrap();
+    }
+    thirty_hz
+        .advance_frame(Duration::from_nanos(33_333_343), command)
+        .unwrap();
+    for _ in 0..143 {
+        one_forty_four_hz
+            .advance_frame(Duration::from_nanos(6_944_444), command)
+            .unwrap();
+    }
+    one_forty_four_hz
+        .advance_frame(Duration::from_nanos(6_944_508), command)
+        .unwrap();
+
+    assert_eq!(thirty_hz, one_forty_four_hz);
+    assert!((thirty_hz.player().position.length() - 320.0).abs() < 0.01);
 }

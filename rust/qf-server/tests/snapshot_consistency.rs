@@ -753,7 +753,7 @@ fn assert_snapshot_roundtrip(packet: &SnapshotPacket) {
 }
 
 const FAKE_DROPPED_BOMB_SCRIPT: &str = r#"
-fn spawn_filter() { #{ mode_tag: "fake-dropped", team_based: true, spawn_pickups: false, max_players_in_team: 5 } }
+fn spawn_filter() { #{ mode_tag: "fake-dropped", team_based: true, spawn_pickups: false, max_players_in_team: 0 } }
 fn init(g) { this.saved_pos = [1_000.0, 0.0, 24.0]; }
 fn tick(g) { this.saved_pos = g.origin(0); }
 fn on_player_joined(g, id) {
@@ -1173,6 +1173,25 @@ fn human_wire_hides_occluded_position_saved_as_fake_dropped_bomb() {
 
     let frame = harness.core.game().frame(None).unwrap();
     let human_slot = SlotId::new(18).unwrap();
+    assert_eq!(
+        frame
+            .locals
+            .iter()
+            .find(|(slot, _)| *slot == human_slot)
+            .unwrap()
+            .1
+            .team,
+        Team::Alpha
+    );
+    assert_eq!(
+        frame
+            .roster
+            .iter()
+            .find(|player| player.slot == SlotId::new(0).unwrap())
+            .unwrap()
+            .team,
+        Team::Beta
+    );
     let committed_hud = frame
         .hud
         .iter()

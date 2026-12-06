@@ -8,11 +8,14 @@ use qf_sim::combat::{Team, player::DamageCause};
 use rhai::{CallFnOptions, Dynamic, Engine, EvalAltResult, Map, Scope};
 
 use super::{
-    GametypeAccess, GametypeContext, GametypeProgram, HudValues, ObjectiveMarker, RhaiGametypeHost,
-    ScriptHash, ScriptValue,
+    ActionPermissions, GametypeAccess, GametypeContext, GametypeProgram, HudValues,
+    ObjectiveMarker, RhaiGametypeHost, ScriptHash, ScriptValue, TeamSelection,
     api::{self, dynamic_to_script_value, script_value_to_dynamic},
 };
-use crate::{ServerError, ServerResult};
+use crate::{
+    ServerError, ServerResult,
+    settings::{CvarDeclaration, CvarValue, EffectiveSettings},
+};
 
 const MAX_SOURCE_BYTES: usize = 1024 * 1024;
 const MAX_HOOK_OPERATIONS: u64 = 2_000_000;
@@ -43,7 +46,14 @@ impl Impl {
             .iter_functions()
             .map(|function| (function.name.to_string(), function.params.len()))
             .collect();
-        for (name, arity) in [("spawn_filter", 0), ("init", 1), ("tick", 1)] {
+        let spawn_zero = hooks.contains(&("spawn_filter".to_owned(), 0));
+        let spawn_one = hooks.contains(&("spawn_filter".to_owned(), 1));
+        if !spawn_zero && !spawn_one {
+            return Err(ServerError::new(
+                "gametype script requires `spawn_filter` with 0 or 1 arguments",
+            ));
+        }
+        for (name, arity) in [("init", 1), ("tick", 1)] {
             if !hooks.contains(&(name.to_owned(), arity)) {
                 return Err(ServerError::new(format!(
                     "gametype script requires `{name}` with {arity} arguments"
@@ -203,9 +213,22 @@ impl Impl {
 }
 
 impl GametypeProgram for RhaiGametypeHost {
+    fn settings_schema(&mut self) -> ServerResult<Vec<CvarDeclaration>> {
+        read_settings_schema(&mut self.inner)
+    }
+
     fn spawn_filter(&mut self) -> ServerResult<qf_sim::entities::MapSpawnFilter> {
         let value = self.inner.query("spawn_filter", Vec::new())?;
         api::spawn_filter(&dynamic_to_script_value_owned(value)?)
+    }
+
+    fn spawn_filter_with_settings(
+        &mut self,
+        settings: &EffectiveSettings,
+    ) -> ServerResult<qf_sim::entities::MapSpawnFilter> {
+        let filter = read_spawn_filter(&mut self.inner, Some(settings))?;
+        self.startup = Some((settings.clone(), filter.clone()));
+        Ok(filter)
     }
 
     fn init(&mut self, g: &mut GametypeContext<'_>) -> ServerResult<()> {
@@ -374,6 +397,71 @@ impl GametypeProgram for RhaiGametypeHost {
         api::hud_values(&dynamic_to_script_value_owned(value)?)
     }
 
+    fn action_permissions(
+        &mut self,
+        g: &mut GametypeContext<'_>,
+        slot: u8,
+    ) -> ServerResult<Option<ActionPermissions>> {
+        validate_slot(slot)?;
+        let Some(value) = self.inner.optional(
+            "action_permissions",
+            2,
+            vec![Dynamic::from(i64::from(slot))],
+            g,
+            true,
+        )?
+        else {
+            return Ok(None);
+        };
+        api::action_permissions(&dynamic_to_script_value_owned(value)?).map(Some)
+    }
+
+    fn select_team(
+        &mut self,
+        g: &mut GametypeContext<'_>,
+        slot: u8,
+    ) -> ServerResult<Option<TeamSelection>> {
+        validate_slot(slot)?;
+        let Some(value) = self.inner.optional(
+            "select_team",
+            2,
+            vec![Dynamic::from(i64::from(slot))],
+            g,
+            true,
+        )?
+        else {
+            return Ok(None);
+        };
+        match value.try_cast::<i64>() {
+            Some(-1) => Ok(Some(TeamSelection::Unavailable)),
+            Some(value) => Team::from_index(value)
+                .map(TeamSelection::Team)
+                .map(Some)
+                .ok_or_else(|| ServerError::new("select_team must return -1..=2")),
+            None => Err(ServerError::new("select_team must return -1..=2")),
+        }
+    }
+
+    fn on_roster_changed(&mut self, g: &mut GametypeContext<'_>) -> ServerResult<bool> {
+        self.inner
+            .optional("on_roster_changed", 1, Vec::new(), g, false)
+            .map(|result| result.is_some())
+    }
+
+    fn round_reset_epoch(&mut self, g: &mut GametypeContext<'_>) -> ServerResult<Option<u64>> {
+        let Some(value) = self
+            .inner
+            .optional("round_reset_epoch", 1, Vec::new(), g, true)?
+        else {
+            return Ok(None);
+        };
+        value
+            .try_cast::<i64>()
+            .and_then(|value| u64::try_from(value).ok())
+            .map(Some)
+            .ok_or_else(|| ServerError::new("round_reset_epoch must return a non-negative integer"))
+    }
+
     fn public_objectives(
         &mut self,
         g: &mut GametypeContext<'_>,
@@ -396,21 +484,73 @@ impl GametypeProgram for RhaiGametypeHost {
     fn reload(&mut self, g: &mut GametypeContext<'_>, source: &str) -> ServerResult<()> {
         let mut candidate = Impl::compile(source)?;
         candidate.state = self.inner.state.clone();
-        let spawn_filter = candidate.query("spawn_filter", Vec::new())?;
-        api::spawn_filter(&dynamic_to_script_value_owned(spawn_filter)?)?;
+        let mut old_schema = match &self.startup {
+            Some((settings, _)) => settings.mode_declarations(),
+            None => read_settings_schema(&mut self.inner)?,
+        };
+        let mut new_schema = read_settings_schema(&mut candidate)?;
+        old_schema.sort_by(|a, b| a.key.cmp(&b.key));
+        new_schema.sort_by(|a, b| a.key.cmp(&b.key));
+        if old_schema != new_schema {
+            return Err(ServerError::new(
+                "gametype reload cannot change frozen startup settings",
+            ));
+        }
+        let filter = read_spawn_filter(
+            &mut candidate,
+            self.startup.as_ref().map(|(settings, _)| settings),
+        )?;
+        if self
+            .startup
+            .as_ref()
+            .is_some_and(|(_, original)| *original != filter)
+        {
+            return Err(ServerError::new(
+                "gametype reload cannot change frozen spawn policy",
+            ));
+        }
         let old_version = qf_content::sha256::format_hex(&self.inner.source_hash.0);
         candidate.invoke_on_reload(&old_version, g)?;
         self.inner = candidate;
         Ok(())
     }
 
-    fn begin_read_batch(&mut self) {}
-
-    fn end_read_batch(&mut self) {}
-
     fn state_hash(&self) -> u64 {
         self.inner.state_hash()
     }
+}
+
+fn read_settings_schema(inner: &mut Impl) -> ServerResult<Vec<CvarDeclaration>> {
+    if !inner.has_hook("cvar_schema", 0) {
+        return Ok(Vec::new());
+    }
+    let value = inner.query("cvar_schema", Vec::new())?;
+    api::settings_schema(&dynamic_to_script_value_owned(value)?)
+}
+
+fn read_spawn_filter(
+    inner: &mut Impl,
+    settings: Option<&EffectiveSettings>,
+) -> ServerResult<qf_sim::entities::MapSpawnFilter> {
+    let args = if !inner.has_hook("spawn_filter", 0) {
+        let settings = settings.ok_or_else(|| {
+            ServerError::new("spawn_filter(settings) requires resolved startup settings")
+        })?;
+        let mut map = Map::new();
+        for (key, value) in settings.iter() {
+            let value = match value {
+                CvarValue::Bool(value) => Dynamic::from(value),
+                CvarValue::Integer(value) => Dynamic::from(value),
+                CvarValue::Float(value) => Dynamic::from_float(value),
+            };
+            map.insert(key.into(), value);
+        }
+        vec![Dynamic::from(map)]
+    } else {
+        Vec::new()
+    };
+    let value = inner.query("spawn_filter", args)?;
+    api::spawn_filter(&dynamic_to_script_value_owned(value)?)
 }
 
 fn readonly_nonmutating_hooks(ast: &rhai::AST) -> BTreeSet<(String, usize)> {
@@ -673,6 +813,9 @@ impl GApi {
             .map_err(|error| script_error(error.to_string()))?;
         validate_api_result(name, values, &result)
             .map_err(|error| script_error(error.to_string()))?;
+        if let ("setting", ScriptValue::Float(value)) = (name, &result) {
+            return Ok(Dynamic::from_float(*value));
+        }
         script_value_to_dynamic(&result).map_err(|error| script_error(error.to_string()))
     }
 }
@@ -684,7 +827,7 @@ fn validate_api_arguments(name: &str, args: &[ScriptValue]) -> ServerResult<()> 
         ("now" | "players" | "clear_timers" | "take_due_timers" | "reset_movers", []) => true,
         ("rand", [Int(count)]) => *count > 0,
         (
-            "cvar" | "entities_by_classname" | "entities_by_targetname" | "explosives",
+            "cvar" | "setting" | "entities_by_classname" | "entities_by_targetname" | "explosives",
             [String(_)],
         ) => true,
         ("trace", [start, end, mins, maxs]) => {
@@ -694,12 +837,12 @@ fn validate_api_arguments(name: &str, args: &[ScriptValue]) -> ServerResult<()> 
             api::vector(maxs, "maxs")?;
             true
         }
-        ("los", [start, end]) => {
+        ("los" | "trace_standing", [start, end]) => {
             api::vector(start, "start")?;
             api::vector(end, "end")?;
             true
         }
-        ("in_world", [point]) => {
+        ("in_world" | "standing_bounds", [point]) => {
             api::vector(point, "point")?;
             true
         }
@@ -718,8 +861,8 @@ fn validate_api_arguments(name: &str, args: &[ScriptValue]) -> ServerResult<()> 
             true
         }
         (
-            "team" | "alive" | "is_spectator" | "origin" | "velocity" | "forward" | "health"
-            | "armor" | "ghost" | "clear_weapons" | "clear_world_model",
+            "team" | "alive" | "is_spectator" | "is_bot" | "origin" | "velocity" | "forward"
+            | "health" | "armor" | "ghost" | "clear_weapons" | "clear_world_model",
             [id],
         ) => {
             player_id(id)?;
@@ -734,10 +877,11 @@ fn validate_api_arguments(name: &str, args: &[ScriptValue]) -> ServerResult<()> 
             api::vector(origin, "origin")?;
             true
         }
-        ("set_team", [id, Int(team)]) => {
+        ("set_team" | "try_set_team" | "can_join_team", [id, Int(team)]) => {
             player_id(id)?;
             (0..=2).contains(team)
         }
+        ("set_team_limit", [Int(limit)]) => (0..=64).contains(limit),
         ("spawn_at", [id, origin, yaw]) => {
             player_id(id)?;
             api::vector(origin, "origin")?;
@@ -769,6 +913,10 @@ fn validate_api_arguments(name: &str, args: &[ScriptValue]) -> ServerResult<()> 
             true
         }
         ("set_movement_locked", [Bool(_)]) => true,
+        ("set_movement_restriction", [value]) => {
+            api::movement_restriction(value)?;
+            true
+        }
         ("set_stat", [id, String(_), Int(_)]) => {
             player_id(id)?;
             true
@@ -807,11 +955,12 @@ fn player_id(value: &ScriptValue) -> ServerResult<u8> {
 }
 
 fn validate_api_result(name: &str, args: &[ScriptValue], value: &ScriptValue) -> ServerResult<()> {
-    use ScriptValue::{Array, Bool, Int, Map, String, Unit};
+    use ScriptValue::{Array, Bool, Float, Int, Map, String, Unit};
     let valid = match name {
         "now" | "rand" | "stat" | "schedule_timer" => matches!(value, Int(_)),
         "team" => matches!(value, Int(team) if (0..=2).contains(team)),
         "cvar" => matches!(value, String(_)),
+        "setting" => matches!(value, Bool(_) | Int(_) | Float(_)),
         "entities_by_classname" | "entities_by_targetname" | "explosives" => {
             matches!(value, Array(values) if values.iter().all(|value| matches!(value, Map(_))))
         }
@@ -845,7 +994,7 @@ fn validate_api_result(name: &str, args: &[ScriptValue], value: &ScriptValue) ->
         "players" => {
             matches!(value, Array(values) if values.iter().all(|value| matches!(value, Map(fields) if fields.get("id").is_some_and(|id| player_id(id).is_ok()))))
         }
-        "trace" => match value {
+        "trace" | "trace_standing" => match value {
             Map(fields) => {
                 let fraction = fields.get("fraction");
                 let end = fields.get("end");
@@ -858,13 +1007,19 @@ fn validate_api_result(name: &str, args: &[ScriptValue], value: &ScriptValue) ->
             }
             _ => false,
         },
-        "los" | "in_world" | "box_overlaps" | "alive" | "is_spectator" | "cancel_timer"
-        | "destroy_mover" => matches!(value, Bool(_)),
+        "standing_bounds" => matches!(value, Map(fields)
+            if fields.get("mins").is_some_and(|value| api::vector(value, "mins").is_ok())
+                && fields.get("maxs").is_some_and(|value| api::vector(value, "maxs").is_ok())),
+        "los" | "in_world" | "box_overlaps" | "alive" | "is_spectator" | "is_bot"
+        | "can_join_team" | "try_set_team" | "cancel_timer" | "destroy_mover" => {
+            matches!(value, Bool(_))
+        }
         "origin" | "velocity" | "forward" => api::vector(value, "vector").is_ok(),
         "health" | "armor" => api::number(value, "value").is_ok(),
         "apply_damage" => matches!(value, Bool(_)),
         "register_objective_site"
         | "set_team"
+        | "set_team_limit"
         | "spawn_at"
         | "ghost"
         | "set_noclip"
@@ -875,6 +1030,7 @@ fn validate_api_result(name: &str, args: &[ScriptValue], value: &ScriptValue) ->
         | "select_weapon"
         | "set_infinite_ammo"
         | "set_movement_locked"
+        | "set_movement_restriction"
         | "set_stat"
         | "set_world_model"
         | "clear_world_model"
@@ -984,10 +1140,13 @@ fn is_known_gametype_api_method(name: &str) -> bool {
         "now"
             | "rand"
             | "cvar"
+            | "setting"
             | "entities_by_classname"
             | "entities_by_targetname"
             | "explosives"
             | "trace"
+            | "trace_standing"
+            | "standing_bounds"
             | "los"
             | "in_world"
             | "box_overlaps"
@@ -996,6 +1155,8 @@ fn is_known_gametype_api_method(name: &str) -> bool {
             | "team"
             | "alive"
             | "is_spectator"
+            | "is_bot"
+            | "can_join_team"
             | "origin"
             | "velocity"
             | "forward"
@@ -1004,6 +1165,8 @@ fn is_known_gametype_api_method(name: &str) -> bool {
             | "stat"
             | "register_objective_site"
             | "set_team"
+            | "try_set_team"
+            | "set_team_limit"
             | "spawn_at"
             | "ghost"
             | "set_noclip"
@@ -1016,6 +1179,7 @@ fn is_known_gametype_api_method(name: &str) -> bool {
             | "select_weapon"
             | "set_infinite_ammo"
             | "set_movement_locked"
+            | "set_movement_restriction"
             | "set_stat"
             | "set_world_model"
             | "clear_world_model"
@@ -1035,6 +1199,8 @@ fn is_mutating(name: &str) -> bool {
         name,
         "register_objective_site"
             | "set_team"
+            | "try_set_team"
+            | "set_team_limit"
             | "spawn_at"
             | "ghost"
             | "set_noclip"
@@ -1046,6 +1212,7 @@ fn is_mutating(name: &str) -> bool {
             | "select_weapon"
             | "set_infinite_ammo"
             | "set_movement_locked"
+            | "set_movement_restriction"
             | "set_stat"
             | "set_world_model"
             | "clear_world_model"
@@ -1101,10 +1268,13 @@ fn register_api(engine: &mut Engine) {
         ("now", 0),
         ("rand", 1),
         ("cvar", 1),
+        ("setting", 1),
         ("entities_by_classname", 1),
         ("entities_by_targetname", 1),
         ("explosives", 1),
         ("trace", 4),
+        ("trace_standing", 2),
+        ("standing_bounds", 1),
         ("los", 2),
         ("in_world", 1),
         ("box_overlaps", 4),
@@ -1113,6 +1283,8 @@ fn register_api(engine: &mut Engine) {
         ("team", 1),
         ("alive", 1),
         ("is_spectator", 1),
+        ("is_bot", 1),
+        ("can_join_team", 2),
         ("origin", 1),
         ("velocity", 1),
         ("forward", 1),
@@ -1121,6 +1293,8 @@ fn register_api(engine: &mut Engine) {
         ("stat", 2),
         ("register_objective_site", 2),
         ("set_team", 2),
+        ("try_set_team", 2),
+        ("set_team_limit", 1),
         ("spawn_at", 3),
         ("ghost", 1),
         ("set_noclip", 2),
@@ -1133,6 +1307,7 @@ fn register_api(engine: &mut Engine) {
         ("select_weapon", 2),
         ("set_infinite_ammo", 2),
         ("set_movement_locked", 1),
+        ("set_movement_restriction", 1),
         ("set_stat", 3),
         ("set_world_model", 4),
         ("clear_world_model", 1),
@@ -1173,13 +1348,16 @@ fn register_method_one(engine: &mut Engine, name: &'static str) {
         "rand" => api_method!(engine, "rand", 1),
 
         "cvar" => api_method!(engine, "cvar", 1),
+        "setting" => api_method!(engine, "setting", 1),
         "entities_by_classname" => api_method!(engine, "entities_by_classname", 1),
         "entities_by_targetname" => api_method!(engine, "entities_by_targetname", 1),
         "explosives" => api_method!(engine, "explosives", 1),
         "in_world" => api_method!(engine, "in_world", 1),
+        "standing_bounds" => api_method!(engine, "standing_bounds", 1),
         "team" => api_method!(engine, "team", 1),
         "alive" => api_method!(engine, "alive", 1),
         "is_spectator" => api_method!(engine, "is_spectator", 1),
+        "is_bot" => api_method!(engine, "is_bot", 1),
         "origin" => api_method!(engine, "origin", 1),
         "velocity" => api_method!(engine, "velocity", 1),
         "forward" => api_method!(engine, "forward", 1),
@@ -1187,6 +1365,8 @@ fn register_method_one(engine: &mut Engine, name: &'static str) {
         "armor" => api_method!(engine, "armor", 1),
         "ghost" => api_method!(engine, "ghost", 1),
         "set_movement_locked" => api_method!(engine, "set_movement_locked", 1),
+        "set_team_limit" => api_method!(engine, "set_team_limit", 1),
+        "set_movement_restriction" => api_method!(engine, "set_movement_restriction", 1),
         "clear_weapons" => api_method!(engine, "clear_weapons", 1),
         "clear_world_model" => api_method!(engine, "clear_world_model", 1),
         "cancel_timer" => api_method!(engine, "cancel_timer", 1),
@@ -1199,9 +1379,12 @@ fn register_method_one(engine: &mut Engine, name: &'static str) {
 fn register_method_two(engine: &mut Engine, name: &'static str) {
     match name {
         "los" => api_method!(engine, "los", 2),
+        "trace_standing" => api_method!(engine, "trace_standing", 2),
+        "can_join_team" => api_method!(engine, "can_join_team", 2),
         "stat" => api_method!(engine, "stat", 2),
         "register_objective_site" => api_method!(engine, "register_objective_site", 2),
         "set_team" => api_method!(engine, "set_team", 2),
+        "try_set_team" => api_method!(engine, "try_set_team", 2),
         "set_noclip" => api_method!(engine, "set_noclip", 2),
         "set_health" => api_method!(engine, "set_health", 2),
         "set_armor" => api_method!(engine, "set_armor", 2),
@@ -1335,238 +1518,4 @@ fn sandboxed_engine() -> Engine {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct NoopAccess;
-
-    impl GametypeAccess for NoopAccess {
-        fn call(&mut self, name: &str, args: &[ScriptValue]) -> ServerResult<ScriptValue> {
-            Ok(match name {
-                "now" => ScriptValue::Int(123),
-                "rand" => ScriptValue::Int(0),
-                "set_movement_locked" => ScriptValue::Unit,
-                "alive" => ScriptValue::Bool(true),
-                _ => {
-                    let _ = args;
-                    ScriptValue::Unit
-                }
-            })
-        }
-    }
-
-    fn host(source: &str) -> RhaiGametypeHost {
-        RhaiGametypeHost::compile(source).unwrap()
-    }
-
-    #[test]
-    fn api_dispatch_validates_arguments_and_results() {
-        struct InvalidResultAccess {
-            calls: usize,
-        }
-
-        impl GametypeAccess for InvalidResultAccess {
-            fn call(&mut self, _name: &str, _args: &[ScriptValue]) -> ServerResult<ScriptValue> {
-                self.calls += 1;
-                Ok(ScriptValue::Int(1))
-            }
-        }
-
-        let mut access = InvalidResultAccess { calls: 0 };
-        {
-            let mut holder = AccessHolder {
-                access: &mut access,
-            };
-            let mut api = GApi {
-                access: (&mut holder as *mut AccessHolder<'_>).cast(),
-                read_only: false,
-            };
-
-            assert!(api.invoke("alive", [Dynamic::from(64_i64)]).is_err());
-            assert!(
-                api.invoke(
-                    "set_health",
-                    [Dynamic::from(1_i64), Dynamic::from_float(f64::INFINITY)],
-                )
-                .is_err()
-            );
-            assert!(api.invoke("alive", [Dynamic::from(1_i64)]).is_err());
-        }
-        assert_eq!(access.calls, 1);
-        assert!(
-            validate_api_result(
-                "players_in_los_radius",
-                &[],
-                &ScriptValue::Array(vec![ScriptValue::Int(64)]),
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn compile_requires_actual_required_hook_arities_and_hashes_source() {
-        assert!(
-            RhaiGametypeHost::compile("fn spawn_filter() { #{} } fn init() {} fn tick(g) {}")
-                .is_err()
-        );
-        let source = "fn spawn_filter() { #{mode_tag: \"x\", team_based: false, spawn_pickups: true, max_players_in_team: 0} } fn init(g) {} fn tick(g) {}";
-        let host = host(source);
-        assert_eq!(host.script_hash(), super::super::hash::script_hash(source));
-    }
-
-    #[test]
-    fn required_hooks_run_and_optional_runtime_errors_propagate() {
-        let source = r#"
-            fn spawn_filter() { #{mode_tag: "dm", team_based: false, spawn_pickups: true, max_players_in_team: 0} }
-            fn init(g) { this.now = g.now(); }
-            fn tick(g) { this.now = g.now(); }
-            fn on_command(g, id, name, args) { throw "command failure"; }
-        "#;
-        let mut host = host(source);
-        let mut access = NoopAccess;
-        let mut context = GametypeContext::new(&mut access);
-        host.init(&mut context).unwrap();
-        assert!(host.on_command(&mut context, 2, "x", "").is_err());
-    }
-
-    #[test]
-    fn query_hooks_use_copy_of_state_and_reject_randomness_and_mutations() {
-        let source = r#"
-            fn spawn_filter() { #{mode_tag: "dm", team_based: false, spawn_pickups: true, max_players_in_team: 0} }
-            fn init(g) { this.count = 1; }
-            fn tick(g) {}
-            fn hud(g, id) { this.count += 1; g.set_movement_locked(true); #{count: this.count} }
-            fn public_objectives(g, id) { g.rand(2); [] }
-        "#;
-        let mut host = host(source);
-        let mut access = NoopAccess;
-        let mut context = GametypeContext::new(&mut access);
-        host.init(&mut context).unwrap();
-        let before = host.state_hash();
-        assert!(host.hud(&mut context, 1).is_err());
-        assert!(host.public_objectives(&mut context, 1).is_err());
-        assert_eq!(before, host.state_hash());
-    }
-    #[test]
-    fn readonly_query_hooks_mutate_only_their_per_call_state_copy() {
-        let source = r#"
-            fn spawn_filter() { #{mode_tag: "dm", team_based: false, spawn_pickups: true, max_players_in_team: 0} }
-            fn init(g) { this.count = 0; }
-            fn tick(g) {}
-            fn hud(g, id) { this.count += 1; #{count: this.count} }
-            fn public_objectives(g, id) {
-                this.count += 1;
-                let label = if this.count == 1 { "first" } else { "leaked" };
-                [#{kind: "test", label: label, origin: [0.0, 0.0, 0.0]}]
-            }
-        "#;
-        let mut host = host(source);
-        let mut access = NoopAccess;
-        let mut context = GametypeContext::new(&mut access);
-        host.init(&mut context).unwrap();
-        let before = host.state_hash();
-
-        for slot in [1, 2] {
-            let hud = host.hud(&mut context, slot).unwrap();
-            assert_eq!(hud.get("count"), Some(&qf_sim::value::Value::Int(1)));
-            let objectives = host.public_objectives(&mut context, slot).unwrap();
-            assert_eq!(objectives[0].label, "first");
-        }
-
-        assert_eq!(before, host.state_hash());
-    }
-
-    #[test]
-    fn individual_hud_calls_use_the_read_only_state_shadow() {
-        let source = r#"
-            fn spawn_filter() { #{mode_tag: "individual", team_based: false, spawn_pickups: true, max_players_in_team: 0} }
-            fn init(g) { this.calls = 0; }
-            fn tick(g) {}
-            fn hud(g, id) { this.calls += 1; #{slot: id, calls: this.calls} }
-        "#;
-        let mut host = host(source);
-        let mut access = NoopAccess;
-        {
-            let mut context = GametypeContext::new(&mut access);
-            host.init(&mut context).unwrap();
-        }
-        let before = host.state_hash();
-        for slot in [1, 2] {
-            let mut context = GametypeContext::with_viewer(&mut access, Some(slot), false);
-            let values = host.hud(&mut context, slot).unwrap();
-            assert_eq!(values.get("calls"), Some(&qf_sim::value::Value::Int(1)));
-            assert_eq!(
-                values.get("slot"),
-                Some(&qf_sim::value::Value::Int(i64::from(slot)))
-            );
-        }
-        assert_eq!(host.state_hash(), before, "query calls are read-only");
-    }
-    #[test]
-    fn option_values_observe_current_state_after_mutating_hooks_and_reload() {
-        let source = r#"
-            fn spawn_filter() { #{mode_tag: "dm", team_based: false, spawn_pickups: true, max_players_in_team: 0} }
-            fn init(g) { this.value = "initial"; }
-            fn tick(g) { this.value = "tick"; }
-            fn option_values(g, id) { #{value: this.value} }
-            fn on_command(g, id, name, args) { this.value = args; true }
-            fn on_player_joined(g, id) { this.value = "joined"; }
-        "#;
-        let replacement = r#"
-            fn spawn_filter() { #{mode_tag: "dm", team_based: false, spawn_pickups: true, max_players_in_team: 0} }
-            fn init(g) { }
-            fn tick(g) { }
-            fn option_values(g, id) { #{value: this.value} }
-            fn on_reload(g, old_version) { this.value = "reloaded"; }
-        "#;
-        let mut host = host(source);
-        let mut access = NoopAccess;
-        let mut context = GametypeContext::new(&mut access);
-        host.init(&mut context).unwrap();
-
-        assert_eq!(host.option_values(&mut context, 1).unwrap()[0].1, "initial");
-        host.tick(&mut context).unwrap();
-        assert_eq!(host.option_values(&mut context, 1).unwrap()[0].1, "tick");
-        assert_eq!(host.option_values(&mut context, 2).unwrap()[0].1, "tick");
-
-        assert!(host.on_command(&mut context, 1, "set", "command").unwrap());
-        assert_eq!(host.option_values(&mut context, 1).unwrap()[0].1, "command");
-        assert_eq!(host.option_values(&mut context, 2).unwrap()[0].1, "command");
-
-        host.on_player_joined(&mut context, 3).unwrap();
-        assert_eq!(host.option_values(&mut context, 1).unwrap()[0].1, "joined");
-
-        host.reload(&mut context, replacement).unwrap();
-        assert_eq!(
-            host.option_values(&mut context, 1).unwrap()[0].1,
-            "reloaded"
-        );
-    }
-
-    #[test]
-    fn failed_reload_keeps_the_active_script_and_is_bounded() {
-        let source = r#"
-            fn spawn_filter() { #{mode_tag: "dm", team_based: false, spawn_pickups: true, max_players_in_team: 0} }
-            fn init(g) { this.generation = 1; }
-            fn tick(g) {}
-        "#;
-        let failing_reload = r#"
-            fn spawn_filter() { #{mode_tag: "dm", team_based: false, spawn_pickups: true, max_players_in_team: 0} }
-            fn init(g) { this.generation = 2; }
-            fn tick(g) {}
-            fn on_reload(g, old_version) { throw "reject reload"; }
-        "#;
-        let mut host = host(source);
-        let original_hash = host.script_hash();
-        let mut access = NoopAccess;
-        let mut context = GametypeContext::new(&mut access);
-        host.init(&mut context).unwrap();
-        assert!(host.reload(&mut context, failing_reload).is_err());
-        assert_eq!(host.script_hash(), original_hash);
-        assert!(
-            host.reload(&mut context, &"x".repeat(MAX_SOURCE_BYTES + 1))
-                .is_err()
-        );
-        assert_eq!(host.script_hash(), original_hash);
-    }
-}
+mod tests;

@@ -87,6 +87,13 @@
 //! assert_eq!(parsed.to_text().as_bytes(), text.as_bytes());
 //! ```
 
+// Library tests and Cargo integration tests share the same public-API fixtures.
+#[cfg(test)]
+extern crate self as qf_sim;
+#[cfg(test)]
+#[path = "../tests/support/mod.rs"]
+mod test_support;
+
 /// Combat inventory, player damage, weapons, projectiles, items, and pickups.
 pub mod combat;
 

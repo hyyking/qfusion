@@ -6,6 +6,7 @@ mod projectiles;
 mod tests;
 
 use bevy_ecs::prelude::*;
+use bevy_ecs::query::QueryData;
 use qf_content::assets::paths::{models, sounds};
 
 use crate::combat::firing::{PlayerInput, Projectile, WeaponEvent};
@@ -75,23 +76,61 @@ pub(super) struct ActiveShotCount(pub usize);
 #[derive(Resource, Default)]
 pub(super) struct HasPendingKnockback(pub bool);
 
-pub(super) type TargetQueryData = (
-    Entity,
-    &'static Hitbox,
-    &'static Slot,
-    &'static mut Health,
-    &'static mut Alive,
-    &'static mut Damageable,
-    &'static TeamC,
-    Option<&'static mut Knockback>,
-    &'static mut WeaponReaction,
-    Option<&'static LastTick>,
-);
+#[derive(QueryData)]
+#[query_data(mutable)]
+pub(super) struct TargetRow {
+    entity: Entity,
+    hitbox: &'static Hitbox,
+    slot: &'static Slot,
+    health: &'static Health,
+    alive: &'static Alive,
+    damageable: &'static Damageable,
+    team: &'static TeamC,
+    knockback: Option<&'static mut Knockback>,
+    reaction: &'static mut WeaponReaction,
+    last_tick: Option<&'static LastTick>,
+}
+
+struct HittableTarget<'a> {
+    hitbox: &'a Hitbox,
+}
+
+impl<'a> HittableTarget<'a> {
+    fn checked(
+        hitbox: &'a Hitbox,
+        health: &'a Health,
+        alive: &'a Alive,
+        damageable: &'a Damageable,
+    ) -> Option<Self> {
+        if alive.0 && damageable.0 && health.0 > 0.0 {
+            Some(Self { hitbox })
+        } else {
+            None
+        }
+    }
+
+    fn bounds(&self) -> qf_math::Bounds {
+        qf_math::Bounds::at(self.hitbox.origin, self.hitbox.mins, self.hitbox.maxs)
+    }
+}
+
+impl TargetRowReadOnlyItem<'_, '_> {
+    fn hittable(&self) -> Option<HittableTarget<'_>> {
+        HittableTarget::checked(self.hitbox, self.health, self.alive, self.damageable)
+    }
+}
+
+impl TargetRowItem<'_, '_> {
+    fn hittable(&self) -> Option<HittableTarget<'_>> {
+        HittableTarget::checked(self.hitbox, self.health, self.alive, self.damageable)
+    }
+}
+
 pub(super) type TargetQueryFilter = With<Slot>;
 pub(super) type ShotQueryData = (Entity, &'static mut Shot);
 pub(super) type ShotQueryFilter = Without<Slot>;
 pub(super) type ShotQuery<'w, 's> = Query<'w, 's, ShotQueryData, ShotQueryFilter>;
-pub(super) type TargetQuery<'w, 's> = Query<'w, 's, TargetQueryData, TargetQueryFilter>;
+pub(super) type TargetQuery<'w, 's> = Query<'w, 's, TargetRow, TargetQueryFilter>;
 
 pub(super) fn install(world: &mut World) {
     world.init_resource::<ShotIds>();
@@ -101,10 +140,12 @@ pub(super) fn install(world: &mut World) {
 }
 
 pub(super) fn shots(world: &World) -> Vec<Projectile> {
-    projectile_views(world)
-        .into_iter()
-        .map(|view| view.projectile)
-        .collect()
+    let Some(mut query) = world.try_query_filtered::<&Shot, With<ShotAssets>>() else {
+        return Vec::new();
+    };
+    let mut shots: Vec<_> = query.iter(world).map(|shot| shot.0.clone()).collect();
+    shots.sort_unstable_by_key(|shot| shot.id);
+    shots
 }
 
 pub(super) fn projectile_views(world: &World) -> Vec<ProjectileView> {

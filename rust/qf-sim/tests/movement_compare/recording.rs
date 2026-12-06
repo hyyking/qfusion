@@ -1,7 +1,21 @@
-use super::*;
-use crate::movement::pmove::{PmTrace, PmoveCommand};
-use crate::movement::pmove::{PmoveRules, PmoveWorld, pmove_with_touch};
 use qf_math::Vec3;
+use qf_sim::movement::pmove::{
+    PmTrace, PmoveCommand, PmoveRules, PmoveState, PmoveTouch, PmoveWorld, PredictedEvent,
+    TouchContext, pmove_with_touch,
+};
+use qf_sim::recording::{InitialState, MapIdentity, Recording, TickRecord, TickResult, replay};
+
+struct NoTouch;
+
+impl PmoveTouch for NoTouch {
+    fn touch_triggers(
+        &mut self,
+        _: &mut PmoveState,
+        _: &TouchContext,
+        _: &mut Vec<PredictedEvent>,
+    ) {
+    }
+}
 
 /// Infinite floor at z = 0.
 struct Floor;
@@ -96,7 +110,7 @@ fn trigger_ticks_apply_the_recorded_state() {
     let mut recording = sample();
     recording.ticks[10].result.trigger = true;
     recording.ticks[10].result.velocity = Vec3::new(0.0, 0.0, 900.0);
-    recording.ticks[10].result.flags |= crate::movement::pmove::PMF_JUMPPAD_TIME;
+    recording.ticks[10].result.flags |= qf_sim::movement::pmove::PMF_JUMPPAD_TIME;
     let replayed = replay(&Floor, &PmoveRules::default(), &recording);
     assert_eq!(replayed[10].velocity, Vec3::new(0.0, 0.0, 900.0));
     assert!(replayed[11].origin[2] > replayed[10].origin[2]);

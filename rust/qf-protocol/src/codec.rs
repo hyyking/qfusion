@@ -2,7 +2,7 @@
 
 use crate::types::{HEADER_LEN, MAX_DATAGRAM, PROTOCOL_MAGIC, PROTOCOL_VERSION, ProtocolError};
 
-/// The two top-level packet kinds in protocol version 5.
+/// The two top-level packet kinds in protocol version 6.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PacketKind {
     Handshake = 1,

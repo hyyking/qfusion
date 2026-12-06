@@ -11,7 +11,7 @@ These notes describe the current Rust workspace, not a feature roadmap. The lega
 - [Bomb and Defuse UX](./bomb-match-ux.md) — server-owned round state and client presentation.
 - [Simulation and gameplay](./simulation-and-gameplay.md) — `qf-sim`, server gametype/bot hosts and their boundaries.
 - [Client rendering and UI](./client-rendering-and-ui.md) — network activation, scene visibility and screenshots.
-- [Networking](./networking.md) — `qf-protocol` QFNP v5, server setup and verified content.
+- [Networking](./networking.md) — `qf-protocol` QFNP v6, server setup and verified content.
 - [Content and Map IR](./content-and-map-ir.md), [Movement and Collision](./movement-and-collision.md), and [Audio](./audio.md) — domain references.
 - [Profiling](./profiling.md) — current client/server traces and opt-in measurements.
 
@@ -19,7 +19,7 @@ These notes describe the current Rust workspace, not a feature roadmap. The lega
 
 **Implemented:**
 
-- `qf-protocol` defines the bounded, sans-I/O QFNP v5 wire contract; `qf-server` owns the UDP runtime and authoritative 125 Hz `qf-sim` / gametype execution.
+- `qf-protocol` defines the bounded, sans-I/O QFNP v6 wire contract; `qf-server` owns the UDP runtime and authoritative 125 Hz `qf-sim` / gametype execution.
 - `qf-client` is network-only. A local map launch starts a managed `qf-server` child and connects over loopback; `--connect` reaches a separately running server. The client does not embed game rules or a local simulation host.
 - Server-side Rhai gametype and bot hosts are separate seams. The client has no dependency on `qf-server` or Rhai.
 - Server content manifests and SHA-256/size checks gate mounted PK3s and map bytes. Missing required packs can be transferred by HTTP and verified before the client enters the game. Pure mode restricts VFS lookup to the server's allowed pack set.
@@ -34,7 +34,7 @@ These notes describe the current Rust workspace, not a feature roadmap. The lega
 | `qf-math` | Engine-owned vectors, matrices, angles and bounds. |
 | `qf-content` | PK3/directory VFS, BSP and asset parsing, and content utilities. |
 | `qf-sim` | Deterministic 125 Hz movement, collision, ECS mechanics and simulation events. |
-| `qf-protocol` | QFNP v5 messages/codecs, snapshot deltas and Sans-I/O session driver. |
+| `qf-protocol` | QFNP v6 messages/codecs, snapshot deltas and Sans-I/O session driver. |
 | `qf-server` | Dedicated UDP server, HTTP content endpoint, gametype host and bot host; binaries `qf-server` and `qf-swarm`. |
 | `qf-render` | `wgpu` world/model/effect rendering, canvas, overlays and headless rendering. |
 | `qf-audio` | Asset-backed audio decoding, mixing and device output. |
@@ -94,9 +94,13 @@ Local Bomb `--hud --screenshot` starts a local child match and waits, with a bou
 
 The checked-in client parser generates `qf-client --help`. With no launch target it opens the main menu. Its current launch flags include `--connect`, `--name`, `--password`, `--server-bin`, `--bots`, `--enemy`, `--no-downloads`, `--entry`, repeatable `--game-dir`, `--team`, `--gametype`, `--freeplay`, `--hud`, `--fullscreen`, `--fov`, `--sensitivity`, `--record`, `--trace`, `--trace-frames`, `--screenshot`, `--shot-eye`, `--shot-angles`, `--shot-size` and repeatable `--shot-light`. Use `qf-client --help` for generated argument details; the command rejects mixing a positional map and `--connect`.
 
-`qf-server --help` documents `<MAP>`, `--bind`, `--entry`, `--game-dir`, `--gametype {bomb,freeplay}`, `--gametype-script`, `--bots`, `--enemy`, `--bot-script`, `--max-clients`, `--snapshot-hz`, `--password`, `--pure`, `--no-pure`, `--cheats`, `--instagib`, `--g-knockback-scale`, `--g-self-knockback`, `--http-bind`, `--no-http-content`, `--content-base-url`, `--exit-on-disconnect`, `--idle-timeout-ms`, `--start-match`, `--trace` and `--trace-ticks`. `qf-swarm --help` lists its client-count, duration and expected-rejection options.
+`qf-server --help` documents `<MAP>`, `--bind`, `--entry`, `--game-dir`, `--gametype {bomb,freeplay}`, `--gametype-script`, `--bots`, `--enemy`, `--bot-script`, `--max-clients`, `--snapshot-hz`, `--password`, `--pure`, `--no-pure`, `--cheats`, `--instagib`, `--g-knockback-scale`, `--g-self-knockback`, repeatable `--cvar KEY=VALUE`, `--http-bind`, `--no-http-content`, `--content-base-url`, `--exit-on-disconnect`, `--idle-timeout-ms`, `--start-match`, `--trace` and `--trace-ticks`. `qf-swarm --help` lists its client-count, duration and expected-rejection options.
 
-Useful test commands (run serially with the isolated target directory above):
+## Tests
+
+Put scenarios that exercise the public engine API in the [server integration tests](../qf-server/tests/) or [simulation integration tests](../qf-sim/tests/). Cargo builds these as external callers, so they use the same API as the rest of the engine. Keep unit tests that inspect private state in a separate child module behind `#[cfg(test)]`; don't expose an engine field or ship a fixture just to make a test external.
+
+To run one integration target, use `cargo test --locked -p qf-sim --test replication_delta`, for example. Other useful commands (run serially with the isolated target directory above):
 
 ```powershell
 cargo test --locked -p qf-protocol

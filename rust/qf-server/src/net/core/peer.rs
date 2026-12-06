@@ -44,7 +44,7 @@ impl Impl {
             && let Some(ServerSlot::Human(peer)) = self.slots.get_mut(index)
             && let Some(active) = peer.active_mut()
         {
-            acknowledge_snapshots(active, latest, bits, &self.frames);
+            acknowledge_snapshots(active, latest, bits, &self.game);
         }
         let mut remaining_reliable = Vec::with_capacity(reliable.len());
         for message in reliable {
@@ -88,36 +88,30 @@ impl Impl {
                     )?;
                     return Ok(());
                 }
-                let (name, team, awaiting) = match self.peer(addr) {
+                let (name, team) = match self.peer(addr) {
                     Some(peer) => match &peer.phase {
                         PeerPhase::ConnectedAwaitingBegin(state)
                             if state.addr == addr
                                 && state.nonce == peer.client_nonce
                                 && state.cookie == peer.server_challenge =>
                         {
-                            (peer.name.clone(), peer.initial_team, true)
+                            (peer.name.clone(), peer.initial_team)
                         }
-                        PeerPhase::ConnectedAwaitingBegin(_) => return Ok(()),
-                        PeerPhase::Active(_) => (String::new(), Team::Alpha, false),
+                        _ => return Ok(()),
                     },
                     None => return Ok(()),
                 };
-                if awaiting {
-                    self.game.add_human(slot, name, team)?;
-                    if let Some(peer) = self.peer_mut(addr) {
-                        let fallback = PeerPhase::Active(ActivePeer::new(peer.server_challenge));
-                        let previous = std::mem::replace(&mut peer.phase, fallback);
-                        if let PeerPhase::ConnectedAwaitingBegin(connected) = previous {
-                            let mut active = connected.activate();
-                            active.options_status_due = true;
-                            peer.phase = PeerPhase::Active(active);
-                        }
-                    }
-                    if team.is_playing() {
-                        self.pending_initial_team_feedback
-                            .push_back((addr, slot, team));
+                self.game.add_human(slot, name, team)?;
+                if let Some(peer) = self.peer_mut(addr) {
+                    let fallback = PeerPhase::Active(ActivePeer::new(peer.server_challenge));
+                    let previous = std::mem::replace(&mut peer.phase, fallback);
+                    if let PeerPhase::ConnectedAwaitingBegin(connected) = previous {
+                        let mut active = connected.activate();
+                        active.options_status_due = true;
+                        peer.phase = PeerPhase::Active(active);
                     }
                 }
+                self.pending_initial_team_feedback.push_back((addr, slot));
             }
             C2SReliable::RequestFullSnapshot => {
                 if let Some(peer) = self.peer_mut(addr)

@@ -1,33 +1,20 @@
 use qf_math::Vec3;
-use qf_sim::entities::{BrushModels, FiredSimTimer, MapEntities, SimTimerSpec, TimerId};
+use qf_sim::entities::{FiredSimTimer, MapEntities, SimTimerSpec, TimerId};
 use qf_sim::movement::player::NoclipPlayer;
-use qf_sim::movement::pmove::{PmTrace, PmoveWorld};
 use qf_sim::movement::walk::WalkPlayer;
 use qf_sim::sim::Sim;
 
-struct Models;
+use support::empty::{EmptyWorld, EmptyWorld as Models};
 
-impl BrushModels for Models {
-    fn model_bounds(&self, _index: usize) -> Option<(Vec3, Vec3)> {
-        None
-    }
-
-    fn box_touches_model(&self, _index: usize, _origin: Vec3, _mins: Vec3, _maxs: Vec3) -> bool {
-        false
-    }
+#[path = "support"]
+mod support {
+    pub(super) mod determinism;
+    pub(super) mod empty;
+    pub(super) mod entity;
 }
 
-struct EmptyWorld;
-
-impl PmoveWorld for EmptyWorld {
-    fn trace(&self, _start: Vec3, _mins: Vec3, _maxs: Vec3, end: Vec3, _mask: u32) -> PmTrace {
-        PmTrace::miss(end)
-    }
-
-    fn point_contents(&self, _point: Vec3) -> u32 {
-        0
-    }
-}
+#[path = "generic_timers/entity_clock.rs"]
+mod entity_clock;
 
 fn timer(delay_ms: i64, repeat_ms: Option<i64>, tag: &str, payload: i64) -> SimTimerSpec {
     SimTimerSpec {

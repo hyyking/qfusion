@@ -73,6 +73,70 @@ pub enum PrintKind {
     CommandError,
 }
 
+/// Weapon-combo awards emitted for a kill after damage from a prior weapon.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WeaponComboAward {
+    RocketToElectrobolt,
+    RocketToLasergun,
+    RocketToRiotgun,
+    RocketToGrenadeLauncher,
+    GrenadeToElectrobolt,
+    GrenadeToLasergun,
+    GrenadeToRiotgun,
+    GrenadeToRocket,
+    LasergunToElectrobolt,
+    GunbladeCombo,
+}
+
+impl WeaponComboAward {
+    /// Text shown by the client for this award.
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::RocketToElectrobolt => "RL to EB!",
+            Self::RocketToLasergun => "RL to LG!",
+            Self::RocketToRiotgun => "RL to RG!",
+            Self::RocketToGrenadeLauncher => "RL to GL!",
+            Self::GrenadeToElectrobolt => "GL to EB!",
+            Self::GrenadeToLasergun => "GL to LG!",
+            Self::GrenadeToRiotgun => "GL to RG!",
+            Self::GrenadeToRocket => "GL to RL!",
+            Self::LasergunToElectrobolt => "LG to EB!",
+            Self::GunbladeCombo => "Gunblade Combo!",
+        }
+    }
+
+    fn wire_tag(self) -> u8 {
+        match self {
+            Self::RocketToElectrobolt => 0,
+            Self::RocketToLasergun => 1,
+            Self::RocketToRiotgun => 2,
+            Self::RocketToGrenadeLauncher => 3,
+            Self::GrenadeToElectrobolt => 4,
+            Self::GrenadeToLasergun => 5,
+            Self::GrenadeToRiotgun => 6,
+            Self::GrenadeToRocket => 7,
+            Self::LasergunToElectrobolt => 8,
+            Self::GunbladeCombo => 9,
+        }
+    }
+
+    fn from_wire_tag(tag: u8) -> Option<Self> {
+        match tag {
+            0 => Some(Self::RocketToElectrobolt),
+            1 => Some(Self::RocketToLasergun),
+            2 => Some(Self::RocketToRiotgun),
+            3 => Some(Self::RocketToGrenadeLauncher),
+            4 => Some(Self::GrenadeToElectrobolt),
+            5 => Some(Self::GrenadeToLasergun),
+            6 => Some(Self::GrenadeToRiotgun),
+            7 => Some(Self::GrenadeToRocket),
+            8 => Some(Self::LasergunToElectrobolt),
+            9 => Some(Self::GunbladeCombo),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum NetGameEvent {
     Weapon(WeaponEvent),
@@ -114,6 +178,11 @@ pub enum NetGameEvent {
         attacker: SlotId,
         victim: SlotId,
         applied_damage: f32,
+    },
+    /// A weapon-combo award, delivered only to the awarded player.
+    Award {
+        player: SlotId,
+        classification: WeaponComboAward,
     },
 }
 
@@ -246,6 +315,7 @@ impl NetGameEvent {
             | Self::Announcement { .. }
             | Self::VictimDamage { .. }
             | Self::HitConfirm { .. }
+            | Self::Award { .. }
             | Self::Weapon(WeaponEvent::Damage { .. }) => ReliableClass::Critical,
         }
     }
@@ -646,6 +716,14 @@ fn write_net_event(w: &mut WireWriter<'_>, event: &NetGameEvent) -> Result<(), P
             w.write_u8(victim.as_u8())?;
             w.write_f32(*applied_damage, "damage_feedback.applied_damage")
         }
+        NetGameEvent::Award {
+            player,
+            classification,
+        } => {
+            w.write_u8(11)?;
+            w.write_u8(player.as_u8())?;
+            w.write_u8(classification.wire_tag())
+        }
     }
 }
 
@@ -719,6 +797,15 @@ fn read_net_event(r: &mut WireReader<'_>) -> Result<NetGameEvent, ProtocolError>
             actor: SlotId::new(r.read_u8()?)?,
             origin: sim_codec::read_vec3(r)?,
         }),
+        11 => {
+            let player = SlotId::new(r.read_u8()?)?;
+            let classification = WeaponComboAward::from_wire_tag(r.read_u8()?)
+                .ok_or_else(|| invalid("award.classification"))?;
+            Ok(NetGameEvent::Award {
+                player,
+                classification,
+            })
+        }
         _ => Err(invalid("net_game_event")),
     }
 }
@@ -1263,6 +1350,10 @@ mod tests {
             },
             NetGameEvent::Announcement {
                 text: "round".into(),
+            },
+            NetGameEvent::Award {
+                player: slot(7),
+                classification: WeaponComboAward::RocketToElectrobolt,
             },
             NetGameEvent::attributed_pain(slot(3), vec3(4.0, 5.0, 6.0)),
         ];

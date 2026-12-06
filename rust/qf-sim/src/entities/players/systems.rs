@@ -43,33 +43,16 @@ pub(crate) fn step_noclip_players(
     locked: Res<MovementLock>,
     slot_index: Res<SlotIndex>,
     mut fault: ResMut<Fault>,
-    mut scratch: Local<Vec<(u8, Entity)>>,
-    mut players: Query<(Entity, &Cmd, &Noclip, &mut Walker, &mut LastTick)>,
+    mut players: Query<(&Cmd, &mut Walker, &mut LastTick), With<Noclip>>,
 ) {
     if locked.0 {
         return;
     }
-    scratch.clear();
-    for (slot, entity) in slot_index.0.iter().copied().enumerate() {
-        let Some(entity) = entity else {
-            continue;
-        };
-        if players
-            .get(entity)
-            .is_ok_and(|(_, _, noclip, _, _)| noclip.0)
-        {
-            scratch.push((slot as u8, entity));
-        }
-    }
-    if scratch.is_empty() {
-        return;
-    }
     profiling::scope!("qf-sim::schedule::noclip");
-    for &(slot, entity) in scratch.iter() {
-        let Ok((_, cmd, _, mut walker, mut last_tick)) = players.get_mut(entity) else {
+    for entity in slot_index.0.iter().flatten().copied() {
+        let Ok((cmd, mut walker, mut last_tick)) = players.get_mut(entity) else {
             continue;
         };
-        let _ = slot;
         let mut flier = walker.0.to_noclip();
         let step = flier.step(PlayerCommand {
             forward: cmd.0.forward,
@@ -119,12 +102,12 @@ pub(crate) fn step_walking_players(world: &mut World) {
             .enumerate()
             .filter_map(|(slot, entity)| entity.map(|entity| (slot as u8, entity)))
         {
+            if world.get::<Noclip>(entity).is_some() {
+                continue;
+            }
             let Some(mut walker) = world.get::<Walker>(entity).map(|w| w.0.clone()) else {
                 continue;
             };
-            if world.get::<Noclip>(entity).is_some_and(|n| n.0) {
-                continue;
-            }
             let poses = {
                 let mut cache = world.resource_mut::<movers::MoverPoseCache>();
                 cache.bypass_change_detection().refreshed = false;
@@ -205,7 +188,7 @@ pub(crate) fn sync_player_hitboxes(
         (
             &Walker,
             &Alive,
-            &Noclip,
+            Has<Noclip>,
             &TeamC,
             &mut Hitbox,
             &mut Damageable,
@@ -223,7 +206,7 @@ pub(crate) fn sync_player_hitboxes(
         if hitbox.maxs != walker.0.state.maxs {
             hitbox.maxs = walker.0.state.maxs;
         }
-        let next = alive.0 && !noclip.0 && !team.0.is_spectator();
+        let next = alive.0 && !noclip && !team.0.is_spectator();
         if damageable.0 != next {
             damageable.0 = next;
         }

@@ -153,6 +153,69 @@ fn assert_server_data(
     assert_eq!(carrier.unwrap().kind, OptionKind::Toggle);
 }
 
+#[test]
+fn cli_startup_cvars_reach_the_match_and_publish_effective_instagib() {
+    let fixture = MapFixture::discover().unwrap_or_else(|blocker| panic!("{blocker}"));
+    let mut server = RunningServer::start(
+        &fixture,
+        &[
+            "--gametype",
+            "bomb",
+            "--max-clients",
+            "2",
+            "--no-pure",
+            "--cvar",
+            "g_bomb_roundtime=45",
+            "--cvar",
+            "g_instagib=1",
+        ],
+    );
+    let probe = probe_server_data(
+        server.ready.address,
+        server.ready.spawn_count,
+        "carrier",
+        "off",
+        Duration::from_secs(8),
+    )
+    .expect("connect to server with cvar overrides");
+    assert_server_data(
+        &probe.server_data,
+        &fixture,
+        2,
+        ServerFlags {
+            pure: false,
+            cheats: false,
+            instagib: true,
+        },
+    );
+    server
+        .child
+        .kill_and_wait()
+        .expect("stop cvar probe server");
+
+    let mut args = fixture.server_args();
+    args.extend(
+        [
+            "--no-pure",
+            "--no-http-content",
+            "--cvar",
+            "g_bomb_roundtime=NaN",
+        ]
+        .into_iter()
+        .map(OsString::from),
+    );
+    let mut invalid = ChildGuard::spawn(SERVER_EXE, args).unwrap();
+    let status = invalid
+        .wait_for_exit(Duration::from_secs(300))
+        .expect("invalid cvar should fail startup");
+    assert_eq!(status.code(), Some(1), "{}", invalid.diagnostics());
+    assert!(
+        invalid.diagnostics().contains("g_bomb_roundtime"),
+        "{}",
+        invalid.diagnostics()
+    );
+}
+
 #[cfg(feature = "profile")]
 #[test]
 fn trace_runtime_rejects_oversized_datagrams_and_exits_at_the_tick_limit() {

@@ -24,6 +24,22 @@ const CARRIER_MODEL: &str = "models/objects/projectile/bomb/bomb_centered.md3";
 pub fn project_world_props(
     snapshot: &SessionSnapshot,
     network_players: &[NetPlayerView],
+    sample_light: impl FnMut(Vec3) -> GridLight,
+) -> Vec<DynamicProp> {
+    project_world_props_with_model(
+        snapshot,
+        network_players,
+        models::DEFAULT_PLAYER_MODEL,
+        Some(models::DEFAULT_PLAYER_SKIN),
+        sample_light,
+    )
+}
+
+pub fn project_world_props_with_model(
+    snapshot: &SessionSnapshot,
+    network_players: &[NetPlayerView],
+    player_model: &str,
+    player_skin: Option<&str>,
     mut sample_light: impl FnMut(Vec3) -> GridLight,
 ) -> Vec<DynamicProp> {
     project_props(
@@ -31,6 +47,8 @@ pub fn project_world_props(
         &snapshot.players,
         snapshot.chase_target,
         network_players,
+        player_model,
+        player_skin,
         &mut sample_light,
     )
 }
@@ -40,6 +58,8 @@ fn project_props(
     players: &[SessionPlayer],
     chase_target: Option<usize>,
     network_players: &[NetPlayerView],
+    player_model: &str,
+    player_skin: Option<&str>,
     sample_light: &mut impl FnMut(Vec3) -> GridLight,
 ) -> Vec<DynamicProp> {
     let mut props = Vec::new();
@@ -67,8 +87,8 @@ fn project_props(
     {
         props.push(DynamicProp::player(
             PLAYER_PROP_ID | player.slot as u32,
-            models::DEFAULT_PLAYER_MODEL.to_owned(),
-            Some(models::DEFAULT_PLAYER_SKIN.to_owned()),
+            player_model.to_owned(),
+            player_skin.map(str::to_owned),
             player.origin,
             player.yaw,
             true,
@@ -174,6 +194,8 @@ mod tests {
             &[player(0, Vec3::ZERO, true), visible.clone()],
             None,
             &[network_player(2, true), network_player(3, true)],
+            models::DEFAULT_PLAYER_MODEL,
+            Some(models::DEFAULT_PLAYER_SKIN),
             &mut |_| GridLight::default(),
         );
         assert_eq!(props.len(), 3);
@@ -204,10 +226,31 @@ mod tests {
             ],
             Some(2),
             &[],
+            models::DEFAULT_PLAYER_MODEL,
+            Some(models::DEFAULT_PLAYER_SKIN),
             &mut |_| GridLight::default(),
         );
         assert_eq!(props.len(), 1);
         assert_eq!(props[0].stable_id, PLAYER_PROP_ID | 1);
+    }
+
+    #[test]
+    fn projected_players_use_the_selected_model_and_skin() {
+        let props = project_props(
+            &[],
+            &[player(1, Vec3::new(1.0, 0.0, 0.0), false)],
+            None,
+            &[],
+            "models/players/custom/tris.iqm",
+            Some("models/players/custom/default.skin"),
+            &mut |_| GridLight::default(),
+        );
+        assert_eq!(props.len(), 1);
+        assert_eq!(props[0].model, "models/players/custom/tris.iqm");
+        assert_eq!(
+            props[0].skin.as_deref(),
+            Some("models/players/custom/default.skin")
+        );
     }
 
     #[test]
@@ -230,6 +273,8 @@ mod tests {
             &[player(1, Vec3::new(1.0, 0.0, 0.0), false)],
             None,
             &[network_player(1, true)],
+            models::DEFAULT_PLAYER_MODEL,
+            Some(models::DEFAULT_PLAYER_SKIN),
             &mut |_| GridLight::default(),
         );
         let frame = IqmFrameSample {

@@ -115,7 +115,13 @@ impl MapEntities {
 
     /// Hash of all simulated entity state, independent of spawn layout and query order.
     pub fn state_hash(&self) -> u64 {
-        hash::state_hash(&self.world)
+        hash::state_hash(&self.world, true)
+    }
+
+    /// Legacy match-hash input. The match must hash actor backups and its rule separately.
+    #[doc(hidden)]
+    pub fn state_hash_without_movement_backups(&self) -> u64 {
+        hash::state_hash(&self.world, false)
     }
 
     /// Counts unsupported or uninstantiated classnames found while spawning.
@@ -186,7 +192,7 @@ impl MapEntities {
         amount: f32,
         cause: DamageCause,
     ) -> Option<DamageRequest> {
-        let player = players::get_player(&self.world, victim)?;
+        let player = players::roster_player_read(&self.world, victim)?;
         let damageable = players::roster_entity(&self.world, victim)
             .and_then(|entity| self.world.get::<components::Damageable>(entity))
             .is_some_and(|damageable| damageable.0);
@@ -200,6 +206,7 @@ impl MapEntities {
                 attacker,
                 amount,
                 cause,
+                weapon: None,
             })
     }
 
@@ -252,7 +259,7 @@ impl MapEntities {
                             return Vec::new();
                         };
                         let victim = usize::from(slot);
-                        if players::get_player(&self.world, victim).is_none() {
+                        if players::roster_player_read(&self.world, victim).is_none() {
                             return Vec::new();
                         }
                         victim
@@ -264,7 +271,7 @@ impl MapEntities {
             _ => return Vec::new(),
         };
         let amount = if lethal {
-            players::get_player(&self.world, victim)
+            players::roster_player_read(&self.world, victim)
                 .map_or(1.0, |player| player.health + player.armor + 1.0)
         } else {
             amount
@@ -289,7 +296,7 @@ impl MapEntities {
                 }
             }
         }
-        for slot in self.player_slots() {
+        for slot in self.iter_player_slots() {
             let Some(outcome) = self.last_outcome(slot) else {
                 continue;
             };
@@ -316,15 +323,24 @@ impl MapEntities {
                 std::mem::take(&mut outbox.sounds),
             )
         };
+        let mut first_weapon = BTreeMap::new();
         for event in weapons {
             let request = match event {
                 crate::combat::WeaponEvent::Damage {
                     victim,
                     attacker,
                     amount,
-                    ..
+                    weapon,
                 } => {
+                    // Legacy attribution chooses the first equal fact, not necessarily this hit.
+                    let weapon = *first_weapon
+                        .entry((victim, attacker, amount.to_bits()))
+                        .or_insert(weapon);
                     self.player_damage_request(victim, Some(attacker), amount, DamageCause::Weapon)
+                        .map(|mut request| {
+                            request.weapon = Some(weapon);
+                            request
+                        })
                 }
                 _ => None,
             };

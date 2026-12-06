@@ -419,3 +419,41 @@ fn connection_per_ip_and_total_caps_and_bounded_teardown() {
     assert!(started.elapsed() < Duration::from_millis(2500));
     drop(sixteen);
 }
+
+#[test]
+fn selected_map_pack_is_required_and_remains_last_in_manifest_order() {
+    let base_bytes = b"optional pack bytes";
+    let map_bytes = b"active map pack bytes";
+    let fixture = Fixture::create("base.pk3", base_bytes);
+    let base_path = fixture.path.clone();
+    let map_path = fixture.dir.join("arena.pk3");
+    fs::write(&map_path, map_bytes).unwrap();
+    let base_sha = sha256_bytes(base_bytes);
+    let map_sha = sha256_bytes(map_bytes);
+    let paks = [
+        MountedPak {
+            pak_name: "base.pk3".into(),
+            path: base_path,
+            size_bytes: base_bytes.len() as u64,
+            sha256: base_sha,
+        },
+        MountedPak {
+            pak_name: "arena.pk3".into(),
+            path: map_path,
+            size_bytes: map_bytes.len() as u64,
+            sha256: map_sha,
+        },
+    ];
+    let allowed = HashSet::from([base_sha, map_sha]);
+    let required = HashSet::from([map_sha]);
+
+    let manifest = ContentIndex::from_paks_with_required(&paks, &allowed, &required)
+        .unwrap()
+        .manifest();
+
+    assert_eq!(manifest.len(), 2);
+    assert_eq!(manifest[0].pak_name, "base.pk3");
+    assert!(!manifest[0].required);
+    assert_eq!(manifest[1].pak_name, "arena.pk3");
+    assert!(manifest[1].required);
+}

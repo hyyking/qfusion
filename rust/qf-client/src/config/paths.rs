@@ -40,7 +40,7 @@ pub fn audio_settings_path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join("audio.toml"))
 }
 
-/// Resolve the optional character-key bindings file path.
+/// Resolve the optional keyboard, mouse, and wheel bindings file path.
 ///
 /// This is `<config_dir>/keybinds.toml` when [`config_dir`] succeeds, and `None` otherwise.
 pub fn keybinds_path() -> Option<PathBuf> {

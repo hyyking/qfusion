@@ -414,12 +414,16 @@ impl super::eval::HudExecutor {
         let [x, y] = self.box_origin();
         canvas.draw_model(HudModelDraw {
             models,
+            skin: None,
+            animation_config: None,
+            animation_time_seconds: 0.0,
             shader_override,
             x,
             y,
             w: self.state.width,
             h: self.state.height,
             yaw_degrees: (self.state.rotation_speed[1] * env.time_secs).rem_euclid(360.0),
+            frame: 0,
         });
     }
 }

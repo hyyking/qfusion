@@ -37,8 +37,8 @@ pub(super) fn timing(hash: &mut Fnv, value: &Timing) {
     hash.i64(value.ready_after);
 }
 
-pub(super) fn links(hash: &mut Fnv, value: &Links) {
-    hash.opt(value.targetname.as_deref(), Fnv::str);
+pub(super) fn links(hash: &mut Fnv, value: &Links, target_name: Option<&TargetName>) {
+    hash.opt(target_name.map(|name| name.0.as_str()), Fnv::str);
     hash.opt(value.target.as_deref(), Fnv::str);
     hash.opt(value.killtarget.as_deref(), Fnv::str);
     hash.opt(value.message.as_deref(), Fnv::str);
@@ -137,10 +137,10 @@ pub(super) fn pickup(hash: &mut Fnv, value: &PickupItem) {
     }
 }
 
-pub(super) fn speaker(hash: &mut Fnv, value: &SpeakerComp) {
+pub(super) fn speaker(hash: &mut Fnv, value: &SpeakerComp, target_name: Option<&TargetName>) {
     let value = &value.0;
     hash.u64(value.entity as u64);
-    hash.opt(value.targetname.as_deref(), Fnv::str);
+    hash.opt(target_name.map(|name| name.0.as_str()), Fnv::str);
     hash.vec3(value.origin);
     hash.str(&value.noise);
     hash.f32_bits(value.volume);

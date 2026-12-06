@@ -20,13 +20,19 @@ use super::components::{Alive, Damageable, Hitbox, Knockback, Slot, WeaponReacti
 pub(super) use super::components::{Health, MaxHealth};
 
 mod collision;
+mod restriction;
+#[cfg(test)]
+mod restriction_tests;
 mod roster_state;
 mod systems;
 #[cfg(test)]
 mod tests;
 
+pub use restriction::MovementRestriction;
+pub(super) use restriction::{RestrictedMovement, set_restriction};
 pub(super) use roster_state::{
-    add_roster_player, get_player, movement_locked, player_count, roster_entity, with_player_mut,
+    add_roster_player, get_player, movement_locked, player_count, roster_entity,
+    roster_player_read, with_player_mut,
 };
 pub(super) use systems::{step_noclip_players, step_walking_players, sync_player_hitboxes};
 
@@ -40,7 +46,8 @@ pub(super) struct Walker(pub WalkPlayer);
 
 /// Free flight without collision or touches (spectators), instead of `pmove`.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Noclip(pub bool);
+#[component(storage = "SparseSet")]
+pub(super) struct Noclip;
 
 /// What the last tick fed to and got back from `pmove`.
 #[derive(Component, Clone, Debug, Default)]
@@ -59,6 +66,43 @@ pub(super) struct Armor(pub f32);
 #[derive(Component, Clone, Debug, Default, PartialEq)]
 pub(super) struct PlayerStats(pub std::collections::BTreeMap<String, i64>);
 
+#[derive(Bundle)]
+struct PlayerDefaultsBundle {
+    cmd: Cmd,
+    knockback: Knockback,
+    weapon_reaction: WeaponReaction,
+    last_tick: LastTick,
+    inventory: Inventory,
+    weapon_cmd: super::weapons::WeaponCmd,
+    alive: Alive,
+    damageable: Damageable,
+    team: TeamC,
+    health: Health,
+    max_health: MaxHealth,
+    armor: Armor,
+    stats: PlayerStats,
+}
+
+impl PlayerDefaultsBundle {
+    fn playing() -> Self {
+        Self {
+            cmd: Cmd::default(),
+            knockback: Knockback::default(),
+            weapon_reaction: WeaponReaction::default(),
+            last_tick: LastTick::default(),
+            inventory: Inventory::default(),
+            weapon_cmd: super::weapons::WeaponCmd::default(),
+            alive: Alive(true),
+            damageable: Damageable(true),
+            team: TeamC(Team::Alpha),
+            health: Health(START_HEALTH),
+            max_health: MaxHealth(START_HEALTH),
+            armor: Armor(0.0),
+            stats: PlayerStats::default(),
+        }
+    }
+}
+
 /// `set_movement_locked`: whether player movement input is frozen by the gametype.
 #[derive(Resource, Debug)]
 pub(super) struct MovementLock(pub bool);
@@ -70,8 +114,21 @@ pub(super) struct UnlockedStats(pub Option<PmoveStats>);
 #[derive(Resource, Debug, Default)]
 pub(super) struct SlotIndex(pub Vec<Option<Entity>>);
 
-#[derive(Resource, Debug, Default)]
-pub(super) struct HasNoclipPlayers(pub bool);
+impl SlotIndex {
+    fn registered<'a>(&'a self, world: &'a World) -> impl Iterator<Item = (u8, Entity)> + 'a {
+        self.0
+            .iter()
+            .take(SLOT_CAPACITY)
+            .enumerate()
+            .filter_map(move |(slot, entry)| {
+                let entity = (*entry)?;
+                world
+                    .get::<Slot>(entity)
+                    .is_some_and(|indexed| usize::from(indexed.0) == slot)
+                    .then_some((slot as u8, entity))
+            })
+    }
+}
 
 pub(super) const SLOT_CAPACITY: usize = 64;
 pub(super) type SlotOrder = [Option<Entity>; SLOT_CAPACITY];
@@ -150,65 +207,9 @@ fn spawn_with_teleport(world: &mut World, slot: u8, player: WalkPlayer, bump_tel
 
         if existing.is_none() {
             entity_mut.insert((Slot(slot), Walker(player), Hitbox { origin, mins, maxs }));
-            entity_mut.insert((
-                Cmd::default(),
-                Knockback::default(),
-                WeaponReaction::default(),
-                Noclip::default(),
-                LastTick::default(),
-                Inventory::default(),
-                super::weapons::WeaponCmd::default(),
-                Alive(true),
-                Damageable(true),
-                TeamC(Team::Alpha),
-                Health(START_HEALTH),
-                MaxHealth(START_HEALTH),
-                Armor(0.0),
-                PlayerStats::default(),
-            ));
+            entity_mut.insert(PlayerDefaultsBundle::playing());
         } else {
-            if !entity_mut.contains::<Cmd>() {
-                entity_mut.insert(Cmd::default());
-            }
-            if !entity_mut.contains::<Knockback>() {
-                entity_mut.insert(Knockback::default());
-            }
-            if !entity_mut.contains::<WeaponReaction>() {
-                entity_mut.insert(WeaponReaction::default());
-            }
-            if !entity_mut.contains::<Noclip>() {
-                entity_mut.insert(Noclip::default());
-            }
-            if !entity_mut.contains::<LastTick>() {
-                entity_mut.insert(LastTick::default());
-            }
-            if !entity_mut.contains::<Inventory>() {
-                entity_mut.insert(Inventory::default());
-            }
-            if !entity_mut.contains::<super::weapons::WeaponCmd>() {
-                entity_mut.insert(super::weapons::WeaponCmd::default());
-            }
-            if !entity_mut.contains::<Alive>() {
-                entity_mut.insert(Alive(true));
-            }
-            if !entity_mut.contains::<TeamC>() {
-                entity_mut.insert(TeamC(Team::Alpha));
-            }
-            if !entity_mut.contains::<Health>() {
-                entity_mut.insert(Health(START_HEALTH));
-            }
-            if !entity_mut.contains::<MaxHealth>() {
-                entity_mut.insert(MaxHealth(START_HEALTH));
-            }
-            if !entity_mut.contains::<Armor>() {
-                entity_mut.insert(Armor(0.0));
-            }
-            if !entity_mut.contains::<PlayerStats>() {
-                entity_mut.insert(PlayerStats::default());
-            }
-            if !entity_mut.contains::<Damageable>() {
-                entity_mut.insert(Damageable(true));
-            }
+            entity_mut.insert_if_new(PlayerDefaultsBundle::playing());
             if let Some(mut walker) = entity_mut.get_mut::<Walker>() {
                 walker.0 = player;
             } else {
@@ -224,7 +225,7 @@ fn spawn_with_teleport(world: &mut World, slot: u8, player: WalkPlayer, bump_tel
         }
     }
     sync_slot_index(world, usize::from(slot), entity);
-    super::replication::initialize_player(world, entity, slot);
+    super::replication::initialize_player(world, entity);
     if existing.is_some() && bump_teleport {
         if let Some(mut seq) = world.get_mut::<super::replication::TeleportSeq>(entity) {
             seq.0 = seq.0.wrapping_add(1);
@@ -243,22 +244,16 @@ fn spawn_with_teleport(world: &mut World, slot: u8, player: WalkPlayer, bump_tel
     } else if !world.entity(entity).contains::<UnlockedStats>() {
         world.entity_mut(entity).insert(UnlockedStats::default());
     }
-    refresh_noclip_players(world);
+    restriction::reapply_after_spawn(world, entity);
 }
 pub(super) fn despawn(world: &mut World, slot: u8) -> bool {
     let entity = entity_of(world, slot);
-    let removed = entity.is_some_and(|entity| {
-        super::replication::record_despawn(world, super::replication::NetKey::Player(slot));
-        world.despawn(entity)
-    });
+    let removed = entity.is_some_and(|entity| world.despawn(entity));
     if removed
         && let Some(mut index) = world.get_resource_mut::<SlotIndex>()
         && let Some(entry) = index.0.get_mut(usize::from(slot))
     {
         *entry = None;
-    }
-    if removed {
-        refresh_noclip_players(world);
     }
     removed
 }
@@ -276,8 +271,7 @@ pub(super) fn set_movement_lock(world: &mut World, locked: bool) {
     } else {
         world.resource_mut::<MovementLock>().0 = locked;
     }
-    let entities: Vec<_> = slot_order(world).into_iter().flatten().collect();
-    for entity in entities {
+    for entity in slot_order(world).into_iter().flatten() {
         if locked {
             let stats = world
                 .get::<Walker>(entity)
@@ -307,11 +301,6 @@ fn apply_locked_stats(stats: &mut PmoveStats) {
     stats.jump_speed = 0;
     stats.dash_speed = 0;
 }
-pub(super) fn refresh_noclip_players(world: &mut World) {
-    let has_noclip = world.query::<&Noclip>().iter(world).any(|noclip| noclip.0);
-    world.insert_resource(HasNoclipPlayers(has_noclip));
-}
-
 pub(super) fn entity_of(world: &mut World, slot: u8) -> Option<Entity> {
     if let Some(entity) = world
         .get_resource::<SlotIndex>()
@@ -343,31 +332,19 @@ pub(super) fn in_slot_order(world: &mut World) -> Vec<(u8, Entity)> {
     players
 }
 
-/// Stable indexed players in ascending slot order, without allocation.
-pub(super) fn slot_order(world: &World) -> SlotOrder {
-    let mut slots = [None; SLOT_CAPACITY];
-    let Some(index) = world.get_resource::<SlotIndex>() else {
-        return slots;
-    };
-    for (slot, entity) in index.0.iter().copied().take(SLOT_CAPACITY).enumerate() {
-        let Some(entity) = entity else {
-            continue;
-        };
-        if world
-            .get::<Slot>(entity)
-            .is_some_and(|value| usize::from(value.0) == slot)
-        {
-            slots[slot] = Some(entity);
-        }
-    }
-    slots
+/// Registered, live player entities in ascending slot order.
+pub(super) fn registered_players(world: &World) -> impl Iterator<Item = (u8, Entity)> + '_ {
+    world
+        .get_resource::<SlotIndex>()
+        .into_iter()
+        .flat_map(move |index| index.registered(world))
 }
 
-/// Players in ascending slot order, without needing `&mut World`.
-pub(super) fn in_slot_order_ro(world: &World) -> Vec<(u8, Entity)> {
-    slot_order(world)
-        .into_iter()
-        .enumerate()
-        .filter_map(|(slot, entity)| entity.map(|entity| (slot as u8, entity)))
-        .collect()
+/// Owned slot keys for passes that mutate the world.
+pub(super) fn slot_order(world: &World) -> SlotOrder {
+    let mut slots = [None; SLOT_CAPACITY];
+    for (slot, entity) in registered_players(world) {
+        slots[usize::from(slot)] = Some(entity);
+    }
+    slots
 }

@@ -1,16 +1,35 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::cli::CliOptions;
 use crate::command::{ClientCommand, FrontendCommand, FrontendField, FrontendPage};
 use crate::session::GametypeKind;
+use qf_content::assets::{AssetManager, paths::models as player_model_paths};
 
 use super::catalog::{CatalogWorker, MapCatalog, MapChoice};
-use super::menu::{Menu, MenuItem};
+use super::menu::{Menu, MenuItem, MenuPreview};
 
 struct TextEdit {
     field: FrontendField,
     cursor: usize,
     original: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PlayerModelChoice {
+    pub name: String,
+    pub model: String,
+    pub skin: Option<String>,
+    pub animation_config: String,
+}
+
+impl PlayerModelChoice {
+    fn preview(&self) -> MenuPreview {
+        MenuPreview::Model {
+            model: self.model.clone(),
+            skin: self.skin.clone(),
+            animation_config: self.animation_config.clone(),
+        }
+    }
 }
 
 pub(crate) struct Frontend {
@@ -24,6 +43,8 @@ pub(crate) struct Frontend {
     pub no_downloads: bool,
     pub selected_map: Option<MapChoice>,
     pub catalog: Option<MapCatalog>,
+    pub player_models: Vec<PlayerModelChoice>,
+    pub selected_player_model: Option<PlayerModelChoice>,
     pub error: Option<String>,
     pub quit_from_game: bool,
     pub settings_from_game: bool,
@@ -53,6 +74,8 @@ impl Frontend {
             no_downloads: options.no_downloads,
             selected_map: None,
             catalog: None,
+            player_models: Vec::new(),
+            selected_player_model: None,
             error: None,
             quit_from_game: false,
             settings_from_game: false,
@@ -71,6 +94,62 @@ impl Frontend {
             dirs.push(PathBuf::from(extra));
         }
         dirs
+    }
+
+    pub fn refresh_player_models(&mut self, assets: &AssetManager) {
+        let previous = self
+            .selected_player_model
+            .as_ref()
+            .map(|choice| choice.model.clone());
+        let mut choices = Vec::new();
+        for model_path in assets
+            .list("models/players/")
+            .into_iter()
+            .filter(|path| path.ends_with("/tris.iqm"))
+        {
+            let directory = Path::new(&model_path)
+                .parent()
+                .map(|path| path.to_string_lossy().into_owned());
+            let Some(directory) = directory else {
+                continue;
+            };
+            let animation_config = format!("{directory}/animation.cfg");
+            let default_skin = format!("{directory}/default.skin");
+            let skin = assets.exists(&default_skin).then_some(default_skin);
+            let name = Path::new(&directory)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(&directory)
+                .to_uppercase();
+            choices.push(PlayerModelChoice {
+                name,
+                model: model_path,
+                skin,
+                animation_config,
+            });
+        }
+        choices.sort_by(|left, right| {
+            left.name
+                .cmp(&right.name)
+                .then_with(|| left.model.cmp(&right.model))
+        });
+        let selected = previous
+            .as_deref()
+            .and_then(|path| choices.iter().find(|choice| choice.model == path))
+            .cloned()
+            .or_else(|| {
+                choices
+                    .iter()
+                    .find(|choice| {
+                        choice
+                            .model
+                            .eq_ignore_ascii_case(player_model_paths::DEFAULT_PLAYER_MODEL)
+                    })
+                    .cloned()
+            })
+            .or_else(|| choices.first().cloned());
+        self.player_models = choices;
+        self.selected_player_model = selected;
     }
 
     pub fn local_options(&self, base: &CliOptions) -> Result<CliOptions, String> {
@@ -427,8 +506,8 @@ impl Frontend {
                     )),
                     field("PLAYER", FrontendField::Name),
                     button(
-                        format!("BOTS: {}  [LEFT / RIGHT]", self.bots),
-                        ClientCommand::Frontend(FrontendCommand::AdjustBots(1)),
+                        "BOTS".into(),
+                        ClientCommand::Frontend(FrontendCommand::SetBots(self.bots)),
                     ),
                     unavailable("PUBLIC / SKILL - UNAVAILABLE"),
                     button(
@@ -458,20 +537,60 @@ impl Frontend {
                             format!("FULLSCREEN: {}", if fullscreen { "ON" } else { "OFF" }),
                             ClientCommand::ToggleFullscreen,
                         ),
+                        button("FIELD OF VIEW".into(), ClientCommand::SetFov(fov)),
                         button(
-                            format!("FIELD OF VIEW: {fov:.0}  [LEFT / RIGHT]"),
-                            ClientCommand::SetFov(fov),
-                        ),
-                        button(
-                            format!("SENSITIVITY: {sensitivity:.1}  [LEFT / RIGHT]"),
+                            "SENSITIVITY".into(),
                             ClientCommand::SetSensitivity(sensitivity),
                         ),
-                        unavailable("KEYBINDS - CONFIG FILE ONLY"),
-                        unavailable("PLAYER MODEL - UNAVAILABLE"),
+                        button("KEY BINDINGS".into(), ClientCommand::OpenKeybindings),
+                        if let Some(choice) = &self.selected_player_model {
+                            button(
+                                format!("PLAYER MODEL: {}", choice.name),
+                                open(FrontendPage::PlayerModels),
+                            )
+                        } else if !self.player_models.is_empty() {
+                            button("PLAYER MODEL".into(), open(FrontendPage::PlayerModels))
+                        } else {
+                            unavailable("PLAYER MODEL - UNAVAILABLE")
+                        },
                         button("BACK".into(), back_action.clone()),
                     ],
                     back_action,
                 )
+            }
+            FrontendPage::PlayerModels => {
+                let mut items = self
+                    .player_models
+                    .iter()
+                    .enumerate()
+                    .map(|(index, choice)| MenuItem {
+                        label: if self
+                            .selected_player_model
+                            .as_ref()
+                            .is_some_and(|selected| selected.model == choice.model)
+                        {
+                            format!("> {}", choice.name)
+                        } else {
+                            choice.name.clone()
+                        },
+                        action: ClientCommand::Frontend(FrontendCommand::ChoosePlayerModel(index)),
+                    })
+                    .collect::<Vec<_>>();
+                let mut previews = self
+                    .player_models
+                    .iter()
+                    .map(|choice| Some(choice.preview()))
+                    .collect::<Vec<_>>();
+                if items.is_empty() {
+                    items.push(unavailable("NO PLAYER MODELS FOUND"));
+                    previews.push(None);
+                }
+                items.push(back(FrontendPage::Settings));
+                previews.push(None);
+                let mut menu =
+                    Menu::new("PLAYER MODEL", items).set_back_action(open(FrontendPage::Settings));
+                menu.set_row_previews(previews);
+                return menu;
             }
             FrontendPage::Quit => {
                 let back_action = if self.quit_from_game {
@@ -574,6 +693,68 @@ mod tests {
                 .any(|item| item.label == "PASSWORD: ********|")
         );
         assert!(!menu.items().iter().any(|item| item.label.contains("秘密")));
+    }
+
+    #[test]
+    fn settings_and_local_rules_build_sliders_with_current_values() {
+        let mut state = frontend();
+        state.page = FrontendPage::Settings;
+        let menu = state.build_menu(99.5, 3.25, false, false);
+        let fov = menu
+            .items()
+            .iter()
+            .find(|item| item.label == "FIELD OF VIEW")
+            .unwrap();
+        assert_eq!(fov.action, ClientCommand::SetFov(99.5));
+        let sensitivity = menu
+            .items()
+            .iter()
+            .find(|item| item.label == "SENSITIVITY")
+            .unwrap();
+        assert_eq!(sensitivity.action, ClientCommand::SetSensitivity(3.25));
+
+        state.page = FrontendPage::LocalRules;
+        state.bots = 7;
+        let menu = state.build_menu(100.0, 3.0, false, false);
+        let bots = menu
+            .items()
+            .iter()
+            .find(|item| item.label == "BOTS")
+            .unwrap();
+        assert_eq!(
+            bots.action,
+            ClientCommand::Frontend(FrontendCommand::SetBots(7))
+        );
+    }
+
+    #[test]
+    fn player_model_page_lists_choices_with_preview_actions() {
+        let mut state = frontend();
+        let choice = PlayerModelChoice {
+            name: "VICIIOUS".into(),
+            model: "models/players/viciious/tris.iqm".into(),
+            skin: Some("models/players/viciious/default.skin".into()),
+            animation_config: "models/players/viciious/animation.cfg".into(),
+        };
+        state.player_models = vec![choice.clone()];
+        state.selected_player_model = Some(choice);
+
+        state.page = FrontendPage::Settings;
+        let menu = state.build_menu(100.0, 3.0, false, false);
+        assert!(menu.items().iter().any(|item| {
+            item.label == "PLAYER MODEL: VICIIOUS"
+                && item.action
+                    == ClientCommand::Frontend(FrontendCommand::Open(FrontendPage::PlayerModels))
+        }));
+
+        state.page = FrontendPage::PlayerModels;
+        let menu = state.build_menu(100.0, 3.0, false, false);
+        assert_eq!(menu.title(), "PLAYER MODEL");
+        assert_eq!(menu.items()[0].label, "> VICIIOUS");
+        assert_eq!(
+            menu.items()[0].action,
+            ClientCommand::Frontend(FrontendCommand::ChoosePlayerModel(0))
+        );
     }
 
     #[test]

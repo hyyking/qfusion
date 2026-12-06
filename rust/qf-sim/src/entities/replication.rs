@@ -2,11 +2,10 @@ use std::collections::{BTreeMap, VecDeque};
 
 use bevy_ecs::prelude::*;
 
-use super::components::{
-    Alive, EntityAssets, EntitySkin, EntityVisible, Health, Level, Placement, Registry, Slot,
-};
+use super::components::{EntityAssets, EntitySkin, EntityVisible, Level, Placement, Registry};
 use super::movers;
-use super::players::{Armor, Noclip, TeamC, Walker};
+use super::player_read::{PlayerRead, PlayerRow};
+use super::players::Noclip;
 use super::weapons::{Shot, WeaponCmd};
 use crate::combat::{Inventory, WeaponId};
 use crate::entities::{DynamicModelView, MoverPose};
@@ -59,17 +58,6 @@ pub struct ReplicationDelta {
 }
 
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct NetEntity {
-    pub key: NetKey,
-    pub scope: NetScope,
-}
-
-#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct NetDirty {
-    pub changed_tick: u32,
-}
-
-#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct TeleportSeq(pub u8);
 
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -77,26 +65,6 @@ pub(super) struct FiringLaser(pub bool);
 
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct LastFiredWeapon(pub Option<WeaponId>);
-
-#[derive(Component, Clone, Debug)]
-pub(super) struct LumpVisibilityProjection {
-    pub lump_index: u16,
-    pub visible: bool,
-}
-
-#[derive(Component, Clone, Debug)]
-pub(super) struct MoverProjection {
-    pub lump_index: u16,
-    pub pose: MoverPose,
-    pub active: bool,
-}
-
-/// Compatibility sink for gameplay paths that still report a despawn directly.
-///
-/// Replication tombstones are derived atomically from the committed projection during
-/// publication, so this log is deliberately not read by baseline or delta collection.
-#[derive(Resource, Default)]
-pub(super) struct NetDespawnLog(pub Vec<(u32, NetKey)>);
 
 /// Coherent immutable replication state at the latest published tick boundary.
 #[derive(Resource, Clone, Debug, Default)]
@@ -120,11 +88,6 @@ struct LiveReplication {
     dynamic_models: BTreeMap<u32, DynamicModelView>,
 }
 
-pub(super) fn record_despawn(world: &mut World, _key: NetKey) {
-    // Despawns are observed by the next atomic projection commit.
-    let _ = world;
-}
-
 pub(super) fn latch_epoch(world: &mut World) {
     if world.resource::<Level>().tick <= u64::from(u32::MAX) {
         return;
@@ -132,20 +95,10 @@ pub(super) fn latch_epoch(world: &mut World) {
     let mut published = world.resource_mut::<PublishedReplication>();
     published.exhausted = true;
     published.tombstones.clear();
-    world.resource_mut::<NetDespawnLog>().0.clear();
 }
 
-pub(super) fn initialize_player(world: &mut World, entity: Entity, slot: u8) {
+pub(super) fn initialize_player(world: &mut World, entity: Entity) {
     let mut entity = world.entity_mut(entity);
-    if !entity.contains::<NetEntity>() {
-        entity.insert(NetEntity {
-            key: NetKey::Player(slot),
-            scope: NetScope::GlobalAndOwner,
-        });
-    }
-    if !entity.contains::<NetDirty>() {
-        entity.insert(NetDirty::default());
-    }
     if !entity.contains::<TeleportSeq>() {
         entity.insert(TeleportSeq(0));
     }
@@ -157,91 +110,38 @@ pub(super) fn initialize_player(world: &mut World, entity: Entity, slot: u8) {
     }
 }
 
-pub(super) fn stamp_projections(world: &mut World) {
-    let lump_projections: Vec<_> = {
-        let mut query = world.query::<(Entity, &LumpVisibilityProjection)>();
-        query
-            .iter(world)
-            .map(|(entity, value)| (entity, value.clone()))
-            .collect()
-    };
-    for (entity, projection) in lump_projections {
-        let visible = current_lump_visibility(world, projection.lump_index);
-        if projection.visible != visible
-            && let Some(mut value) = world.get_mut::<LumpVisibilityProjection>(entity)
-        {
-            value.visible = visible;
-        }
-    }
-    let poses: BTreeMap<usize, MoverPose> = world
-        .resource::<movers::MoverPoseCache>()
-        .poses
-        .iter()
-        .cloned()
-        .map(|pose| (pose.entity, pose))
-        .collect();
-    let mover_projections: Vec<_> = {
-        let mut query = world.query::<(Entity, &MoverProjection)>();
-        query
-            .iter(world)
-            .map(|(entity, value)| (entity, value.clone()))
-            .collect()
-    };
-    for (entity, projection) in mover_projections {
-        let next_pose = poses.get(&usize::from(projection.lump_index));
-        let next_active = next_pose.is_some();
-        let pose_changed = next_pose.is_some_and(|pose| projection.pose != *pose);
-        if (projection.active != next_active || pose_changed)
-            && let Some(mut value) = world.get_mut::<MoverProjection>(entity)
-        {
-            value.active = next_active;
-            if let Some(pose) = next_pose {
-                value.pose = *pose;
-            }
-        }
+fn project_player(read: PlayerRead<'_>, entity: EntityRef<'_>) -> NetPlayerRep {
+    let noclip = entity.contains::<Noclip>();
+    NetPlayerRep {
+        slot: read.slot,
+        team: read.team,
+        alive: read.alive,
+        noclip,
+        health: read.health,
+        armor: read.armor,
+        pmove: read.movement.state,
+        view_angles: read.movement.view_angles,
+        teleport_seq: entity.get::<TeleportSeq>().map_or(0, |seq| seq.0),
+        firing_laser: entity.get::<FiringLaser>().is_some_and(|value| value.0)
+            && read.alive
+            && !noclip
+            && entity.get::<WeaponCmd>().is_some_and(|cmd| cmd.0.fire)
+            && laser_equipped(read.inventory),
+        last_fired_weapon: entity.get::<LastFiredWeapon>().and_then(|value| value.0),
+        inventory: read.inventory.clone(),
     }
 }
 
-fn player(world: &World, entity: Entity, slot: u8) -> Option<NetPlayerRep> {
-    let walker = world.get::<Walker>(entity)?;
-    Some(NetPlayerRep {
-        slot,
-        team: world.get::<TeamC>(entity)?.0,
-        alive: world.get::<Alive>(entity)?.0,
-        noclip: world.get::<Noclip>(entity).is_some_and(|value| value.0),
-        health: world.get::<Health>(entity)?.0,
-        armor: world.get::<Armor>(entity)?.0,
-        pmove: walker.0.state,
-        view_angles: walker.0.view_angles,
-        teleport_seq: world.get::<TeleportSeq>(entity).map_or(0, |seq| seq.0),
-        firing_laser: world
-            .get::<FiringLaser>(entity)
-            .is_some_and(|value| value.0)
-            && laser_eligible(world, entity),
-        last_fired_weapon: world
-            .get::<LastFiredWeapon>(entity)
-            .and_then(|value| value.0),
-        inventory: world.get::<Inventory>(entity)?.clone(),
-    })
-}
-
-fn laser_eligible(world: &World, entity: Entity) -> bool {
+pub(super) fn laser_equipped(inventory: &Inventory) -> bool {
     let laser = WeaponId::Lasergun;
-    world.get::<Alive>(entity).is_some_and(|alive| alive.0)
-        && !world.get::<Noclip>(entity).is_some_and(|noclip| noclip.0)
-        && world
-            .get::<WeaponCmd>(entity)
-            .is_some_and(|command| command.0.fire)
-        && world.get::<Inventory>(entity).is_some_and(|inventory| {
-            inventory.selected() == Some(laser)
-                && inventory.pending().is_none()
-                && matches!(
-                    inventory.state(),
-                    crate::combat::inventory::WeaponState::Ready
-                        | crate::combat::inventory::WeaponState::Firing
-                )
-                && inventory.has_ammo(laser)
-        })
+    inventory.selected() == Some(laser)
+        && inventory.pending().is_none()
+        && matches!(
+            inventory.state(),
+            crate::combat::inventory::WeaponState::Ready
+                | crate::combat::inventory::WeaponState::Firing
+        )
+        && inventory.has_ammo(laser)
 }
 
 fn dynamic_model(
@@ -259,32 +159,24 @@ fn dynamic_model(
     }
 }
 
-fn current_lump_visibility(world: &World, id: u16) -> bool {
-    let Some(entity) = world
-        .resource::<Registry>()
-        .by_lump
-        .get(usize::from(id))
-        .copied()
-        .flatten()
-    else {
+fn current_lump_visibility(world: &World, registry: &Registry, id: u16) -> bool {
+    let Some(entity) = registry.by_lump.get(usize::from(id)).copied().flatten() else {
         return false;
     };
-    (world.get::<EntityAssets>(entity).is_some() || world.get::<movers::Mover>(entity).is_some())
+    let mover = world.get::<movers::Mover>(entity);
+    (world.get::<EntityAssets>(entity).is_some() || mover.is_some())
         && world
             .get::<EntityVisible>(entity)
             .is_none_or(|visible| visible.0)
-        && world
-            .get::<movers::Mover>(entity)
-            .is_none_or(|mover| mover.active)
+        && mover.is_none_or(|mover| mover.active)
 }
 
 fn live_replication(world: &World) -> LiveReplication {
     let mut live = LiveReplication::default();
-    if let Some(mut query) = world.try_query::<(Entity, &Slot)>() {
-        for (entity, slot) in query.iter(world) {
-            if let Some(value) = player(world, entity, slot.0) {
-                live.players.insert(slot.0, value);
-            }
+    if let Some(mut query) = world.try_query::<(PlayerRow, EntityRef)>() {
+        for (row, entity) in query.iter(world) {
+            let player = project_player(row.into(), entity);
+            live.players.insert(player.slot, player);
         }
     }
     for pose in &world.resource::<movers::MoverPoseCache>().poses {
@@ -297,13 +189,10 @@ fn live_replication(world: &World) -> LiveReplication {
             live.projectiles.insert(shot.0.id, shot.0.clone());
         }
     }
-    if let Some(mut query) = world.try_query::<&LumpVisibilityProjection>() {
-        for projection in query.iter(world) {
-            live.lump_visibility.insert(
-                projection.lump_index,
-                current_lump_visibility(world, projection.lump_index),
-            );
-        }
+    let registry = world.resource::<Registry>();
+    for &id in &registry.visibility_keys {
+        live.lump_visibility
+            .insert(id, current_lump_visibility(world, registry, id));
     }
     if let Some(mut query) = world.try_query::<(
         &super::components::DynamicModelId,
@@ -328,31 +217,27 @@ fn reconcile<K, V>(
     tick: u32,
     to_key: impl Fn(K) -> NetKey,
     tombstones: &mut VecDeque<(u32, NetKey)>,
-    changed: &mut Vec<NetKey>,
 ) where
-    K: Clone + Copy + Ord,
-    V: Clone + PartialEq,
+    K: Copy + Ord,
+    V: PartialEq,
 {
-    let removed: Vec<K> = published
-        .keys()
-        .filter(|key| !live.contains_key(key))
-        .copied()
-        .collect();
-    for key in removed {
-        published.remove(&key);
-        tombstones.push_back((tick, to_key(key)));
-    }
+    published.retain(|key, _| {
+        if live.contains_key(key) {
+            true
+        } else {
+            tombstones.push_back((tick, to_key(*key)));
+            false
+        }
+    });
     for (key, value) in live {
         match published.get_mut(&key) {
             Some((old_value, changed_tick)) if *old_value != value => {
                 *old_value = value;
                 *changed_tick = tick;
-                changed.push(to_key(key));
             }
             Some(_) => {}
             None => {
                 published.insert(key, (value, tick));
-                changed.push(to_key(key));
             }
         }
     }
@@ -364,95 +249,38 @@ fn prune_tombstones(published: &mut PublishedReplication) {
         .retain(|(tick, _)| published.published_tick.saturating_sub(*tick) <= 256);
 }
 
-fn stamp_dirty(world: &mut World, keys: &[NetKey], tick: u32) {
-    let matching: Vec<Entity> = {
-        let mut query = world.query::<(Entity, &NetEntity)>();
-        query
-            .iter(world)
-            .filter_map(|(entity, net)| keys.contains(&net.key).then_some(entity))
-            .collect()
-    };
-    for entity in matching {
-        if let Some(mut dirty) = world.get_mut::<NetDirty>(entity) {
-            dirty.changed_tick = tick;
-        }
-    }
-}
-
 pub(super) fn initialize_published_replication(world: &mut World) {
     let live = live_replication(world);
-    {
-        let mut published = world.resource_mut::<PublishedReplication>();
-        *published = PublishedReplication {
-            published_tick: 0,
-            players: live
-                .players
-                .into_iter()
-                .map(|(key, value)| (key, (value, 0)))
-                .collect(),
-            movers: live
-                .movers
-                .into_iter()
-                .map(|(key, value)| (key, (value, 0)))
-                .collect(),
-            lump_visibility: live
-                .lump_visibility
-                .into_iter()
-                .map(|(key, value)| (key, (value, 0)))
-                .collect(),
-            projectiles: live
-                .projectiles
-                .into_iter()
-                .map(|(key, value)| (key, (value, 0)))
-                .collect(),
-            dynamic_models: live
-                .dynamic_models
-                .into_iter()
-                .map(|(key, value)| (key, (value, 0)))
-                .collect(),
-            ..Default::default()
-        };
-    }
-    let keys: Vec<_> = world
-        .resource::<PublishedReplication>()
-        .players
-        .keys()
-        .copied()
-        .map(NetKey::Player)
-        .chain(
-            world
-                .resource::<PublishedReplication>()
-                .movers
-                .keys()
-                .copied()
-                .map(NetKey::Mover),
-        )
-        .chain(
-            world
-                .resource::<PublishedReplication>()
-                .lump_visibility
-                .keys()
-                .copied()
-                .map(NetKey::LumpVisible),
-        )
-        .chain(
-            world
-                .resource::<PublishedReplication>()
-                .projectiles
-                .keys()
-                .copied()
-                .map(NetKey::Projectile),
-        )
-        .chain(
-            world
-                .resource::<PublishedReplication>()
-                .dynamic_models
-                .keys()
-                .copied()
-                .map(NetKey::DynamicModel),
-        )
-        .collect();
-    stamp_dirty(world, &keys, 0);
+    let mut published = world.resource_mut::<PublishedReplication>();
+    *published = PublishedReplication {
+        published_tick: 0,
+        players: live
+            .players
+            .into_iter()
+            .map(|(key, value)| (key, (value, 0)))
+            .collect(),
+        movers: live
+            .movers
+            .into_iter()
+            .map(|(key, value)| (key, (value, 0)))
+            .collect(),
+        lump_visibility: live
+            .lump_visibility
+            .into_iter()
+            .map(|(key, value)| (key, (value, 0)))
+            .collect(),
+        projectiles: live
+            .projectiles
+            .into_iter()
+            .map(|(key, value)| (key, (value, 0)))
+            .collect(),
+        dynamic_models: live
+            .dynamic_models
+            .into_iter()
+            .map(|(key, value)| (key, (value, 0)))
+            .collect(),
+        ..Default::default()
+    };
 }
 
 /// Atomically advances the published projection only at a real tick boundary.
@@ -467,56 +295,46 @@ pub(super) fn commit_published_replication(world: &mut World) {
         return;
     }
     let live = live_replication(world);
-    let mut changed = Vec::new();
-    {
-        let mut published = world.resource_mut::<PublishedReplication>();
-        let mut tombstones = std::mem::take(&mut published.tombstones);
-        reconcile(
-            &mut published.players,
-            live.players,
-            tick,
-            NetKey::Player,
-            &mut tombstones,
-            &mut changed,
-        );
-        reconcile(
-            &mut published.movers,
-            live.movers,
-            tick,
-            NetKey::Mover,
-            &mut tombstones,
-            &mut changed,
-        );
-        reconcile(
-            &mut published.lump_visibility,
-            live.lump_visibility,
-            tick,
-            NetKey::LumpVisible,
-            &mut tombstones,
-            &mut changed,
-        );
-        reconcile(
-            &mut published.projectiles,
-            live.projectiles,
-            tick,
-            NetKey::Projectile,
-            &mut tombstones,
-            &mut changed,
-        );
-        reconcile(
-            &mut published.dynamic_models,
-            live.dynamic_models,
-            tick,
-            NetKey::DynamicModel,
-            &mut tombstones,
-            &mut changed,
-        );
-        published.tombstones = tombstones;
-        published.published_tick = tick;
-        prune_tombstones(&mut published);
-    }
-    world.resource_mut::<NetDespawnLog>().0.clear();
-    stamp_dirty(world, &changed, tick);
+    let mut published = world.resource_mut::<PublishedReplication>();
+    let mut tombstones = std::mem::take(&mut published.tombstones);
+    reconcile(
+        &mut published.players,
+        live.players,
+        tick,
+        NetKey::Player,
+        &mut tombstones,
+    );
+    reconcile(
+        &mut published.movers,
+        live.movers,
+        tick,
+        NetKey::Mover,
+        &mut tombstones,
+    );
+    reconcile(
+        &mut published.lump_visibility,
+        live.lump_visibility,
+        tick,
+        NetKey::LumpVisible,
+        &mut tombstones,
+    );
+    reconcile(
+        &mut published.projectiles,
+        live.projectiles,
+        tick,
+        NetKey::Projectile,
+        &mut tombstones,
+    );
+    reconcile(
+        &mut published.dynamic_models,
+        live.dynamic_models,
+        tick,
+        NetKey::DynamicModel,
+        &mut tombstones,
+    );
+    published.tombstones = tombstones;
+    published.published_tick = tick;
+    prune_tombstones(&mut published);
 }
 
 fn live_fallback(world: &World) -> ReplicationDelta {

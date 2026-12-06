@@ -205,11 +205,6 @@ mod format;
 mod recorder;
 mod replay;
 mod sample;
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-use replay::NoTouch;
 
 pub use format::{ParseError, TICK_COLUMNS};
 pub use recorder::Recorder;

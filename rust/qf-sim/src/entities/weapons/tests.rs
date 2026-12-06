@@ -1,255 +1,256 @@
-use qf_content::bsp::entities::Entity;
-use qf_math::Vec3;
+use bevy_ecs::change_detection::DetectChanges;
+use bevy_ecs::prelude::Query;
+use bevy_ecs::system::SystemState;
 
-use crate::combat::{PlayerInput, WeaponEvent, WeaponId};
-use crate::entities::{BrushModels, MapEntities};
-use crate::movement::player::NoclipPlayer;
-use crate::movement::pmove::{CONTENTS_SOLID, PmTrace, PmoveWorld};
-use crate::movement::walk::WalkPlayer;
+use crate::combat::firing::CombatTarget;
+use crate::combat::{Inventory, PlayerInput, Team, WeaponEvent, WeaponId};
+use crate::entities::components::{Alive, Damageable, Health, Knockback, Slot};
+use crate::entities::players::{LastTick, SlotIndex, TeamC};
+use crate::test_support::{
+    empty::EmptyWorld as Models,
+    floor::Floor,
+    weapon_map::{armed, fire, map, walker},
+};
 
-struct Models;
-
-impl BrushModels for Models {
-    fn model_bounds(&self, _: usize) -> Option<(Vec3, Vec3)> {
-        None
-    }
-
-    fn box_touches_model(&self, _: usize, _: Vec3, _: Vec3, _: Vec3) -> bool {
-        false
-    }
-}
-
-struct Floor;
-
-impl PmoveWorld for Floor {
-    fn trace(&self, start: Vec3, mins: Vec3, _: Vec3, end: Vec3, _: u32) -> PmTrace {
-        let (from, to) = (start[2] + mins[2], end[2] + mins[2]);
-        if from < 0.0 || to >= 0.0 {
-            return PmTrace::miss(end);
-        }
-        let fraction = from / (from - to);
-        let mut hit = PmTrace::miss(end);
-        hit.fraction = fraction;
-        hit.end_position = start.lerp(end, fraction);
-        hit.plane_normal = Vec3::Z;
-        hit.contents = CONTENTS_SOLID;
-        hit
-    }
-
-    fn point_contents(&self, point: Vec3) -> u32 {
-        if point[2] < 0.0 { CONTENTS_SOLID } else { 0 }
-    }
-}
-
-struct Wall;
-
-impl PmoveWorld for Wall {
-    fn trace(&self, start: Vec3, mins: Vec3, maxs: Vec3, end: Vec3, mask: u32) -> PmTrace {
-        let floor = Floor.trace(start, mins, maxs, end, mask);
-        if start[0] < 1000.0 && end[0] >= 1000.0 {
-            let fraction = (1000.0 - start[0]) / (end[0] - start[0]);
-            if fraction < floor.fraction {
-                let mut hit = PmTrace::miss(end);
-                hit.fraction = fraction;
-                hit.end_position = start.lerp(end, fraction);
-                hit.plane_normal = -Vec3::X;
-                hit.contents = CONTENTS_SOLID;
-                return hit;
-            }
-        }
-        floor
-    }
-
-    fn point_contents(&self, point: Vec3) -> u32 {
-        Floor.point_contents(point)
-    }
-}
-fn map() -> MapEntities {
-    let lump = [Entity {
-        properties: [("classname".to_owned(), "worldspawn".to_owned())]
-            .into_iter()
-            .collect(),
-    }];
-    MapEntities::spawn(&lump, &Models)
-}
-
-fn walker(x: f32) -> WalkPlayer {
-    WalkPlayer::from_noclip(&NoclipPlayer {
-        position: Vec3::new(x, 0.0, 24.0),
-        view_angles: qf_math::ViewAngles::ZERO,
-    })
-}
-
-fn armed(weapon: WeaponId) -> MapEntities {
-    let mut map = map();
-    map.set_player(0, walker(0.0));
-    map.inventory_mut(0).unwrap().give_weapon(weapon, 100);
-    for tick in 0..50 {
-        map.tick_players(&Floor, &Models, (tick + 1) * 8).unwrap();
-    }
-    map.take_weapon_events();
-    map
-}
-
-fn fire(map: &mut MapEntities, weapon: WeaponId) -> Vec<WeaponEvent> {
-    assert_eq!(map.inventory(0).unwrap().selected(), Some(weapon));
-    map.push_weapon_input(
-        0,
-        PlayerInput {
-            fire: true,
-            ..Default::default()
-        },
-    );
-    map.tick_players(&Floor, &Models, 408).unwrap();
-    map.take_weapon_events()
-}
+use super::fire::{collect_target_order, fill_target_bounds};
+use super::{TargetQuery, WeaponCmd};
 
 #[test]
-fn penetrating_hit_order_uses_player_slots() {
-    let mut map = armed(WeaponId::Electrobolt);
-    map.set_player(2, walker(300.0));
-    map.set_player(1, walker(300.0));
-    map.set_player(4, walker(300.0));
-    map.set_player(3, walker(300.0));
-    let events = fire(&mut map, WeaponId::Electrobolt);
-    let victims: Vec<_> = events
+fn indexed_shooters_preserve_event_order_and_change_ticks() {
+    let mut map = map();
+    for slot in [11, 9, 6, 4, 1] {
+        let mut player = walker(0.0);
+        player.state.origin.y = f32::from(slot) * 100.0;
+        map.set_player(slot, player);
+    }
+    let idle = super::super::players::entity_of(&mut map.world, 11).unwrap();
+    let mismatched = super::super::players::entity_of(&mut map.world, 9).unwrap();
+    let dead = super::super::players::entity_of(&mut map.world, 6).unwrap();
+    let stale = super::super::players::entity_of(&mut map.world, 4).unwrap();
+    let first = super::super::players::entity_of(&mut map.world, 1).unwrap();
+    let replacement = map.world.despawn_no_free(stale).unwrap();
+    map.world.spawn_at(replacement, Slot(4)).unwrap();
+    let mut player = walker(0.0);
+    player.state.origin.y = 400.0;
+    map.set_player(4, player);
+
+    for slot in [9, 6, 4, 1] {
+        let inventory = map.inventory_mut(slot).unwrap();
+        inventory.give_weapon(WeaponId::RocketLauncher, 2);
+        inventory.tick(WeaponId::RocketLauncher.def().switch_up_ms);
+        map.push_weapon_input(
+            slot,
+            PlayerInput {
+                fire: true,
+                select: Some(WeaponId::RocketLauncher),
+                cycle: 1,
+            },
+        );
+    }
+    map.set_alive(6, false);
+    map.set_noclip(9, true);
+    map.world.entity_mut(mismatched).insert(Slot(10));
+    map.world.resource_mut::<SlotIndex>().0[4] = Some(stale);
+    map.world.clear_trackers();
+
+    map.tick_players(&Floor, &Models, 8).unwrap();
+
+    let events = map.take_weapon_events();
+    let order: Vec<_> = events
         .iter()
-        .filter_map(|event| event.victim())
-        .step_by(2)
+        .map(|event| match event {
+            WeaponEvent::Fired { player, .. } => ("fire", *player as u32),
+            WeaponEvent::Projectile { id, .. } => ("projectile", *id),
+            _ => panic!("unexpected weapon event: {event:?}"),
+        })
         .collect();
     assert_eq!(
-        victims,
-        vec![
-            crate::combat::CombatTarget::Player(1),
-            crate::combat::CombatTarget::Player(2),
-            crate::combat::CombatTarget::Player(3),
-            crate::combat::CombatTarget::Player(4),
+        order,
+        [
+            ("fire", 1),
+            ("projectile", 0),
+            ("fire", 9),
+            ("projectile", 1)
         ]
     );
-}
-
-#[test]
-fn lasergun_reports_the_legacy_850_unit_terminal() {
-    let mut map = armed(WeaponId::Lasergun);
-    let events = fire(&mut map, WeaponId::Lasergun);
-    let tracer = events
-        .iter()
-        .find_map(|event| match event {
-            WeaponEvent::Tracer { to, .. } => Some(*to),
-            _ => None,
-        })
-        .unwrap();
-    assert!((tracer.x - 850.0).abs() < 1e-3, "{tracer:?}");
-}
-
-#[test]
-fn projectile_prestep_survives_then_entities_keep_their_identity() {
-    let mut map = armed(WeaponId::RocketLauncher);
-    let events = fire(&mut map, WeaponId::RocketLauncher);
-    let projectile = events
-        .iter()
-        .find_map(|event| match event {
-            WeaponEvent::Projectile { origin, .. } => Some(*origin),
-            _ => None,
-        })
-        .unwrap();
-    assert_eq!(projectile.x, 72.0);
-    let views = map.projectile_views();
-    assert!((views[0].projectile.origin.x - 81.2).abs() < 0.01);
-    assert_eq!(views.len(), 1);
-    assert_eq!(views[0].projectile.age_ms, 8);
-}
-
-#[test]
-fn plasma_and_shockwave_projectiles_use_asset_metadata() {
-    for weapon in [WeaponId::Plasmagun, WeaponId::Shockwave] {
-        let mut map = armed(weapon);
-        let events = fire(&mut map, weapon);
-        let origin = events
-            .iter()
-            .find_map(|event| match event {
-                WeaponEvent::Projectile {
-                    weapon: fired,
-                    origin,
-                    ..
-                } if *fired == weapon => Some(*origin),
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("{weapon:?}: {events:?}"));
-        assert_eq!(origin.x, 72.0);
-        assert_eq!(map.projectile_views().len(), 1);
+    for entity in [first, mismatched] {
+        assert_eq!(
+            map.world
+                .get::<Inventory>(entity)
+                .unwrap()
+                .ammo(WeaponId::RocketLauncher),
+            1
+        );
+        assert!(
+            map.world
+                .entity(entity)
+                .get_ref::<Inventory>()
+                .unwrap()
+                .is_changed()
+        );
+        let command = map.world.get::<WeaponCmd>(entity).unwrap().0;
+        assert!(command.fire);
+        assert_eq!((command.select, command.cycle), (None, 0));
     }
+    for entity in [dead, replacement] {
+        assert_eq!(
+            map.world
+                .get::<Inventory>(entity)
+                .unwrap()
+                .ammo(WeaponId::RocketLauncher),
+            2
+        );
+        assert!(
+            !map.world
+                .entity(entity)
+                .get_ref::<Inventory>()
+                .unwrap()
+                .is_changed()
+        );
+    }
+    let dead_command = map.world.get::<WeaponCmd>(dead).unwrap().0;
+    assert!(dead_command.fire);
+    assert_eq!((dead_command.select, dead_command.cycle), (None, 0));
+    assert_eq!(
+        map.world.get::<Inventory>(idle).unwrap(),
+        &Inventory::default()
+    );
+    assert!(
+        map.world
+            .entity(idle)
+            .get_ref::<Inventory>()
+            .unwrap()
+            .is_changed()
+    );
 }
 
 #[test]
-fn firing_replays_identically_in_ecs_order() {
-    let run = || {
-        let mut map = armed(WeaponId::Riotgun);
-        map.set_player(1, walker(500.0));
-        fire(&mut map, WeaponId::Riotgun)
-    };
-    assert_eq!(run(), run());
+fn target_query_checks_eligibility_and_optional_data() {
+    let mut map = armed(WeaponId::Electrobolt);
+    for slot in 1..=3 {
+        map.set_player(slot, walker(f32::from(slot) * 100.0));
+    }
+
+    let [owner, without_optional, with_optional, valid] =
+        [0, 1, 2, 3].map(|slot| super::super::players::entity_of(&mut map.world, slot).unwrap());
+    map.world.entity_mut(without_optional).remove::<Knockback>();
+    map.world.entity_mut(without_optional).remove::<LastTick>();
+
+    let mut state =
+        SystemState::<(TargetQuery, Query<(&Health, &Alive, &Damageable)>)>::new(&mut map.world);
+    let mut order = Vec::new();
+    {
+        let (targets, shared_reads) = state.get_mut(&mut map.world).unwrap();
+        assert!(shared_reads.get(without_optional).is_ok());
+        let row = targets.get(without_optional).unwrap();
+        assert!(row.hittable().is_some());
+        assert!(row.knockback.is_none());
+        assert!(row.last_tick.is_none());
+        let row = targets.get(with_optional).unwrap();
+        assert!(row.hittable().is_some());
+        assert!(row.knockback.is_some());
+        assert!(row.last_tick.is_some());
+        collect_target_order(&mut order, &targets);
+        assert_eq!(
+            order,
+            [
+                (0, owner),
+                (1, without_optional),
+                (2, with_optional),
+                (3, valid)
+            ]
+        );
+    }
+
+    // Hitbox synchronization derives damageability from team each tick.
+    map.world
+        .entity_mut(owner)
+        .insert((TeamC(Team::Spectator), Damageable(false)));
+    map.world
+        .entity_mut(without_optional)
+        .insert((TeamC(Team::Spectator), Damageable(false)));
+    map.world.entity_mut(with_optional).insert(Health(0.0));
+    {
+        let (mut targets, _) = state.get_mut(&mut map.world).unwrap();
+        for entity in [without_optional, with_optional] {
+            assert!(targets.get(entity).unwrap().hittable().is_none());
+            assert!(targets.get_mut(entity).unwrap().hittable().is_none());
+        }
+        let mut bounds = Vec::new();
+        fill_target_bounds(&mut bounds, &order, &targets);
+        assert_eq!(bounds.len(), 1);
+        assert_eq!(bounds[0].target, CombatTarget::Player(3));
+    }
+
+    let events = fire(&mut map, WeaponId::Electrobolt);
+    assert_eq!(map.world.get::<Damageable>(owner), Some(&Damageable(false)));
+    let victims: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            WeaponEvent::Damage { victim, .. } => Some(*victim),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(victims, [3]);
 }
 
 #[test]
-fn immediate_rocket_wall_impact_applies_self_damage_and_knockback() {
+fn projectile_data_is_live_sorted_and_requires_presentation_assets() {
+    use super::{Shot, ShotAssets};
+    use crate::combat::firing::Projectile;
+    use qf_math::Vec3;
+
     let mut map = map();
-    map.set_player(0, walker(950.0));
-    map.inventory_mut(0)
-        .unwrap()
-        .give_weapon(WeaponId::RocketLauncher, 5);
-    for tick in 0..50 {
-        map.tick_players(&Wall, &Models, (tick + 1) * 8).unwrap();
-    }
-    map.take_weapon_events();
-    map.push_weapon_input(
-        0,
-        PlayerInput {
-            fire: true,
-            ..Default::default()
-        },
-    );
-    map.tick_players(&Wall, &Models, 408).unwrap();
-    let events = map.take_weapon_events();
-    assert!(events.iter().any(|event| matches!(
-        event,
-        WeaponEvent::Damage {
-            victim: 0,
-            attacker: 0,
-            amount,
-            ..
-        } if *amount > 0.0
-    )));
-    assert!(map.player(0).unwrap().state.velocity.x < 0.0);
     assert!(map.projectiles().is_empty());
-}
+    let projectile = |id, weapon| Projectile {
+        id,
+        owner: 3,
+        weapon,
+        origin: Vec3::new(id as f32, 0.0, 0.0),
+        velocity: Vec3::X,
+        age_ms: 8,
+    };
+    let rocket_assets = ShotAssets::for_weapon(WeaponId::RocketLauncher).unwrap();
+    let plasma_assets = ShotAssets::for_weapon(WeaponId::Plasmagun).unwrap();
+    let last = map
+        .world
+        .spawn((Shot(projectile(9, WeaponId::RocketLauncher)), rocket_assets))
+        .id();
+    let first = map
+        .world
+        .spawn((
+            Shot(projectile(2, WeaponId::Plasmagun)),
+            plasma_assets,
+            Slot(99),
+        ))
+        .id();
+    map.world
+        .spawn(Shot(projectile(1, WeaponId::RocketLauncher)));
+    map.world.spawn(rocket_assets);
 
-#[test]
-fn laser_replication_tracks_actual_fire_and_release() {
-    let mut map = armed(WeaponId::Lasergun);
-    map.push_weapon_input(
-        0,
-        PlayerInput {
-            fire: true,
-            ..Default::default()
-        },
+    let shots = map.projectiles();
+    let views = map.projectile_views();
+    assert_eq!(shots.iter().map(|shot| shot.id).collect::<Vec<_>>(), [2, 9]);
+    assert_eq!(
+        shots,
+        views
+            .iter()
+            .map(|view| view.projectile.clone())
+            .collect::<Vec<_>>()
     );
-    map.tick_players(&Floor, &Models, 408).unwrap();
-    let player = &map.collect_replication_baseline().players[0];
-    assert!(player.firing_laser);
-    assert_eq!(player.last_fired_weapon, Some(WeaponId::Lasergun));
+    assert_eq!(views[0].model, plasma_assets.model);
+    assert_eq!(views[1].loop_sound, rocket_assets.loop_sound);
 
-    map.push_weapon_input(0, PlayerInput::default());
-    assert!(map.collect_replication_baseline().players[0].firing_laser);
-    map.tick_players(&Floor, &Models, 416).unwrap();
-    assert!(!map.collect_replication_baseline().players[0].firing_laser);
-    map.push_weapon_input(
-        0,
-        PlayerInput {
-            fire: true,
-            ..Default::default()
-        },
+    map.world.get_mut::<Shot>(first).unwrap().0.age_ms = 24;
+    map.world.despawn(last);
+    assert_eq!(
+        map.projectiles(),
+        [projectile(2, WeaponId::Plasmagun)].map(|mut p| {
+            p.age_ms = 24;
+            p
+        })
     );
-    map.set_alive(0, false);
-    assert!(!map.collect_replication_baseline().players[0].firing_laser);
+    map.world.entity_mut(first).remove::<ShotAssets>();
+    assert!(map.projectiles().is_empty());
+    assert!(map.projectile_views().is_empty());
 }

@@ -5,7 +5,7 @@
 //! frees at spawn (`info_null`, `info_camp`, or triggers with unusable keys)
 //! are not instantiated.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use bevy_ecs::prelude::*;
 use qf_math::{Bounds, Vec3};
@@ -16,15 +16,14 @@ use qf_content::bsp::entities::Entity as LumpEntity;
 use super::components::{
     Classname, Enabled, EntityAssets, EntitySkin, EntityVisible, Level, LumpIndex, MoverSoundComp,
     Occupants, Outbox, PendingTouches, PickupItem, Placement, Player, Registry, SimRng,
-    SpeakerComp, Think, ThinkKind, Timing, TouchKind, UseKind, Volume,
+    SpeakerComp, TargetName, Think, ThinkKind, Timing, TouchKind, UseKind, Volume,
 };
 use super::parse::{
     atof, atoi, class_is, freed_at_spawn, links_of, movedir, passes_spawn_filter, placement_of,
     seconds_to_ms,
 };
 use super::{
-    BrushModels, DEFAULT_LEVEL_GRAVITY, Destination, MapSpawnFilter, MoverPose, SpawnWarning,
-    schedule,
+    BrushModels, DEFAULT_LEVEL_GRAVITY, Destination, MapSpawnFilter, SpawnWarning, schedule,
 };
 
 const MIN_TRIGGER_PUSH_REBOUNCE_TIME_S: f32 = 0.1;
@@ -82,10 +81,9 @@ pub(super) fn spawn_all_into<M: BrushModels + ?Sized>(
     world.init_resource::<super::timers::DueTimers>();
     world.insert_resource(super::timers::TimerClock(Some(0)));
     world.insert_resource(super::components::CombatPolicy {
-        team_based: filter.team_based,
+        suppress_teammate_stun: !filter.teammate_stun(),
         ..Default::default()
     });
-    world.init_resource::<super::replication::NetDespawnLog>();
     world.init_resource::<Player>();
     world.init_resource::<Occupants>();
     world.init_resource::<PendingTouches>();
@@ -107,23 +105,25 @@ pub(super) fn spawn_all_into<M: BrushModels + ?Sized>(
 
     // Pass 1: every entity exists before any behaviour looks up its targets.
     let mut by_lump = Vec::with_capacity(lump.len());
+    let mut visibility_keys = Vec::new();
     for (index, entity) in lump.iter().enumerate() {
         let references = qf_content::assets::entity_models::models_for_entity(entity);
         let spawned = match entity.get("classname") {
-            Some(classname) if alive[index] => Some(
-                world
-                    .spawn((
-                        LumpIndex(index),
-                        Classname(classname.to_ascii_lowercase()),
-                        links_of(entity),
-                        placement_of(entity),
-                    ))
-                    .id(),
-            ),
+            Some(classname) if alive[index] => {
+                let mut spawned = world.spawn((
+                    LumpIndex(index),
+                    Classname(classname.to_ascii_lowercase()),
+                    links_of(entity),
+                    placement_of(entity),
+                ));
+                if let Some(name) = entity.get("targetname") {
+                    spawned.insert(TargetName(name.to_owned()));
+                }
+                Some(spawned.id())
+            }
             _ => None,
         };
         if !references.is_empty() {
-            let visible = spawned.is_some();
             if let Some(source) = spawned {
                 world.entity_mut(source).insert((
                     EntityAssets {
@@ -134,23 +134,15 @@ pub(super) fn spawn_all_into<M: BrushModels + ?Sized>(
                     EntitySkin(None),
                 ));
             }
-            let net_lump =
-                u16::try_from(index).expect("asset lump index exceeds network key range");
-            world.spawn((
-                super::replication::NetEntity {
-                    key: super::replication::NetKey::LumpVisible(net_lump),
-                    scope: super::replication::NetScope::Global,
-                },
-                super::replication::NetDirty::default(),
-                super::replication::LumpVisibilityProjection {
-                    lump_index: net_lump,
-                    visible,
-                },
-            ));
+            visibility_keys
+                .push(u16::try_from(index).expect("asset lump index exceeds network key range"));
         }
         by_lump.push(spawned);
     }
-    world.insert_resource(Registry { by_lump });
+    world.insert_resource(Registry {
+        by_lump,
+        visibility_keys: Vec::new(),
+    });
 
     // Pass 2: behaviours.
     let mut warnings = Vec::new();
@@ -193,18 +185,7 @@ pub(super) fn spawn_all_into<M: BrushModels + ?Sized>(
     super::movers::spawn_all(&mut world, lump, models);
     schedule::initialize(&mut world);
     schedule::warmup(&mut world);
-    let mover_lumps = world
-        .resource::<super::movers::MoverIndex>()
-        .mover_lumps
-        .clone();
-    let mut lump_projections: BTreeSet<u16> = {
-        let mut query = world.query::<&super::replication::LumpVisibilityProjection>();
-        query
-            .iter(&world)
-            .map(|projection| projection.lump_index)
-            .collect()
-    };
-    for lump_index in mover_lumps {
+    for &lump_index in &world.resource::<super::movers::MoverIndex>().mover_lumps {
         let network_lump =
             u16::try_from(lump_index).expect("mover lump index exceeds network key range");
         let Some(entity) = world
@@ -216,43 +197,13 @@ pub(super) fn spawn_all_into<M: BrushModels + ?Sized>(
         else {
             continue;
         };
-        let Some(mover) = world.get::<super::movers::Mover>(entity) else {
-            continue;
-        };
-        let pose = MoverPose {
-            entity: lump_index,
-            model: mover.model,
-            origin: mover.origin,
-            angles: mover.angles,
-        };
-        let active = mover.active;
-        if lump_projections.insert(network_lump) {
-            world.spawn((
-                super::replication::NetEntity {
-                    key: super::replication::NetKey::LumpVisible(network_lump),
-                    scope: super::replication::NetScope::Global,
-                },
-                super::replication::NetDirty::default(),
-                super::replication::LumpVisibilityProjection {
-                    lump_index: network_lump,
-                    visible: active,
-                },
-            ));
+        if world.get::<super::movers::Mover>(entity).is_some() {
+            visibility_keys.push(network_lump);
         }
-        world.spawn((
-            super::replication::NetEntity {
-                key: super::replication::NetKey::Mover(network_lump),
-                scope: super::replication::NetScope::Global,
-            },
-            super::replication::NetDirty::default(),
-            super::replication::MoverProjection {
-                lump_index: network_lump,
-                pose,
-                active,
-            },
-        ));
     }
-    super::replication::stamp_projections(&mut world);
+    visibility_keys.sort_unstable();
+    visibility_keys.dedup();
+    world.resource_mut::<Registry>().visibility_keys = visibility_keys;
     super::replication::initialize_published_replication(&mut world);
     Spawned {
         world,
@@ -314,7 +265,9 @@ impl<M: BrushModels + ?Sized> Spawner<'_, M> {
                 spectator_only: spawnflags & SPAWNFLAG_TELEPORTER_SPECTATOR != 0,
             }),
             "target_speaker" => match crate::sound::Speaker::from_entity(self.index, self.entity) {
-                Ok(Some(speaker)) => {
+                Ok(Some(mut speaker)) => {
+                    // ECS targeting owns the inbound name on TargetName.
+                    speaker.targetname = None;
                     let mut entity = self.world.entity_mut(self.ecs);
                     entity.insert(SpeakerComp(speaker));
                     if self.entity.get("targetname").is_some() {

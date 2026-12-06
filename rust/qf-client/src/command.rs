@@ -62,6 +62,7 @@ pub enum FrontendPage {
     LocalMaps,
     LocalRules,
     Settings,
+    PlayerModels,
     Quit,
 }
 
@@ -84,6 +85,10 @@ pub enum FrontendCommand {
     SelectMap(usize),
     RescanMaps,
     AdjustBots(i8),
+    /// Set the local bot count from the local-rules slider.
+    SetBots(u8),
+    /// Select a discovered IQM player model by its current catalog index.
+    ChoosePlayerModel(usize),
     ToggleDownloads,
     StartLocal,
     Connect,
@@ -110,6 +115,12 @@ pub enum ClientCommand {
     OpenHudSettings,
     /// Open sound settings.
     OpenSoundSettings,
+    /// Open the keyboard, mouse, and wheel binding editor.
+    OpenKeybindings,
+    /// Capture the next key or mouse input for the selected control.
+    BeginKeybindingCapture(crate::config::keybinds::BindingAction),
+    /// Restore all default keyboard, mouse, and wheel bindings.
+    ResetKeybindings,
     /// Open the team-selection menu.
     OpenTeamMenu,
     /// Open the identified schema-driven options page.

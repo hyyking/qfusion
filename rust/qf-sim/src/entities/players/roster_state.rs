@@ -4,9 +4,10 @@ use crate::combat::Inventory;
 use crate::combat::player::{Player as PlayerView, START_HEALTH, Team};
 
 use super::super::components::{Alive, Damageable, Hitbox, Slot};
+use super::super::player_read::{PlayerRead, PlayerReadError, PlayerRow, indexed_player};
 use super::{
     Armor, Health, MaxHealth, MovementLock, Noclip, PlayerStats, SLOT_CAPACITY, SlotIndex, TeamC,
-    Walker, default_walker, entity_of, refresh_noclip_players, spawn,
+    Walker, default_walker, entity_of, registered_players, spawn,
 };
 pub(crate) fn add_roster_player(world: &mut World, team: Team) -> usize {
     if !world.contains_resource::<MovementLock>() {
@@ -34,56 +35,57 @@ pub(crate) fn add_roster_player(world: &mut World, team: Team) -> usize {
         Armor(0.0),
         Inventory::default(),
         PlayerStats::default(),
-        Noclip(team.is_spectator()),
     ));
-    refresh_noclip_players(world);
+    if team.is_spectator() {
+        world.entity_mut(entity).insert(Noclip);
+    }
     usize::from(slot)
 }
 
 pub(crate) fn player_count(world: &World) -> usize {
-    world.get_resource::<SlotIndex>().map_or(0, |index| {
-        index
-            .0
-            .iter()
-            .enumerate()
-            .filter(|(slot, entity)| {
-                entity.is_some_and(|entity| {
-                    world
-                        .get::<Slot>(entity)
-                        .is_some_and(|indexed| usize::from(indexed.0) == *slot)
-                })
-            })
-            .count()
-    })
+    registered_players(world).count()
 }
 
 pub(crate) fn roster_entity(world: &World, slot: usize) -> Option<Entity> {
-    let entity = world
-        .get_resource::<SlotIndex>()?
-        .0
-        .get(slot)
-        .copied()
-        .flatten()?;
-    world
-        .get::<Slot>(entity)
-        .is_some_and(|indexed| usize::from(indexed.0) == slot)
-        .then_some(entity)
+    match indexed_player(world, u8::try_from(slot).ok()?) {
+        Ok(entity) => entity.map(|entity| entity.id()),
+        Err(PlayerReadError::OutOfRange { .. }) => None,
+        Err(error) => {
+            tracing::error!(%error, "invalid roster index");
+            None
+        }
+    }
+}
+
+fn roster_components(world: &World, slot: usize) -> Option<(PlayerRead<'_>, &PlayerStats)> {
+    let entity = roster_entity(world, slot)?;
+    let Ok((row, stats)) = world
+        .entity(entity)
+        .get_components::<(PlayerRow, &PlayerStats)>()
+    else {
+        tracing::error!(slot, "roster player is missing required components");
+        return None;
+    };
+    Some((PlayerRead::from(row), stats))
+}
+
+pub(crate) fn roster_player_read(world: &World, slot: usize) -> Option<PlayerRead<'_>> {
+    roster_components(world, slot).map(|(player, _)| player)
 }
 
 pub(crate) fn get_player(world: &World, slot: usize) -> Option<PlayerView> {
-    let entity = roster_entity(world, slot)?;
-    let walker = &world.get::<Walker>(entity)?.0;
+    let (read, stats) = roster_components(world, slot)?;
     Some(PlayerView {
-        team: world.get::<TeamC>(entity)?.0,
-        alive: world.get::<Alive>(entity)?.0,
-        health: world.get::<Health>(entity)?.0,
-        armor: world.get::<Armor>(entity)?.0,
-        origin: walker.state.origin,
-        velocity: walker.state.velocity,
-        yaw: walker.view_angles.yaw,
-        pitch: walker.view_angles.pitch,
-        inventory: world.get::<Inventory>(entity)?.clone(),
-        stats: world.get::<PlayerStats>(entity)?.0.clone(),
+        team: read.team,
+        alive: read.alive,
+        health: read.health,
+        armor: read.armor,
+        origin: read.movement.state.origin,
+        velocity: read.movement.state.velocity,
+        yaw: read.movement.view_angles.yaw,
+        pitch: read.movement.view_angles.pitch,
+        inventory: read.inventory.clone(),
+        stats: stats.0.clone(),
     })
 }
 
@@ -102,7 +104,7 @@ pub(crate) fn with_player_mut<R>(
     if player.team.is_spectator() {
         player.alive = false;
     }
-    let current_noclip = world.get::<Noclip>(entity).is_some_and(|noclip| noclip.0);
+    let current_noclip = world.get::<Noclip>(entity).is_some();
     let desired_noclip = if player.team.is_spectator() {
         true
     } else if previous_team.is_spectator() {
@@ -113,11 +115,12 @@ pub(crate) fn with_player_mut<R>(
     let damageable = player.alive && !desired_noclip && !player.team.is_spectator();
     {
         let mut entity_mut = world.entity_mut(entity);
-        if entity_mut
-            .get::<Noclip>()
-            .is_none_or(|value| value.0 != desired_noclip)
-        {
-            entity_mut.insert(Noclip(desired_noclip));
+        if current_noclip != desired_noclip {
+            if desired_noclip {
+                entity_mut.insert(Noclip);
+            } else {
+                entity_mut.remove::<Noclip>();
+            }
         }
         if entity_mut
             .get::<TeamC>()
@@ -211,7 +214,6 @@ pub(crate) fn with_player_mut<R>(
             seq.0 = seq.0.wrapping_add(1);
         }
     }
-    refresh_noclip_players(world);
     Some(result)
 }
 pub(crate) fn movement_locked(world: &World) -> Option<bool> {

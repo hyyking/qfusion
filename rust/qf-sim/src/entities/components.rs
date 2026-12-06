@@ -89,7 +89,7 @@ pub(crate) enum StunReaction {
 
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct CombatPolicy {
-    pub team_based: bool,
+    pub suppress_teammate_stun: bool,
     pub knockback: crate::combat::KnockbackScales,
 }
 
@@ -111,10 +111,13 @@ pub(super) struct LumpIndex(pub usize);
 #[derive(Component, Clone, Debug)]
 pub(super) struct Classname(pub String);
 
+/// Original inbound target name, present only on named map entities.
+#[derive(Component, Clone, Debug)]
+pub(super) struct TargetName(pub String);
+
 /// Keys read by `G_UseTargets`.
 #[derive(Component, Clone, Debug, Default)]
 pub(super) struct Links {
-    pub targetname: Option<String>,
     pub target: Option<String>,
     pub killtarget: Option<String>,
     pub message: Option<String>,
@@ -229,6 +232,8 @@ pub(super) struct Think {
 #[derive(Resource, Default)]
 pub(super) struct Registry {
     pub by_lump: Vec<Option<Entity>>,
+    /// Sorted, unique visibility keys, including filtered assets and movers.
+    pub visibility_keys: Vec<u16>,
 }
 
 /// `level.time` and `level.gravity`. The only clock of the entity world: `tick` is

@@ -25,6 +25,8 @@ pub mod crosshair;
 pub mod layout;
 /// Scripted HUD execution and runtime environment state.
 pub mod runtime;
+/// Hold-to-view roster and match-score overlay.
+pub mod scoreboard;
 /// Current weapon and ammo snapshot and fallback weapon drawing.
 pub mod weapon;
 /// Minimap and world-to-screen overlay helpers.
@@ -733,9 +735,11 @@ impl HudController {
     /// A spectator uses the spectator HUD program when available and otherwise the regular
     /// program. Scripted programs are executed directly into the canvas. If no program is
     /// available, this method builds the fallback counters, weapon HUD, crosshair, bomb HUD,
-    /// and spectator label. `draw_overlays` is always invoked last, allowing callers to append
-    /// world/player/minimap overlay commands. Screen sizes and positions use the supplied
-    /// [`qf_render::canvas::Screen`]; the canvas is cleared before every call.
+    /// and spectator label. The scoreboard overlay is appended while its input is held,
+    /// independently of whether a scripted HUD is active. `draw_overlays` is always invoked
+    /// last, allowing callers to append menu and other overlay commands. Screen sizes and
+    /// positions use the supplied [`qf_render::canvas::Screen`]; the canvas is cleared before
+    /// every call.
     pub fn build_canvas<'a>(
         &'a mut self,
         screen: &Screen,
@@ -779,6 +783,9 @@ impl HudController {
                     [1.0, 0.9, 0.3, 1.0],
                 );
             }
+        }
+        if self.env.scoreboard {
+            scoreboard::draw(screen, &self.roster, bomb_hud, &mut self.canvas);
         }
         draw_overlays(screen, &mut self.canvas);
         &self.canvas

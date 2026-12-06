@@ -95,41 +95,52 @@ pub struct PushedPlayer<'a> {
     pub ground_entity: Option<i32>,
 }
 
-fn active_poses(movers: &[(usize, MoverPose)]) -> impl Iterator<Item = MoverPose> + '_ {
-    movers.iter().map(|(_, pose)| *pose)
+fn fill_mover_poses<'a>(
+    poses: &mut Vec<MoverPose>,
+    movers: impl Iterator<Item = (usize, &'a Mover)>,
+) {
+    poses.clear();
+    poses.extend(movers.filter_map(|(lump, mover)| {
+        mover.active.then(|| MoverPose {
+            entity: lump,
+            model: mover.model,
+            origin: mover.origin,
+            angles: mover.angles,
+        })
+    }));
+    poses.sort_unstable_by_key(|pose| pose.entity);
 }
 
 pub(in crate::entities) fn refresh_mover_poses(world: &mut World) {
-    let Some(index) = world.get_resource::<super::MoverIndex>() else {
+    if world.get_resource::<super::MoverIndex>().is_none() {
         return;
+    }
+    // Move only the existing buffer out while reading the rest of the world.
+    let mut poses = {
+        let Some(mut cache) = world.get_resource_mut::<MoverPoseCache>() else {
+            return;
+        };
+        std::mem::take(&mut cache.poses)
     };
-    let lumps = index.mover_lumps.clone();
-    let mut ordered = Vec::with_capacity(lumps.len());
-    for lump in lumps {
-        let entity = super::mover_entity(world, lump);
-        let mover = world.get::<Mover>(entity).expect("mover component");
-        if mover.active {
-            ordered.push((
-                lump,
-                MoverPose {
-                    entity: lump,
-                    model: mover.model,
-                    origin: mover.origin,
-                    angles: mover.angles,
-                },
-            ));
-        }
+    {
+        let world: &World = world;
+        let index = world.resource::<super::MoverIndex>();
+        fill_mover_poses(
+            &mut poses,
+            index.mover_lumps.iter().map(|&lump| {
+                let entity = super::mover_entity(world, lump);
+                let mover = world.get::<Mover>(entity).expect("mover component");
+                (lump, mover)
+            }),
+        );
     }
-    ordered.sort_unstable_by_key(|&(lump, _)| lump);
-    if let Some(mut cache) = world.get_resource_mut::<MoverPoseCache>() {
-        cache.poses = active_poses(&ordered).collect();
-        cache.refreshed = true;
-    }
+    let mut cache = world.resource_mut::<MoverPoseCache>();
+    cache.poses = poses;
+    cache.refreshed = true;
 }
 
 pub(in crate::entities) fn sync_mover_poses(
     mut cache: ResMut<MoverPoseCache>,
-    mut order: Local<Vec<(usize, MoverPose)>>,
     changed_check: Query<(), Changed<Mover>>,
     movers: Query<(&LumpIndex, &Mover)>,
 ) {
@@ -137,25 +148,10 @@ pub(in crate::entities) fn sync_mover_poses(
         return;
     }
     profiling::scope!("qf-sim::schedule::mover_poses");
-    order.clear();
-    order.extend(
-        movers
-            .iter()
-            .filter(|(_, mover)| mover.active)
-            .map(|(lump, mover)| {
-                (
-                    lump.0,
-                    MoverPose {
-                        entity: lump.0,
-                        model: mover.model,
-                        origin: mover.origin,
-                        angles: mover.angles,
-                    },
-                )
-            }),
+    fill_mover_poses(
+        &mut cache.poses,
+        movers.iter().map(|(lump, mover)| (lump.0, mover)),
     );
-    order.sort_unstable_by_key(|&(lump, _)| lump);
-    cache.poses = active_poses(&order).collect();
     cache.refreshed = true;
 }
 // ---------------------------------------------------------------- spawning
