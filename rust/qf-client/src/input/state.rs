@@ -304,7 +304,7 @@ impl InputState {
         self.commit_special_edge()
     }
 
-    /// Set the active input context and fully neutralize gameplay state on UI/editor transitions.
+    /// Set the active input context and fully neutralize gameplay state on UI transitions.
     pub fn set_input_context(&mut self, context: InputContext) {
         if context != InputContext::Game || self.input_context != context {
             self.clear_gameplay_inputs();
@@ -324,11 +324,6 @@ impl InputState {
     /// Fully clear gameplay input when entering a menu.
     pub fn on_menu_transition(&mut self) {
         self.set_input_context(InputContext::Menu);
-    }
-
-    /// Fully clear gameplay input when entering the HUD editor or console.
-    pub fn on_editor_transition(&mut self) {
-        self.set_input_context(InputContext::HudEditor);
     }
 
     /// Fully clear gameplay input for a UI-active transition.
@@ -801,7 +796,7 @@ mod tests {
     }
 
     #[test]
-    fn focus_menu_editor_and_generation_clear_pending_and_held_input() {
+    fn focus_menu_console_and_generation_clear_pending_and_held_input() {
         let mut state = InputState::new([0.0; 3], 3.0, 100.0);
         state.update_physical_key(KeyCode::Space, ElementState::Pressed);
         state.update_physical_key(KeyCode::KeyW, ElementState::Pressed);
@@ -820,10 +815,13 @@ mod tests {
         assert!(!menu.special);
         assert!(!menu.zoom);
 
-        state.on_editor_transition();
+        state.set_input_context(InputContext::Console);
         state.update_physical_key(KeyCode::KeyD, ElementState::Pressed);
-        let editor = state.step_frame_input(Duration::ZERO, 0, false, false);
-        assert_eq!((editor.forward, editor.right, editor.up), (0.0, 0.0, 0.0));
+        let console = state.step_frame_input(Duration::ZERO, 0, false, false);
+        assert_eq!(
+            (console.forward, console.right, console.up),
+            (0.0, 0.0, 0.0)
+        );
 
         state.on_generation_transition();
         assert!(state.pressed_keys.is_empty());

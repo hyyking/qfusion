@@ -95,6 +95,16 @@ pub fn step_projectile(
     world: &dyn PmoveWorld,
     dt_ms: u32,
 ) -> ProjectileStepOutcome {
+    step_projectile_with_impact(projectile, targets, world, dt_ms).0
+}
+
+/// Also reports whether a detonation came from a collision rather than a timeout.
+pub(crate) fn step_projectile_with_impact(
+    projectile: &mut Projectile,
+    targets: &[TargetBounds],
+    world: &dyn PmoveWorld,
+    dt_ms: u32,
+) -> (ProjectileStepOutcome, bool) {
     let dt = dt_ms as f32 / 1000.0;
     let def = projectile.weapon.def();
     let grenade = projectile.weapon == WeaponId::GrenadeLauncher;
@@ -118,12 +128,15 @@ pub fn step_projectile(
             projectile.velocity -= normal * ((1.0 + GRENADE_RESTITUTION) * along);
             projectile.origin = hit.point + normal * 0.5;
         } else {
-            return ProjectileStepOutcome::Detonate {
-                point: hit.point,
-                normal: hit.normal,
-                direction,
-                victim: hit.victim,
-            };
+            return (
+                ProjectileStepOutcome::Detonate {
+                    point: hit.point,
+                    normal: hit.normal,
+                    direction,
+                    victim: hit.victim,
+                },
+                true,
+            );
         }
     } else {
         projectile.origin = end;
@@ -134,13 +147,16 @@ pub fn step_projectile(
         MAX_PROJECTILE_AGE_MS
     };
     if projectile.age_ms >= lifetime.min(MAX_PROJECTILE_AGE_MS) {
-        ProjectileStepOutcome::Detonate {
-            point: projectile.origin,
-            normal: Vec3::Z,
-            direction,
-            victim: None,
-        }
+        (
+            ProjectileStepOutcome::Detonate {
+                point: projectile.origin,
+                normal: Vec3::Z,
+                direction,
+                victim: None,
+            },
+            false,
+        )
     } else {
-        ProjectileStepOutcome::Alive
+        (ProjectileStepOutcome::Alive, false)
     }
 }

@@ -27,8 +27,6 @@ pub enum InputContext {
     Game,
     /// A menu owns keyboard navigation and character-key global shortcuts are limited.
     Menu,
-    /// The legacy HUD layout editor owns keyboard editing.
-    HudEditor,
     /// A console context reserved by the input-routing API.
     Console,
 }
@@ -55,6 +53,42 @@ pub enum LoadoutMenuId {
     Option { id: String, page: usize },
 }
 
+/// Disconnected menu pages.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrontendPage {
+    Main,
+    Online,
+    LocalMode,
+    LocalMaps,
+    LocalRules,
+    Settings,
+    Quit,
+}
+
+/// Editable disconnected-menu fields.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrontendField {
+    Address,
+    Name,
+    Password,
+    ContentDirectory,
+}
+
+/// Actions owned by the disconnected menu.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FrontendCommand {
+    Open(FrontendPage),
+    Edit(FrontendField),
+    ChooseBomb,
+    ChooseFreeplay,
+    SelectMap(usize),
+    RescanMaps,
+    AdjustBots(i8),
+    ToggleDownloads,
+    StartLocal,
+    Connect,
+}
+
 /// An action to apply to the client, session, HUD, or window.
 #[derive(Clone, Debug, PartialEq)]
 pub enum ClientCommand {
@@ -62,6 +96,12 @@ pub enum ClientCommand {
     ResumeGame,
     /// Request event-loop exit.
     Quit,
+    /// Disconnect the current session and return to the main menu.
+    Disconnect,
+    /// Navigate or submit a disconnected-menu action.
+    Frontend(FrontendCommand),
+    /// An unavailable action with an explanation displayed in the menu.
+    Unavailable(String),
     /// Open the lobby/in-game menu for the current session state.
     OpenPauseMenu,
     /// Return from a submenu or settings screen to the in-game menu.
@@ -70,8 +110,6 @@ pub enum ClientCommand {
     OpenHudSettings,
     /// Open sound settings.
     OpenSoundSettings,
-    /// Open the legacy movable HUD layout editor.
-    OpenHudEditor,
     /// Open the team-selection menu.
     OpenTeamMenu,
     /// Open the identified schema-driven options page.
@@ -98,6 +136,8 @@ pub enum ClientCommand {
     ToggleFullscreen,
     /// Set and report mouse sensitivity to this positive value.
     AdjustSensitivity(f32),
+    /// Set mouse-look sensitivity to a positive finite value.
+    SetSensitivity(f32),
     /// Set the horizontal camera FOV in degrees.
     SetFov(f32),
     /// Set the master sound gain between `0.0` and `1.0`.

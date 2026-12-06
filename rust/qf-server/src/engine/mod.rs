@@ -8,7 +8,7 @@ use qf_protocol::{
     GametypeHudWire, GametypeOptionDef, LocalPlayerSnap, PlayerRosterEntry, ServerFlags, SlotId,
 };
 use qf_sim::{
-    combat::{PlayerInput, Team},
+    combat::{KnockbackScales, PlayerInput, Team},
     entities::ReplicationDelta,
     movement::walk::WalkCommand,
 };
@@ -73,7 +73,17 @@ impl ServerMatch {
         bsp: Arc<Bsp>,
         gametype: Box<dyn GametypeProgram>,
     ) -> ServerResult<Self> {
-        facade::Impl::from_bsp(config, bsp, gametype).map(|inner| Self { inner })
+        Self::from_bsp_with_knockback(config, bsp, gametype, KnockbackScales::default())
+    }
+
+    /// Constructs a match with explicit startup knockback cvar values.
+    pub fn from_bsp_with_knockback(
+        config: ServerConfig,
+        bsp: Arc<Bsp>,
+        gametype: Box<dyn GametypeProgram>,
+        knockback: KnockbackScales,
+    ) -> ServerResult<Self> {
+        facade::Impl::from_bsp(config, bsp, gametype, knockback).map(|inner| Self { inner })
     }
 
     pub fn with_world(
@@ -84,8 +94,37 @@ impl ServerMatch {
         catalog_models: &[Model],
         gametype: Box<dyn GametypeProgram>,
     ) -> ServerResult<Self> {
-        facade::Impl::with_world(config, world, models, entities, catalog_models, gametype)
-            .map(|inner| Self { inner })
+        Self::with_world_and_knockback(
+            config,
+            world,
+            models,
+            entities,
+            catalog_models,
+            gametype,
+            KnockbackScales::default(),
+        )
+    }
+
+    /// Constructs a match with explicit startup knockback cvar values and world adapters.
+    pub fn with_world_and_knockback(
+        config: ServerConfig,
+        world: Arc<dyn GameWorld>,
+        models: Arc<dyn GameModels>,
+        entities: &[Entity],
+        catalog_models: &[Model],
+        gametype: Box<dyn GametypeProgram>,
+        knockback: KnockbackScales,
+    ) -> ServerResult<Self> {
+        facade::Impl::with_world(
+            config,
+            world,
+            models,
+            entities,
+            catalog_models,
+            gametype,
+            knockback,
+        )
+        .map(|inner| Self { inner })
     }
 
     pub fn add_human(&mut self, slot: SlotId, name: String, team: Team) -> ServerResult<()> {

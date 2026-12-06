@@ -4,7 +4,8 @@
 //! an already-collected argument iterator for tests and embedders. Help is returned as
 //! [`crate::cli::CliAction::Help`], while a run request carries a [`crate::cli::CliOptions`] value.
 //!
-//! A run selects exactly one local BSP/PK3 input or remote `--connect HOST:PORT` endpoint.
+//! A run may select one local BSP/PK3 input or remote `--connect HOST:PORT` endpoint.
+//! Without either, the window opens the main menu.
 //! Local runs start a managed qf-server, and remote runs connect directly to an existing server.
 //! `--entry` overrides PK3 BSP entry selection; otherwise PK3 loading auto-selects only an unambiguous `maps/*.bsp`.
 //! `--sensitivity` is a positive finite multiplier (default
@@ -46,7 +47,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 /// Compact usage text printed for parsing and map-loading failures.
-pub const USAGE: &str = "usage: qf-client <MAP> | --connect <HOST:PORT> [OPTIONS]\nChoose exactly one of <MAP> or --connect.\n--entry overrides PK3 BSP selection; --bots N requests up to 63 bots; --enemy is --bots 1.\n--screenshot FILE accepts optional --shot-eye, --shot-angles, --shot-size, and --shot-light overrides.\nF9 starts/stops a movement recording (see rust/docs/movement-and-collision.md); --record FILE starts one at launch.";
+pub const USAGE: &str = "usage: qf-client [<MAP> | --connect <HOST:PORT>] [OPTIONS]\nWithout a launch target, open the main menu.\n--entry overrides PK3 BSP selection; --bots N requests up to 63 bots; --enemy is --bots 1.\n--screenshot FILE requires a launch target and accepts optional --shot-eye, --shot-angles, --shot-size, and --shot-light overrides.\nF9 starts/stops a movement recording (see rust/docs/movement-and-collision.md); --record FILE starts one at launch.";
 
 /// Mouse-look sensitivity used when `--sensitivity` is omitted.
 ///
@@ -68,7 +69,7 @@ pub struct ScreenshotArgs {
     pub lights: Vec<[f32; 3]>,
 }
 
-/// Fully resolved options for a local run or remote connection.
+/// Options for the main menu, a local run, or a remote connection.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CliOptions {
     /// Positional BSP file or PK3 pack; absent for a remote connection request.
@@ -124,9 +125,9 @@ pub enum CliAction {
 #[derive(Debug, Parser)]
 #[command(
     name = "qf-client",
-    about = "Launch QFusion locally or connect to a server",
-    long_about = "Launch a Warsow map or PK3 with optional movement, rendering, and tracing settings, or connect to a QFusion server.",
-    group(ArgGroup::new("launch_mode").required(true).multiple(false).args(["input", "connect"]))
+    about = "Open QFusion, launch a local map, or connect to a server",
+    long_about = "Open the main menu, launch a Warsow map or PK3, or connect to a QFusion server.",
+    group(ArgGroup::new("launch_mode").multiple(false).args(["input", "connect"]))
 )]
 struct CliArgs {
     #[arg(value_name = "MAP", conflicts_with = "connect")]
@@ -250,7 +251,7 @@ pub fn help_text() -> String {
 ///
 /// # Errors
 ///
-/// Returns a clap-generated error for missing or conflicting launch modes, unknown flags,
+/// Returns a clap-generated error for conflicting launch modes, unknown flags,
 /// malformed values, invalid numeric bounds, or shot overrides without `--screenshot`.
 pub fn parse_args_from<I: IntoIterator<Item = String>>(args: I) -> Result<CliAction, String> {
     let clap_args = std::iter::once("qf-client".to_owned()).chain(args);
@@ -259,6 +260,12 @@ pub fn parse_args_from<I: IntoIterator<Item = String>>(args: I) -> Result<CliAct
         Ok(cli) => {
             if cli.enemy && cli.bots == Some(0) {
                 return Err("--enemy conflicts with --bots 0".into());
+            }
+            if cli.screenshot.is_some() && cli.input.is_none() && cli.connect.is_none() {
+                return Err("--screenshot requires a map or --connect".into());
+            }
+            if cli.entry.is_some() && cli.input.is_none() {
+                return Err("--entry requires a map".into());
             }
             let bots = cli.bots.unwrap_or(u8::from(cli.enemy));
             let freeplay = cli.freeplay || matches!(&cli.gametype, Some(GametypeKind::Freeplay));
@@ -301,7 +308,7 @@ pub fn parse_args_from<I: IntoIterator<Item = String>>(args: I) -> Result<CliAct
     }
 }
 
-fn parse_connect(value: &str) -> Result<String, String> {
+pub(crate) fn parse_connect(value: &str) -> Result<String, String> {
     if value.parse::<SocketAddr>().is_ok() {
         return Ok(value.to_owned());
     }
@@ -326,7 +333,7 @@ fn parse_connect(value: &str) -> Result<String, String> {
     Ok(value.to_owned())
 }
 
-fn parse_name(value: &str) -> Result<String, String> {
+pub(crate) fn parse_name(value: &str) -> Result<String, String> {
     let name = value.trim();
     let char_count = name.chars().count();
     if !(1..=32).contains(&char_count) {
@@ -544,8 +551,11 @@ mod tests {
         assert!(!options.freeplay);
     }
     #[test]
-    fn local_and_remote_modes_are_mutually_exclusive_and_required() {
-        assert!(parse(&[]).is_err());
+    fn menu_and_explicit_launch_modes_are_valid_but_conflicts_are_rejected() {
+        let menu = options(&[]);
+        assert!(menu.input.is_none() && menu.connect.is_none());
+        assert!(parse(&["--screenshot", "out.png"]).is_err());
+        assert!(parse(&["--entry", "maps/a.bsp"]).is_err());
         assert!(parse(&["map.bsp", "--connect", "host:80"]).is_err());
 
         let remote_defaults = options(&["--connect", "host:80"]);

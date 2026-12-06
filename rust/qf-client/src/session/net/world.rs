@@ -18,12 +18,13 @@ pub enum ApplySnapshot {
     Stale,
 }
 
-/// Retains at most 257 states so every base in the server's 256-tick window is available.
+/// Retains the 256-tick window and, when needed, one transferred baseline.
 #[derive(Clone, Debug)]
 pub struct WorldHistory {
     spawn_count: SpawnCount,
     states: BTreeMap<u32, AuthoritativeWorldState>,
     newest_tick: Option<u32>,
+    pinned_tick: Option<u32>,
     needs_full_snapshot: bool,
 }
 
@@ -34,6 +35,7 @@ impl WorldHistory {
             spawn_count,
             states: BTreeMap::new(),
             newest_tick: None,
+            pinned_tick: None,
             needs_full_snapshot: false,
         }
     }
@@ -176,13 +178,28 @@ impl WorldHistory {
         self.states.insert(packet.server_tick, next.clone());
         self.newest_tick = Some(packet.server_tick);
         self.needs_full_snapshot = false;
+        if self.pinned_tick.is_some_and(|pinned| {
+            packet.base_tick.is_none()
+                || packet
+                    .base_tick
+                    .is_some_and(|base| sequence_is_newer(base, pinned))
+        }) {
+            self.pinned_tick = None;
+        }
         self.prune_old_states();
         ApplySnapshot::Applied(next)
     }
+
+    pub(crate) fn pin_applied(&mut self, tick: u32) {
+        debug_assert!(self.states.contains_key(&tick));
+        self.pinned_tick = Some(tick);
+    }
+
     /// Drops retained materialized states and requests a fresh full baseline on next use.
     pub fn clear(&mut self) {
         self.states.clear();
         self.newest_tick = None;
+        self.pinned_tick = None;
         self.needs_full_snapshot = false;
     }
 
@@ -192,14 +209,14 @@ impl WorldHistory {
         };
         self.states.retain(|tick, _| {
             let age = newest.wrapping_sub(*tick);
-            age <= 256 || !sequence_is_newer(newest, *tick)
+            Some(*tick) == self.pinned_tick || age <= 256 || !sequence_is_newer(newest, *tick)
         });
-        while self.states.len() > 257 {
-            let oldest = self
-                .states
-                .keys()
-                .copied()
-                .find(|tick| *tick != newest && sequence_is_newer(newest, *tick));
+        while self.states.len() > 257 + usize::from(self.pinned_tick.is_some()) {
+            let oldest = self.states.keys().copied().find(|tick| {
+                *tick != newest
+                    && Some(*tick) != self.pinned_tick
+                    && sequence_is_newer(newest, *tick)
+            });
             if let Some(oldest) = oldest {
                 self.states.remove(&oldest);
             } else {
@@ -337,6 +354,47 @@ mod tests {
         assert!(
             matches!(history.apply(&packet(4, None, 70, EntityVisibilityWire::FullBitset { lump_count: 1, bits: vec![0] })), ApplySnapshot::Applied(world) if world.visibility.get(&0) == Some(&false))
         );
+    }
+
+    #[test]
+    fn transferred_baseline_stays_pinned_until_a_new_base_is_used() {
+        let mut history = WorldHistory::new(spawn());
+        assert!(matches!(
+            history.apply(&packet(
+                1,
+                None,
+                100,
+                EntityVisibilityWire::FullBitset {
+                    lump_count: 0,
+                    bits: vec![],
+                }
+            )),
+            ApplySnapshot::Applied(_)
+        ));
+        history.pin_applied(1);
+        for tick in 2..=300 {
+            assert!(matches!(
+                history.apply(&packet(
+                    tick,
+                    Some(1),
+                    90,
+                    EntityVisibilityWire::Delta(vec![])
+                )),
+                ApplySnapshot::Applied(_)
+            ));
+        }
+        assert!(history.states.contains_key(&1));
+        assert!(history.states.len() <= 258);
+        assert!(matches!(
+            history.apply(&packet(
+                301,
+                Some(300),
+                80,
+                EntityVisibilityWire::Delta(vec![])
+            )),
+            ApplySnapshot::Applied(_)
+        ));
+        assert!(!history.states.contains_key(&1));
     }
 
     #[test]

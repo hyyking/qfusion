@@ -83,6 +83,7 @@ pub(super) fn spawn_all_into<M: BrushModels + ?Sized>(
     world.insert_resource(super::timers::TimerClock(Some(0)));
     world.insert_resource(super::components::CombatPolicy {
         team_based: filter.team_based,
+        ..Default::default()
     });
     world.init_resource::<super::replication::NetDespawnLog>();
     world.init_resource::<Player>();

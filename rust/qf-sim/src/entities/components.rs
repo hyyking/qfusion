@@ -87,9 +87,10 @@ pub(crate) enum StunReaction {
     Clamp(i32),
 }
 
-#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct CombatPolicy {
     pub team_based: bool,
+    pub knockback: crate::combat::KnockbackScales,
 }
 
 /// Optional presentation skin shared by all model-bearing entities.

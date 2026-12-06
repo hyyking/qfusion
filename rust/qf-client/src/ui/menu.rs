@@ -16,9 +16,11 @@
 //! ```
 #![allow(dead_code)]
 
-use crate::command::{InputContext, TeamChoice};
+use crate::command::{FrontendCommand, FrontendPage, InputContext, TeamChoice};
 use crate::session::GametypeKind;
-use qf_render::canvas::{Canvas, Rect, Screen, text_size};
+use qf_render::canvas::{Canvas, Screen};
+
+use super::style;
 
 /// Menu action alias for a queued [`crate::command::ClientCommand`].
 pub type UiAction = crate::command::ClientCommand;
@@ -92,30 +94,21 @@ impl Bounds {
             && point[1] < self.y + self.h
     }
 
-    fn rect(&self, color: [f32; 4]) -> Rect {
-        Rect {
-            x: self.x,
-            y: self.y,
-            w: self.w,
-            h: self.h,
-            color,
-        }
+    fn draw(&self, canvas: &mut Canvas, color: [f32; 4]) {
+        canvas.draw_solid_rect(self.x, self.y, self.w, self.h, color);
     }
 }
 
-const PIXEL: f32 = 3.0;
-const PAD: f32 = 4.0;
-const MIN_CHARS: usize = 16;
-const SLIDER_WIDTH: f32 = 100.0;
+const PANEL_WIDTH: f32 = 480.0;
+const ROW_HEIGHT: f32 = 44.0;
+const PAD: f32 = 12.0;
 const SLIDER_STEP_PERCENT: f32 = 5.0;
 
-fn slider_bounds(row: &Bounds, label: &str, screen: &Screen) -> Bounds {
-    let pad = PAD * screen.scale;
-    let label_width = text_size(label.chars().count(), PIXEL * screen.scale)[0];
+fn slider_bounds(row: &Bounds, _label: &str, _screen: &Screen) -> Bounds {
     Bounds {
-        x: row.x + pad + label_width + pad * 2.0,
+        x: row.x + row.w * 0.48,
         y: row.y,
-        w: SLIDER_WIDTH * screen.scale,
+        w: row.w * 0.32,
         h: row.h,
     }
 }
@@ -137,6 +130,7 @@ pub struct Menu {
     items: Vec<MenuItem>,
     selected: usize,
     dragging_slider: Option<usize>,
+    dim_background: bool,
     /// Command produced by Escape/back navigation.
     pub back_action: UiAction,
 }
@@ -150,6 +144,7 @@ impl Menu {
             items,
             selected: 0,
             dragging_slider: None,
+            dim_background: true,
             back_action: UiAction::ResumeGame,
         }
     }
@@ -160,12 +155,17 @@ impl Menu {
         self
     }
 
+    /// Control whether the menu darkens the scene beneath it.
+    pub fn set_dim_background(&mut self, dim: bool) {
+        self.dim_background = dim;
+    }
+
     /// Build the lobby/in-game menu for a session snapshot.
     ///
     /// Bomb titles include the recognized match phase; custom gametypes use their server name.
     /// Spectators receive Join and Spectate rows, and either role receives an options row only
-    /// when the server declared a non-empty schema. Sound settings, HUD settings, the legacy
-    /// layout editor, and Quit are appended.
+    /// when the server declared a non-empty schema. Settings, unavailable actions,
+    /// Disconnect and Quit are appended.
     pub fn in_game(ctx: &LobbyMenuContext) -> Self {
         let title = match &ctx.gametype {
             GametypeKind::Bomb => {
@@ -223,27 +223,29 @@ impl Menu {
             });
         }
         items.push(MenuItem {
-            label: "SOUND SETTINGS".into(),
-            action: UiAction::OpenSoundSettings,
+            label: "SETTINGS".into(),
+            action: UiAction::Frontend(FrontendCommand::Open(FrontendPage::Settings)),
         });
+        for label in ["CHAT - NOT IMPLEMENTED", "VOTES - NOT IMPLEMENTED"] {
+            items.push(MenuItem {
+                label: label.into(),
+                action: UiAction::Unavailable(label.into()),
+            });
+        }
         items.push(MenuItem {
-            label: "HUD SETTINGS".into(),
-            action: UiAction::OpenHudSettings,
-        });
-        items.push(MenuItem {
-            label: "LEGACY LAYOUT".into(),
-            action: UiAction::OpenHudEditor,
+            label: "DISCONNECT".into(),
+            action: UiAction::Disconnect,
         });
         items.push(MenuItem {
             label: "QUIT".into(),
-            action: UiAction::Quit,
+            action: UiAction::Frontend(FrontendCommand::Open(FrontendPage::Quit)),
         });
         Self::new(&title, items).set_back_action(UiAction::ResumeGame)
     }
 
     /// Build the generic pause menu.
     ///
-    /// It contains Resume, Sound Settings, HUD Settings, Legacy Layout, and Quit.
+    /// It contains Resume, Sound Settings, HUD Settings, Disconnect, and Quit.
     pub fn pause() -> Self {
         Self::new(
             "MENU",
@@ -261,12 +263,12 @@ impl Menu {
                     action: UiAction::OpenHudSettings,
                 },
                 MenuItem {
-                    label: "LEGACY LAYOUT".into(),
-                    action: UiAction::OpenHudEditor,
+                    label: "DISCONNECT".into(),
+                    action: UiAction::Disconnect,
                 },
                 MenuItem {
                     label: "QUIT".into(),
-                    action: UiAction::Quit,
+                    action: UiAction::Frontend(FrontendCommand::Open(FrontendPage::Quit)),
                 },
             ],
         )
@@ -491,42 +493,40 @@ impl Menu {
     /// Layout width/height scale with [`qf_render::canvas::Screen::scale`]; the panel is centered in the screen.
     /// The returned item bounds exclude the outer panel padding.
     pub fn layout(&self, screen: &Screen) -> (Bounds, Vec<Bounds>) {
-        let pixel = PIXEL * screen.scale;
-        let pad = PAD * screen.scale;
-        let chars = self
-            .items
-            .iter()
-            .map(|i| i.label.chars().count())
-            .chain([self.title.chars().count(), MIN_CHARS])
-            .max()
-            .unwrap_or(MIN_CHARS);
-        let text = text_size(chars, pixel);
-        let row = text[1] + pad * 2.0;
-        let slider_width = self
-            .items
-            .iter()
-            .filter(|item| matches!(item.action, UiAction::SetMasterVolume(_)))
-            .map(|item| {
-                text_size(item.label.chars().count(), pixel)[0]
-                    + SLIDER_WIDTH * screen.scale
-                    + text_size(4, pixel)[0]
-                    + pad * 8.0
-            })
-            .fold(0.0_f32, f32::max);
-        let width = (text[0] + pad * 4.0).max(slider_width);
-        let height = row * (self.items.len() as f32 + 1.0) + pad * 2.0;
+        let scale = screen.scale.max(0.1);
+        let margin = (PAD * scale).min(screen.width.min(screen.height) * 0.1);
+        let width = (PANEL_WIDTH * scale).min((screen.width - margin * 2.0).max(0.0));
+        let available_height = (screen.height - margin * 2.0).max(1.0);
+        let header = (64.0 * scale).min(available_height * 0.4);
+        let pad = (PAD * scale).min(available_height * 0.05);
+        let row_space = (available_height - header - pad * 2.0).max(1.0);
+        let row = (ROW_HEIGHT * scale).min(row_space);
+        let visible = ((row_space / row).floor() as usize).max(1);
+        let count = self.items.len().min(visible);
+        let height = header + pad * 2.0 + row * count as f32;
         let panel = Bounds {
             x: (screen.width - width) * 0.5,
             y: (screen.height - height) * 0.5,
             w: width,
             h: height,
         };
+        let first = self.selected.saturating_sub(visible.saturating_sub(1));
         let items = (0..self.items.len())
-            .map(|i| Bounds {
-                x: panel.x + pad,
-                y: panel.y + pad + row * (i as f32 + 1.0),
-                w: width - pad * 2.0,
-                h: row,
+            .map(|i| {
+                if i < first || i >= first + visible {
+                    return Bounds {
+                        x: 0.0,
+                        y: 0.0,
+                        w: 0.0,
+                        h: 0.0,
+                    };
+                }
+                Bounds {
+                    x: panel.x + pad,
+                    y: panel.y + header + pad + row * (i - first) as f32,
+                    w: (width - pad * 2.0).max(0.0),
+                    h: row,
+                }
             })
             .collect();
         (panel, items)
@@ -561,6 +561,17 @@ impl Menu {
             }
             self.dragging_slider = Some(i);
             return self.slider_at(i, &track, cursor[0]);
+        }
+        let direction = if cursor[0] < items[i].x + items[i].w * 0.5 {
+            -1
+        } else {
+            1
+        };
+        if let Some(action) = adjusted_action(&self.items[i].action, direction) {
+            return Some(action);
+        }
+        if matches!(self.items[i].action, UiAction::Unavailable(_)) {
+            return None;
         }
         Some(self.items[i].action.clone())
     }
@@ -607,6 +618,7 @@ impl Menu {
             MenuKey::Up => self.selected = (self.selected + count - 1) % count,
             MenuKey::Down => self.selected = (self.selected + 1) % count,
             MenuKey::Left | MenuKey::Right => {
+                let direction = if key == MenuKey::Left { -1 } else { 1 };
                 if let UiAction::SetMasterVolume(volume) = self.items[self.selected].action {
                     let step = if key == MenuKey::Left {
                         -SLIDER_STEP_PERCENT
@@ -617,11 +629,12 @@ impl Menu {
                     return self
                         .update_slider(self.selected, (percent + step).clamp(0.0, 100.0) / 100.0);
                 }
+                return adjusted_action(&self.items[self.selected].action, direction);
             }
             MenuKey::Activate => {
                 if !matches!(
                     self.items[self.selected].action,
-                    UiAction::SetMasterVolume(_)
+                    UiAction::SetMasterVolume(_) | UiAction::Unavailable(_)
                 ) {
                     return Some(self.items[self.selected].action.clone());
                 }
@@ -631,53 +644,81 @@ impl Menu {
         None
     }
 
-    /// Draw a dimmed-screen panel, title, items, selection, and optional cursor.
-    ///
-    /// Closed menus append nothing to `canvas`.  Screen coordinates and text scale use
-    /// `screen.scale`; cursor, if supplied, is drawn as a small white square.
-    pub fn draw(&self, screen: &Screen, cursor: Option<[f32; 2]>, canvas: &mut Canvas) {
+    /// Draw a dimmed-screen panel, styled text, selection, and optional cursor.
+    pub fn draw(&self, screen: &Screen, _cursor: Option<[f32; 2]>, canvas: &mut Canvas) {
         if !self.open {
             return;
         }
-        let pixel = PIXEL * screen.scale;
-        let pad = PAD * screen.scale;
-        canvas.rects.push(
-            Bounds {
-                x: 0.0,
-                y: 0.0,
-                w: screen.width,
-                h: screen.height,
-            }
-            .rect([0.0, 0.0, 0.0, 0.55]),
-        );
+        let scale = screen.scale.max(0.1);
+        let pad = PAD * scale;
+        if self.dim_background {
+            canvas.draw_solid_rect(0.0, 0.0, screen.width, screen.height, [0.0, 0.0, 0.0, 0.55]);
+        }
         let (panel, items) = self.layout(screen);
-        canvas.rects.push(panel.rect([0.08, 0.08, 0.1, 0.92]));
-        let title = text_size(self.title.chars().count(), pixel);
-        canvas.shadowed_text(
-            &self.title,
-            [panel.x + (panel.w - title[0]) * 0.5, panel.y + pad * 2.0],
-            pixel,
-            [1.0, 0.8, 0.2, 1.0],
+        panel.draw(canvas, style::PANEL);
+        canvas.draw_solid_rect(panel.x, panel.y, panel.w, 3.0 * scale, style::ACCENT);
+        if panel.w > 100.0 * scale && panel.h > 80.0 * scale {
+            for offset in [0.0, 8.0] {
+                canvas.draw_rotated_pic(
+                    "$whiteimage",
+                    panel.x + panel.w - (30.0 + offset) * scale,
+                    panel.y + 16.0 * scale,
+                    3.0 * scale,
+                    20.0 * scale,
+                    -16.0,
+                    style::ACCENT,
+                );
+            }
+        }
+        let title_size = (24.0 * scale).min(panel.h * 0.15).max(1.0);
+        let title = style::fit_label(&self.title, (panel.w - pad * 6.0).max(1.0), title_size);
+        style::text(
+            canvas,
+            title,
+            [
+                panel.x + pad * 2.0,
+                panel.y + (32.0 * scale).min(panel.h * 0.2),
+            ],
+            title_size,
+            style::TEXT,
+            true,
+            Some((panel.w - pad * 6.0).max(1.0)),
         );
         for (i, (bounds, item)) in items.iter().zip(&self.items).enumerate() {
+            if bounds.w <= 0.0 || bounds.h <= 0.0 {
+                continue;
+            }
             let selected = i == self.selected;
             if selected {
-                canvas.rects.push(bounds.rect([0.25, 0.3, 0.45, 0.9]));
+                bounds.draw(canvas, style::HIGHLIGHT);
+                canvas.draw_solid_rect(bounds.x, bounds.y, 3.0 * scale, bounds.h, style::ACCENT);
             }
-            let label = text_size(item.label.chars().count(), pixel);
-            let color = if selected {
-                [1.0, 1.0, 1.0, 1.0]
+            let size = (16.0 * scale).min(bounds.h * 0.4).max(1.0);
+            let color = if matches!(item.action, UiAction::Unavailable(_)) {
+                style::MUTED
             } else {
-                [0.75, 0.75, 0.75, 1.0]
+                style::TEXT
             };
+            if matches!(item.action, UiAction::Frontend(FrontendCommand::Edit(_))) {
+                canvas.draw_solid_rect(
+                    bounds.x + pad,
+                    bounds.y + bounds.h - 4.0 * scale,
+                    (bounds.w - pad * 2.0).max(0.0),
+                    scale,
+                    style::MUTED,
+                );
+            }
             if let UiAction::SetMasterVolume(volume) = &item.action {
                 let track = slider_bounds(bounds, &item.label, screen);
                 let center_y = bounds.y + bounds.h * 0.5;
-                canvas.shadowed_text(
+                style::text(
+                    canvas,
                     &item.label,
-                    [bounds.x + pad, center_y - label[1] * 0.5],
-                    pixel,
+                    [bounds.x + pad, center_y],
+                    size,
                     color,
+                    false,
+                    Some((track.x - bounds.x - pad * 2.0).max(1.0)),
                 );
                 let bar = Bounds {
                     x: track.x,
@@ -685,53 +726,62 @@ impl Menu {
                     w: track.w,
                     h: 4.0 * screen.scale,
                 };
-                canvas.rects.push(bar.rect([0.3, 0.3, 0.35, 1.0]));
+                bar.draw(canvas, [0.3, 0.34, 0.4, 1.0]);
                 if *volume > 0.0 {
-                    canvas.rects.push(
-                        Bounds {
-                            w: bar.w * volume,
-                            ..bar
-                        }
-                        .rect([1.0, 0.8, 0.2, 1.0]),
-                    );
-                }
-                canvas.rects.push(
                     Bounds {
-                        x: bar.x + bar.w * volume - 4.0 * screen.scale,
-                        y: center_y - 6.0 * screen.scale,
-                        w: 8.0 * screen.scale,
-                        h: 12.0 * screen.scale,
+                        w: bar.w * volume,
+                        ..bar
                     }
-                    .rect([1.0, 1.0, 1.0, 1.0]),
-                );
-                canvas.shadowed_text(
-                    &format!("{}%", (volume * 100.0).round() as u32),
-                    [track.x + track.w + pad * 2.0, center_y - label[1] * 0.5],
-                    pixel,
+                    .draw(canvas, style::ACCENT);
+                }
+                Bounds {
+                    x: bar.x + bar.w * volume - 4.0 * scale,
+                    y: center_y - 6.0 * scale,
+                    w: 8.0 * scale,
+                    h: 12.0 * scale,
+                }
+                .draw(canvas, style::TEXT);
+                style::text(
+                    canvas,
+                    format!("{}%", (volume * 100.0).round() as u32),
+                    [track.x + track.w + pad, center_y],
+                    size,
                     color,
+                    false,
+                    None,
                 );
                 continue;
             }
-            canvas.shadowed_text(
-                &item.label,
-                [
-                    bounds.x + (bounds.w - label[0]) * 0.5,
-                    bounds.y + (bounds.h - label[1]) * 0.5,
-                ],
-                pixel,
+            let label = style::fit_label(&item.label, (bounds.w - pad * 2.0).max(1.0), size);
+            style::text(
+                canvas,
+                label,
+                [bounds.x + pad, bounds.y + bounds.h * 0.5],
+                size,
                 color,
+                false,
+                Some((bounds.w - pad * 2.0).max(1.0)),
             );
         }
-        if let Some([x, y]) = cursor {
-            let size = pixel * 3.0;
-            canvas.rects.push(Rect {
-                x,
-                y,
-                w: size,
-                h: size,
-                color: [1.0, 1.0, 1.0, 1.0],
-            });
+    }
+}
+
+fn adjusted_action(action: &UiAction, direction: i8) -> Option<UiAction> {
+    match action {
+        UiAction::Frontend(FrontendCommand::AdjustBots(_)) => {
+            Some(UiAction::Frontend(FrontendCommand::AdjustBots(direction)))
         }
+        UiAction::SetFov(value) => {
+            let next =
+                (*value + f32::from(direction) * 5.0).clamp(value.min(2.0), value.max(178.0));
+            (next != *value).then_some(UiAction::SetFov(next))
+        }
+        UiAction::SetSensitivity(value) => {
+            let next =
+                (*value + f32::from(direction) * 0.5).max(value.min(crate::input::MIN_SENSITIVITY));
+            (next != *value).then_some(UiAction::SetSensitivity(next))
+        }
+        _ => None,
     }
 }
 
@@ -804,9 +854,10 @@ mod tests {
                 "JOIN",
                 "SPECTATE",
                 "OPTIONS",
-                "SOUND SETTINGS",
-                "HUD SETTINGS",
-                "LEGACY LAYOUT",
+                "SETTINGS",
+                "CHAT - NOT IMPLEMENTED",
+                "VOTES - NOT IMPLEMENTED",
+                "DISCONNECT",
                 "QUIT"
             ]
         );
@@ -895,7 +946,12 @@ mod tests {
         let mut menu = open_menu();
         assert_eq!(menu.key(MenuKey::Up), None);
         assert_eq!(menu.selected(), 4);
-        assert_eq!(menu.key(MenuKey::Activate), Some(UiAction::Quit));
+        assert_eq!(
+            menu.key(MenuKey::Activate),
+            Some(UiAction::Frontend(FrontendCommand::Open(
+                FrontendPage::Quit
+            )))
+        );
         menu.key(MenuKey::Down);
         assert_eq!(menu.selected(), 0);
         assert_eq!(menu.key(MenuKey::Activate), Some(UiAction::ResumeGame));
@@ -938,10 +994,15 @@ mod tests {
     #[test]
     fn layout_scales_with_dpi() {
         let menu = open_menu();
-        let (a, _) = menu.layout(&SCREEN);
+        let large = Screen {
+            width: 1400.0,
+            height: 900.0,
+            ..SCREEN
+        };
+        let (a, _) = menu.layout(&large);
         let (b, _) = menu.layout(&Screen {
             scale: 2.0,
-            ..SCREEN
+            ..large
         });
         assert!((b.w - a.w * 2.0).abs() < 0.01);
     }
@@ -951,10 +1012,15 @@ mod tests {
         let menu = open_menu();
         let mut canvas = Canvas::default();
         menu.draw(&SCREEN, Some([10.0, 10.0]), &mut canvas);
-        assert!(canvas.rects.len() > 4);
-        for r in &canvas.rects {
-            assert!(r.x >= 0.0 && r.y >= 0.0);
-            assert!(r.x + r.w <= SCREEN.width + 0.01 && r.y + r.h <= SCREEN.height + 0.01);
+        assert!(canvas.commands.len() > 4);
+        for command in &canvas.commands {
+            if let qf_render::canvas::HudDrawCmd::Pic(rect) = command {
+                assert!(rect.x >= 0.0 && rect.y >= 0.0);
+                assert!(
+                    rect.x + rect.w <= SCREEN.width + 0.01
+                        && rect.y + rect.h <= SCREEN.height + 0.01
+                );
+            }
         }
     }
 
@@ -1043,17 +1109,20 @@ mod tests {
             let point = [track.x + track.w * 0.5, track.y + track.h * 0.5];
             let color_at = |canvas: &Canvas| {
                 canvas
-                    .rects
+                    .commands
                     .iter()
                     .rev()
-                    .find(|rect| {
-                        point[0] >= rect.x
+                    .find_map(|command| {
+                        let qf_render::canvas::HudDrawCmd::Pic(rect) = command else {
+                            return None;
+                        };
+                        (point[0] >= rect.x
                             && point[0] < rect.x + rect.w
                             && point[1] >= rect.y
-                            && point[1] < rect.y + rect.h
+                            && point[1] < rect.y + rect.h)
+                            .then_some(rect.color)
                     })
                     .unwrap()
-                    .color
             };
             let mut muted_canvas = Canvas::default();
             let mut full_canvas = Canvas::default();
@@ -1061,5 +1130,57 @@ mod tests {
             full.draw(&screen, None, &mut full_canvas);
             assert_ne!(color_at(&muted_canvas), color_at(&full_canvas));
         }
+    }
+
+    #[test]
+    fn disabled_items_do_not_activate_and_selection_scrolls_into_view() {
+        let mut menu = Menu::new(
+            "TEST",
+            (0..20)
+                .map(|index| MenuItem {
+                    label: format!("ITEM {index}"),
+                    action: if index == 19 {
+                        UiAction::Unavailable("not implemented".into())
+                    } else {
+                        UiAction::ResumeGame
+                    },
+                })
+                .collect(),
+        );
+        menu.open();
+        menu.set_selected(19);
+        let screen = Screen {
+            width: 320.0,
+            height: 180.0,
+            scale: 1.0,
+        };
+        let (panel, rows) = menu.layout(&screen);
+        assert!(panel.contains([rows[19].x, rows[19].y]));
+        assert_eq!(menu.key(MenuKey::Activate), None);
+        assert_eq!(
+            menu.click(&screen, [rows[19].x + 1.0, rows[19].y + 1.0]),
+            None
+        );
+    }
+
+    #[test]
+    fn existing_low_fov_and_sensitivity_do_not_jump_up_on_decrease() {
+        let mut menu = Menu::new(
+            "SETTINGS",
+            vec![
+                MenuItem {
+                    label: "FOV".into(),
+                    action: UiAction::SetFov(1.5),
+                },
+                MenuItem {
+                    label: "SENSITIVITY".into(),
+                    action: UiAction::SetSensitivity(0.1),
+                },
+            ],
+        );
+        menu.open();
+        assert_eq!(menu.key(MenuKey::Left), None);
+        menu.set_selected(1);
+        assert_eq!(menu.key(MenuKey::Left), None);
     }
 }

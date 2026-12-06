@@ -2,7 +2,7 @@
 
 ## Authority and launch
 
-Bomb and Defuse runs as a `qf-server` gametype over `qf-sim`; the client is a networked presentation/input endpoint. A local `qf-client <MAP>` still starts a separate server process and then connects through QFNP v4. The default dedicated server mode is Bomb. Its script-defined map filter is `mode_tag=bomb`, team-based, no map pickups, and a five-player team limit.
+Bomb and Defuse runs as a `qf-server` gametype over `qf-sim`; the client is a networked presentation/input endpoint. A local `qf-client <MAP>` still starts a separate server process and then connects through QFNP v5. The default dedicated server mode is Bomb. Its script-defined map filter is `mode_tag=bomb`, team-based, no map pickups, and a five-player team limit.
 
 The server-side rule and option source is [`qf-server/scripts/gametypes/bomb.rhai`](../qf-server/scripts/gametypes/bomb.rhai). The client receives the gametype HUD and events from the active session; it does not own round timers or objective state.
 
@@ -28,7 +28,7 @@ Dynamic model snapshots and player metadata can render the visible carrier with 
 
 ## Current Rust UX and controls
 
-The Rust build does not reproduce the base client's full QML pages. It supports the connection status screens, active lobby/pause/team actions, server-defined options, HUD runtime/editor, and active world/HUD presentation. `M` opens the team/lobby surface and `L` opens the options/loadout surface in the current window shell; Escape routes through the menu or cancels an unactivated connection.
+The Rust build does not reproduce the base client's full QML pages. It supports the main menu and local/direct-connect flows, connection status screens, active lobby/pause/team actions, server-defined options, scripted HUDs and active world/HUD presentation. `M` opens the team/lobby surface and `L` opens the options/loadout surface; Escape routes through the menu or cancels an unactivated connection.
 
 The local client can request bots with `--bots N` or `--enemy` (one bot). A custom server bot uses `qf-server --bot-script`; the client process does not load bot scripts.
 
@@ -38,7 +38,7 @@ The local client can request bots with `--bots N` or `--enemy` (one bot). A cust
 
 **Not claimed:**
 
-- A complete base-client post-match scoreboard/menu, server browser or local-game wizard.
+- A complete base-client post-match scoreboard/menu, server browser or full legacy local-game rules wizard.
 - A custom script's exact map spawn filter on the client. `ServerData` does not carry the arbitrary filter; custom maps use a candidate-only client projection and the visibility baseline/deltas. This projection never spawns simulation entities.
 - Authoritative custom-gametype ambient speaker/loop state. QFNP carries sound events, but the current server metadata omits custom filter/ambient initialization; the client leaves custom speaker initialization empty rather than fabricating it.
 - A working live map-change transition after `Active`. Renderer scene replacement is generation-aware, but the client network phase does not yet demonstrate a new active generation.

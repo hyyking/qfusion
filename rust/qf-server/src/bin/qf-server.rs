@@ -1,9 +1,8 @@
 use std::{
     collections::HashSet,
     fs,
-    hint::spin_loop,
     io::{self, Write},
-    net::{SocketAddr, UdpSocket},
+    net::SocketAddr,
     num::NonZeroU32,
     path::{Path, PathBuf},
     sync::Arc,
@@ -17,17 +16,13 @@ use qf_content::{
     sha256::{Sha256, format_hex, sha256_bytes},
     vfs::{MountedPak, Vfs},
 };
-use qf_protocol::{GametypeWire, MonoTime, S2CReliable, ServerFlags, SlotId, SpawnCount};
+use qf_protocol::{GametypeWire, S2CReliable, ServerFlags, SlotId, SpawnCount};
 use qf_server::{
-    ServerConfig, ServerMatch,
+    KnockbackScales, ServerConfig, ServerMatch,
     bot::{PRACTICE_BOT_SCRIPT, RhaiBotHost},
     gametype::{BOMB_SCRIPT, FREEPLAY_SCRIPT, RhaiGametypeHost},
     http_content::{ContentIndex, HttpContentServer},
-    net::{
-        ActiveSessions, NetConfig, PacingAction, ServerCore, UDP_DISCONNECT_DRAIN_GRACE,
-        UDP_OUTBOUND_DRAIN_BUDGET, UDP_OUTBOUND_RETRY_DELAY, UDP_RECEIVE_DRAIN_BUDGET, UdpServer,
-        server_pacing_action,
-    },
+    net::{ActiveSessions, NetConfig, ServerCore, UdpServer},
 };
 use tracing_subscriber::{EnvFilter, prelude::*};
 
@@ -74,6 +69,12 @@ struct Args {
     cheats: bool,
     #[arg(long)]
     instagib: bool,
+    /// Legacy g_knockback_scale applied to all weapon impulses.
+    #[arg(long = "g-knockback-scale", default_value_t = KnockbackScales::default().global(), allow_negative_numbers = true)]
+    knockback_scale: f32,
+    /// Legacy g_self_knockback applied to eligible self-inflicted splash.
+    #[arg(long = "g-self-knockback", default_value_t = KnockbackScales::default().self_knockback(), allow_negative_numbers = true)]
+    self_knockback: f32,
     #[arg(long)]
     http_bind: Option<SocketAddr>,
     #[arg(long)]
@@ -102,6 +103,7 @@ fn main() {
 fn run() -> Result<(), String> {
     let args = Args::parse();
     validate_args(&args)?;
+    let knockback = knockback_scales(&args)?;
     let bot_count = args.bots.unwrap_or(if args.enemy { 1 } else { 0 });
     let max_clients = effective_max_clients(args.max_clients, bot_count)?;
     let _trace_guard = init_tracing(args.trace.as_deref())?;
@@ -205,7 +207,7 @@ fn run() -> Result<(), String> {
     getrandom::fill(&mut seed_bytes)
         .map_err(|error| format!("random seed unavailable: {error}"))?;
     let seed = u64::from_ne_bytes(seed_bytes);
-    let mut game = ServerMatch::from_bsp(
+    let mut game = ServerMatch::from_bsp_with_knockback(
         ServerConfig {
             seed,
             max_clients,
@@ -217,6 +219,7 @@ fn run() -> Result<(), String> {
         },
         bsp,
         gametype,
+        knockback,
     )
     .map_err(|error| format!("cannot initialize game: {error}"))?;
 
@@ -329,34 +332,19 @@ fn run() -> Result<(), String> {
     if let Some(listener) = builtin_http_listener {
         core.set_builtin_content_listener(listener);
     }
+    let mut server =
+        UdpServer::bind(args.bind, core).map_err(|error| format!("UDP bind failed: {error}"))?;
+    let udp_addr = server
+        .local_addr()
+        .map_err(|error| format!("cannot read UDP address: {error}"))?;
+    print_ready(udp_addr, spawn_count, &map_name, ready_http.as_deref())?;
+    let idle_timeout = Duration::from_millis(args.idle_timeout_ms);
     let result = if let Some(trace_ticks) = args.trace_ticks {
-        let socket =
-            UdpSocket::bind(args.bind).map_err(|error| format!("UDP bind failed: {error}"))?;
-        let udp_addr = socket
-            .local_addr()
-            .map_err(|error| format!("cannot read UDP address: {error}"))?;
-        print_ready(udp_addr, spawn_count, &map_name, ready_http.as_deref())?;
-        run_trace_limited(
-            socket,
-            core,
-            args.exit_on_disconnect,
-            Duration::from_millis(args.idle_timeout_ms),
-            trace_ticks,
-        )
+        server.run_trace_limited(args.exit_on_disconnect, idle_timeout, trace_ticks)
     } else {
-        let mut server = UdpServer::bind(args.bind, core)
-            .map_err(|error| format!("UDP bind failed: {error}"))?;
-        let udp_addr = server
-            .local_addr()
-            .map_err(|error| format!("cannot read UDP address: {error}"))?;
-        print_ready(udp_addr, spawn_count, &map_name, ready_http.as_deref())?;
-        server
-            .run(
-                args.exit_on_disconnect,
-                Duration::from_millis(args.idle_timeout_ms),
-            )
-            .map_err(|error| error.to_string())
-    };
+        server.run(args.exit_on_disconnect, idle_timeout)
+    }
+    .map_err(|error| error.to_string());
     if let Some(http) = http_server {
         let _ = http.shutdown();
     }
@@ -393,153 +381,6 @@ fn print_ready(
     io::stdout()
         .flush()
         .map_err(|error| format!("cannot flush READY line: {error}"))
-}
-
-fn run_trace_limited(
-    socket: UdpSocket,
-    mut core: ServerCore,
-    exit_on_disconnect: bool,
-    idle_timeout: Duration,
-    trace_ticks: u64,
-) -> Result<(), String> {
-    socket
-        .set_nonblocking(true)
-        .map_err(|error| format!("UDP nonblocking setup failed: {error}"))?;
-
-    let started = std::time::Instant::now();
-    core.tick(MonoTime::ZERO)
-        .map_err(|error| error.to_string())?;
-    let initial_tick = core.game().published_tick();
-    let mut buffer = [0_u8; qf_protocol::types::MAX_DATAGRAM];
-    let mut disconnect_drain_deadline = None;
-    let mut exit_drain_deadline = None;
-    let mut retry_deadline = None;
-    let mut pending_outbound = None;
-    loop {
-        let now = MonoTime(started.elapsed());
-        for _ in 0..UDP_RECEIVE_DRAIN_BUDGET {
-            match socket.recv_from(&mut buffer) {
-                Ok((length, addr)) => core
-                    .handle_datagram(now, addr, &buffer[..length])
-                    .map_err(|error| error.to_string())?,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionReset
-                    ) =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(format!("UDP receive failed: {error}")),
-            }
-        }
-
-        let now = MonoTime(started.elapsed());
-        core.tick(now).map_err(|error| error.to_string())?;
-
-        let retry_due = retry_deadline.is_none_or(|deadline: MonoTime| now.0 >= deadline.0);
-        let mut outbound_budget_exhausted = false;
-        if retry_due {
-            retry_deadline = None;
-            let mut sent = 0;
-            for _ in 0..UDP_OUTBOUND_DRAIN_BUDGET {
-                let transmit_now = MonoTime(started.elapsed());
-                if pending_outbound.is_none() {
-                    pending_outbound = core
-                        .poll_transmit(transmit_now)
-                        .map_err(|error| error.to_string())?;
-                }
-                let Some(outbound) = pending_outbound.as_ref() else {
-                    break;
-                };
-
-                match socket.send_to(outbound.datagram.as_slice(), outbound.addr) {
-                    Ok(_) => {
-                        pending_outbound = None;
-                        sent += 1;
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {
-                        pending_outbound = None;
-                        sent += 1;
-                    }
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                        ) =>
-                    {
-                        let retry_now = MonoTime(started.elapsed());
-                        retry_deadline = Some(MonoTime(
-                            retry_now.0.saturating_add(UDP_OUTBOUND_RETRY_DELAY),
-                        ));
-                        break;
-                    }
-                    Err(error) => return Err(format!("UDP send failed: {error}")),
-                }
-            }
-            outbound_budget_exhausted = sent == UDP_OUTBOUND_DRAIN_BUDGET;
-        }
-
-        let now = MonoTime(started.elapsed());
-        if exit_on_disconnect && core.ever_had_human() {
-            if core.human_count() == 0 {
-                let deadline = *disconnect_drain_deadline.get_or_insert_with(|| {
-                    MonoTime(now.0.saturating_add(UDP_DISCONNECT_DRAIN_GRACE))
-                });
-                if now.0 >= deadline.0 {
-                    return Ok(());
-                }
-            } else {
-                disconnect_drain_deadline = None;
-            }
-        }
-
-        let idle_exit = exit_on_disconnect && !core.ever_had_human() && now.0 >= idle_timeout;
-        let trace_exit =
-            u64::from(core.game().published_tick().wrapping_sub(initial_tick)) >= trace_ticks;
-        if idle_exit || trace_exit {
-            let outbound_work_remains =
-                pending_outbound.is_some() || retry_deadline.is_some() || outbound_budget_exhausted;
-            if !outbound_work_remains {
-                if trace_exit {
-                    tracing::info!(trace_ticks, "trace tick limit reached");
-                }
-                return Ok(());
-            }
-
-            let deadline = *exit_drain_deadline
-                .get_or_insert_with(|| MonoTime(now.0.saturating_add(UDP_DISCONNECT_DRAIN_GRACE)));
-            if now.0 >= deadline.0 {
-                if trace_exit {
-                    tracing::info!(trace_ticks, "trace tick limit reached");
-                }
-                return Ok(());
-            }
-        }
-
-        let pacing_now = MonoTime(started.elapsed());
-        let idle_deadline =
-            (exit_on_disconnect && !core.ever_had_human()).then_some(MonoTime(idle_timeout));
-        let pending_work_deadline = outbound_budget_exhausted.then_some(pacing_now);
-        match server_pacing_action(
-            pacing_now,
-            [
-                core.poll_timeout(),
-                disconnect_drain_deadline,
-                exit_drain_deadline,
-                retry_deadline,
-                idle_deadline,
-                pending_work_deadline,
-            ]
-            .into_iter()
-            .flatten(),
-        ) {
-            PacingAction::Sleep(duration) => std::thread::sleep(duration),
-            PacingAction::Yield => std::thread::yield_now(),
-            PacingAction::Spin => spin_loop(),
-        }
-    }
 }
 
 fn normalize_map_entry(entry: &str) -> String {
@@ -717,6 +558,10 @@ fn validate_args(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+fn knockback_scales(args: &Args) -> Result<KnockbackScales, String> {
+    KnockbackScales::new(args.knockback_scale, args.self_knockback).map_err(str::to_owned)
+}
+
 fn validate_pure_map(pure: bool, map_is_pk3: bool) -> Result<(), String> {
     if pure && !map_is_pk3 {
         return Err("--pure requires MAP to be a .pk3 archive; loose BSP maps cannot be served in pure mode".into());
@@ -849,6 +694,51 @@ fn init_tracing(trace_path: Option<&Path>) -> Result<Option<TraceGuard>, String>
 #[cfg(test)]
 mod binary_tests {
     use super::*;
+
+    #[test]
+    fn knockback_scale_flags_use_legacy_defaults_and_validate_values() {
+        let defaults = Args::try_parse_from(["qf-server", "map.bsp"]).unwrap();
+        assert_eq!(
+            knockback_scales(&defaults).unwrap(),
+            KnockbackScales::default()
+        );
+
+        let configured = Args::try_parse_from([
+            "qf-server",
+            "map.bsp",
+            "--g-knockback-scale",
+            "0.5",
+            "--g-self-knockback",
+            "2.0",
+        ])
+        .unwrap();
+        assert_eq!(
+            knockback_scales(&configured).unwrap(),
+            KnockbackScales::new(0.5, 2.0).unwrap()
+        );
+
+        let disabled = Args::try_parse_from([
+            "qf-server",
+            "map.bsp",
+            "--g-knockback-scale",
+            "-1",
+            "--g-self-knockback",
+            "-2",
+        ])
+        .unwrap();
+        assert_eq!(
+            knockback_scales(&disabled).unwrap(),
+            KnockbackScales::new(-1.0, -2.0).unwrap()
+        );
+
+        let invalid =
+            Args::try_parse_from(["qf-server", "map.bsp", "--g-knockback-scale=NaN"]).unwrap();
+        assert!(
+            knockback_scales(&invalid)
+                .unwrap_err()
+                .contains("g_knockback_scale")
+        );
+    }
 
     struct TestPk3(PathBuf);
 

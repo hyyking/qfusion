@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use qf_content::assets::{AssetManager, AssetReference, EntityModelReference};
 use qf_math::{Vec3, ViewAngles};
-use qf_protocol::driver::{SessionEndpoint, UnreliableBody};
+use qf_protocol::driver::{ReliableSnapshotAssembler, SessionEndpoint, UnreliableBody};
 use qf_protocol::messages::{
     C2SReliable, GametypeWire, HandshakeMsg, NetGameEvent, S2CReliable, SnapshotPacket,
 };
@@ -22,9 +22,7 @@ use qf_protocol::{
     ClientId, MAX_DATAGRAM, MonoTime, NetStats, PacketHeader, PacketKind, RejectReason,
     SessionToken, SlotId, SpawnCount, sequence_is_newer,
 };
-use qf_sim::combat::{
-    PlayerInput, Team, WeaponEvent, WeaponId, firing::advance_shooter_weapon,
-};
+use qf_sim::combat::{PlayerInput, Team, WeaponEvent, WeaponId, firing::advance_shooter_weapon};
 use qf_sim::entities::MoverWorld;
 use qf_sim::entities::{DynamicModelView, MapSpawnFilter, MoverPose};
 use qf_sim::movement::bsp_world::BspWorld;
@@ -414,7 +412,9 @@ struct EstablishedCore {
     disconnected: Option<String>,
     tick: u32,
     reliable: VecDeque<S2CReliable>,
-    snapshots: VecDeque<SnapshotPacket>,
+    snapshots: VecDeque<ReceivedSnapshot>,
+    snapshot_assembler: ReliableSnapshotAssembler,
+    pending_snapshot_ack: Option<(u32, SpawnCount, u32)>,
     outbound: VecDeque<qf_protocol::UserCmdBatch>,
     queued_cmd_seq: Option<u32>,
     recent_usercmds: VecDeque<qf_protocol::UserCmd>,
@@ -426,6 +426,11 @@ struct EstablishedCore {
     #[cfg(test)]
     force_usercmd_buffer_full: bool,
     full_snapshot_requested: bool,
+}
+
+struct ReceivedSnapshot {
+    packet: SnapshotPacket,
+    transfer_id: Option<u32>,
 }
 
 /// Connected but still awaiting the authoritative ServerData contract.
@@ -908,6 +913,8 @@ impl ClientConn<Connecting> {
                     tick: 0,
                     reliable: VecDeque::new(),
                     snapshots: VecDeque::new(),
+                    snapshot_assembler: ReliableSnapshotAssembler::new(),
+                    pending_snapshot_ack: None,
                     outbound: VecDeque::with_capacity(MAX_PENDING_USERCMD_BATCHES),
                     queued_cmd_seq: None,
                     recent_usercmds: VecDeque::with_capacity(4),
@@ -1360,22 +1367,21 @@ fn merge_usercmds(
 
 fn active_generation_error(active: &Active) -> Option<ConnectionError> {
     let expected = active.spec.spawn_count;
-    let received =
-        active
-            .core
-            .reliable
-            .iter()
-            .find_map(|message| match message {
-                S2CReliable::ServerData { spawn_count, .. } if *spawn_count != expected => {
-                    Some(*spawn_count)
-                }
-                _ => None,
+    let received = active
+        .core
+        .reliable
+        .iter()
+        .find_map(|message| match message {
+            S2CReliable::ServerData { spawn_count, .. } if *spawn_count != expected => {
+                Some(*spawn_count)
+            }
+            _ => None,
+        })
+        .or_else(|| {
+            active.core.snapshots.iter().find_map(|received| {
+                (received.packet.spawn_count != expected).then_some(received.packet.spawn_count)
             })
-            .or_else(|| {
-                active.core.snapshots.iter().find_map(|packet| {
-                    (packet.spawn_count != expected).then_some(packet.spawn_count)
-                })
-            })?;
+        })?;
     Some(ConnectionError::GenerationChanged { expected, received })
 }
 impl EstablishedCore {
@@ -1416,19 +1422,70 @@ impl EstablishedCore {
                 "reliable receive queue exceeded its bound".into(),
             ));
         }
-        self.reliable.extend(events.reliable);
+        for message in events.reliable {
+            match message {
+                S2CReliable::SnapshotPart(part) => {
+                    if let Some((id, snapshot)) = self.snapshot_assembler.push(part)? {
+                        self.queue_snapshot(snapshot, Some(id))?;
+                    }
+                }
+                message => self.reliable.push_back(message),
+            }
+        }
         if let Some(body) = events.unreliable {
             match body {
                 UnreliableBody::Snapshot(snapshot) => {
-                    if self.snapshots.len() >= 512 {
-                        return Err(ConnectionError::InvalidServerData(
-                            "snapshot receive queue exceeded its bound".into(),
-                        ));
-                    }
-                    self.snapshots.push_back(snapshot);
+                    self.queue_snapshot(snapshot, None)?;
                 }
                 UnreliableBody::SnapshotFragment(_) | UnreliableBody::UserCmdBatch(_) => {}
             }
+        }
+        Ok(())
+    }
+
+    fn queue_snapshot(
+        &mut self,
+        packet: SnapshotPacket,
+        transfer_id: Option<u32>,
+    ) -> Result<(), ConnectionError> {
+        if self.snapshots.len() >= 512 {
+            return Err(ConnectionError::InvalidServerData(
+                "snapshot receive queue exceeded its bound".into(),
+            ));
+        }
+        self.snapshots.push_back(ReceivedSnapshot {
+            packet,
+            transfer_id,
+        });
+        Ok(())
+    }
+
+    fn acknowledge_transfer(
+        &mut self,
+        transfer_id: u32,
+        packet: &SnapshotPacket,
+    ) -> Result<(), ConnectionError> {
+        if self.pending_snapshot_ack.is_some() {
+            return Err(ConnectionError::InvalidServerData(
+                "multiple snapshot acknowledgments are pending".into(),
+            ));
+        }
+        self.pending_snapshot_ack = Some((transfer_id, packet.spawn_count, packet.server_tick));
+        self.retry_snapshot_ack()
+    }
+
+    fn retry_snapshot_ack(&mut self) -> Result<(), ConnectionError> {
+        let Some((transfer_id, spawn_count, server_tick)) = self.pending_snapshot_ack else {
+            return Ok(());
+        };
+        match self.endpoint.queue_reliable(&C2SReliable::SnapshotApplied {
+            transfer_id,
+            spawn_count,
+            server_tick,
+        }) {
+            Ok(()) => self.pending_snapshot_ack = None,
+            Err(qf_protocol::ProtocolError::BufferFull) => {}
+            Err(error) => return Err(error.into()),
         }
         Ok(())
     }
@@ -1443,6 +1500,7 @@ impl EstablishedCore {
         }
         debug_assert_eq!(self.sim_hz, 125);
         self.last_now = now;
+        self.retry_snapshot_ack()?;
         self.pending_usercmd_handoff = false;
         self.pending_usercmd_count = 0;
         if let Some(body) = self.next_usercmd_body() {
@@ -1888,9 +1946,18 @@ fn advance_first_snapshot(
     {
         return Err(ConnectionError::Timeout);
     }
-    while let Some(packet) = state.core.snapshots.pop_front() {
+    while let Some(ReceivedSnapshot {
+        packet,
+        transfer_id,
+    }) = state.core.snapshots.pop_front()
+    {
         match state.history.apply(&packet) {
-            world::ApplySnapshot::Stale => {}
+            world::ApplySnapshot::Stale => {
+                if transfer_id.is_some() {
+                    state.core.full_snapshot_retry_pending = true;
+                    retry_full_snapshot_request(&mut state.core)?;
+                }
+            }
             world::ApplySnapshot::NeedFullSnapshot => {
                 if !state.core.full_snapshot_requested && !state.core.full_snapshot_retry_pending {
                     state.core.full_snapshot_retry_pending = true;
@@ -1900,6 +1967,10 @@ fn advance_first_snapshot(
                 retry_full_snapshot_request(&mut state.core)?;
             }
             world::ApplySnapshot::Applied(world) => {
+                if let Some(transfer_id) = transfer_id {
+                    state.history.pin_applied(packet.server_tick);
+                    state.core.acknowledge_transfer(transfer_id, &packet)?;
+                }
                 state.core.tick = world.server_tick;
                 state.interp.push(now, &world);
                 if packet.base_tick.is_none() {
@@ -2044,6 +2115,11 @@ fn process_active_reliable(active: &mut Active, now: MonoTime) -> Result<(), Con
                         },
                     );
                 }
+            }
+            S2CReliable::SnapshotPart(_) => {
+                return Err(ConnectionError::InvalidServerData(
+                    "unassembled snapshot part reached the application queue".into(),
+                ));
             }
         }
     }
@@ -2335,7 +2411,11 @@ fn project_loadout(
 }
 fn process_active_snapshots(active: &mut Active, now: MonoTime) -> Result<bool, ConnectionError> {
     let mut discontinuity = false;
-    while let Some(packet) = active.core.snapshots.pop_front() {
+    while let Some(ReceivedSnapshot {
+        packet,
+        transfer_id,
+    }) = active.core.snapshots.pop_front()
+    {
         if packet.spawn_count != active.spec.spawn_count {
             return Err(ConnectionError::GenerationChanged {
                 expected: active.spec.spawn_count,
@@ -2343,7 +2423,12 @@ fn process_active_snapshots(active: &mut Active, now: MonoTime) -> Result<bool, 
             });
         }
         match active.history.apply(&packet) {
-            world::ApplySnapshot::Stale => {}
+            world::ApplySnapshot::Stale => {
+                if transfer_id.is_some() {
+                    active.core.full_snapshot_retry_pending = true;
+                    retry_full_snapshot_request(&mut active.core)?;
+                }
+            }
             world::ApplySnapshot::NeedFullSnapshot => {
                 if !active.core.full_snapshot_requested && !active.core.full_snapshot_retry_pending
                 {
@@ -2354,6 +2439,10 @@ fn process_active_snapshots(active: &mut Active, now: MonoTime) -> Result<bool, 
                 retry_full_snapshot_request(&mut active.core)?;
             }
             world::ApplySnapshot::Applied(world) => {
+                if let Some(transfer_id) = transfer_id {
+                    active.history.pin_applied(packet.server_tick);
+                    active.core.acknowledge_transfer(transfer_id, &packet)?;
+                }
                 if world.local_player.team != Team::Spectator {
                     active.camera = SpectatorMode::FreeFly;
                 }
@@ -3248,10 +3337,7 @@ impl ClientConn<Active> {
                     .inventory
                     .as_ref()
                     .and_then(|inventory| inventory.selected()),
-                weapon_phase: local
-                    .inventory
-                    .as_ref()
-                    .map(|inventory| inventory.state()),
+                weapon_phase: local.inventory.as_ref().map(|inventory| inventory.state()),
                 crouch: local.pmove.maxs == qf_sim::movement::pmove::PLAYER_CROUCH_MAXS,
                 teleport_seq: local.teleport_seq,
                 yaw: local.pmove.view_angles[1],
@@ -4513,25 +4599,28 @@ mod tests {
         acked_cmd_seq: u32,
         local_player: qf_protocol::LocalPlayerSnap,
     ) {
-        active.state.core.snapshots.push_back(SnapshotPacket {
-            spawn_count: active.state.spec.spawn_count,
-            server_tick,
-            base_tick: None,
-            acked_cmd_seq,
-            local_player,
-            roster_upserts: Vec::new(),
-            roster_removed: Vec::new(),
-            movers: Vec::new(),
-            movers_removed: Vec::new(),
-            projectiles_upserted: Vec::new(),
-            projectiles_removed: Vec::new(),
-            entity_visibility: qf_protocol::messages::EntityVisibilityWire::FullBitset {
-                lump_count: 0,
-                bits: Vec::new(),
+        active.state.core.snapshots.push_back(ReceivedSnapshot {
+            packet: SnapshotPacket {
+                spawn_count: active.state.spec.spawn_count,
+                server_tick,
+                base_tick: None,
+                acked_cmd_seq,
+                local_player,
+                roster_upserts: Vec::new(),
+                roster_removed: Vec::new(),
+                movers: Vec::new(),
+                movers_removed: Vec::new(),
+                projectiles_upserted: Vec::new(),
+                projectiles_removed: Vec::new(),
+                entity_visibility: qf_protocol::messages::EntityVisibilityWire::FullBitset {
+                    lump_count: 0,
+                    bits: Vec::new(),
+                },
+                dynamic_models_upserted: Vec::new(),
+                dynamic_models_removed: Vec::new(),
+                gametype_hud: None,
             },
-            dynamic_models_upserted: Vec::new(),
-            dynamic_models_removed: Vec::new(),
-            gametype_hud: None,
+            transfer_id: None,
         });
     }
     #[test]
@@ -5309,6 +5398,8 @@ mod tests {
             tick: 0,
             reliable: VecDeque::new(),
             snapshots: VecDeque::new(),
+            snapshot_assembler: ReliableSnapshotAssembler::new(),
+            pending_snapshot_ack: None,
             outbound: VecDeque::with_capacity(MAX_PENDING_USERCMD_BATCHES),
             queued_cmd_seq: None,
             recent_usercmds: VecDeque::with_capacity(4),
@@ -5540,6 +5631,165 @@ mod tests {
         let mut bytes = [0_u8; MAX_DATAGRAM];
         let length = qf_protocol::encode_handshake_datagram(header, message, &mut bytes).unwrap();
         bytes[..length].to_vec()
+    }
+
+    #[test]
+    fn reliable_snapshots_ack_only_after_first_and_active_application() {
+        fn deliver(
+            sender: &mut SessionEndpoint<S2CReliable, C2SReliable>,
+            core: &mut EstablishedCore,
+            packet: &SnapshotPacket,
+            transfer_id: u32,
+        ) {
+            let mut bytes = vec![0; qf_protocol::MAX_SNAPSHOT_BYTES];
+            let length = qf_protocol::encode_snapshot(packet, &mut bytes).unwrap();
+            assert!(length > 4 * qf_protocol::MAX_FRAGMENT_DATA);
+            for (index, data) in bytes[..length]
+                .chunks(qf_protocol::MAX_SNAPSHOT_PART_BYTES)
+                .enumerate()
+            {
+                sender
+                    .queue_reliable(&S2CReliable::SnapshotPart(
+                        qf_protocol::ReliableSnapshotPart {
+                            transfer_id,
+                            spawn_count: packet.spawn_count,
+                            server_tick: packet.server_tick,
+                            total_len: u32::try_from(length).unwrap(),
+                            offset: u32::try_from(index * qf_protocol::MAX_SNAPSHOT_PART_BYTES)
+                                .unwrap(),
+                            data: data.to_vec(),
+                        },
+                    ))
+                    .unwrap();
+            }
+            let mut datagram = [0; MAX_DATAGRAM];
+            while let Some(length) = sender
+                .poll_transmit(MonoTime::ZERO, packet.server_tick, None, &mut datagram)
+                .unwrap()
+            {
+                core.receive_datagram(MonoTime::ZERO, &datagram[..length])
+                    .unwrap();
+            }
+        }
+
+        fn receive_client_messages(
+            core: &mut EstablishedCore,
+            server: &mut SessionEndpoint<S2CReliable, C2SReliable>,
+        ) -> Vec<C2SReliable> {
+            let mut datagram = [0; MAX_DATAGRAM];
+            let length = core
+                .poll_transmit(MonoTime::ZERO, &mut datagram)
+                .unwrap()
+                .unwrap();
+            core.confirm_transmit(true);
+            server
+                .handle_datagram(MonoTime::ZERO, &datagram[..length])
+                .unwrap()
+                .reliable
+        }
+
+        let mut fixture = snapshot_fixture();
+        let local = fixture.state.world.local_player.clone();
+        queue_full_snapshot(&mut fixture, 500, 0, local);
+        let mut packet = fixture.state.core.snapshots.pop_front().unwrap().packet;
+        packet.dynamic_models_upserted = (0..2)
+            .map(|id| qf_protocol::DynamicModelSnap {
+                id,
+                origin: Vec3::ZERO,
+                yaw_degrees: 0.0,
+                model_path: "x".repeat(2500),
+                skin: None,
+            })
+            .collect();
+        let Active {
+            core,
+            spec,
+            content,
+            history,
+            interp,
+            metrics,
+            options_values,
+            server_info,
+            prints,
+            effects,
+            camera,
+            ..
+        } = fixture.state;
+        let mut ready = ClientConn {
+            state: ReadyForFirstSnap {
+                core,
+                spec,
+                content,
+                history,
+                interp,
+                metrics,
+                options_values,
+                server_info,
+                prints,
+                effects,
+                camera,
+            },
+        };
+        let mut server = SessionEndpoint::<S2CReliable, C2SReliable>::new(
+            ready.state.core.token,
+            MonoTime::ZERO,
+        );
+        deliver(&mut server, &mut ready.state.core, &packet, 7);
+        assert!(
+            receive_client_messages(&mut ready.state.core, &mut server)
+                .iter()
+                .all(|message| !matches!(message, C2SReliable::SnapshotApplied { .. }))
+        );
+        let ClientPhase::Active(mut active) =
+            advance_first_snapshot(ready, MonoTime::ZERO).unwrap()
+        else {
+            panic!("a complete transferred baseline must activate the client");
+        };
+        assert_eq!(active.state.world.server_tick, 500);
+        assert_eq!(active.state.world.dynamic_models.len(), 2);
+        assert!(
+            receive_client_messages(&mut active.state.core, &mut server)
+                .iter()
+                .any(|message| matches!(
+                    message,
+                    C2SReliable::SnapshotApplied {
+                        transfer_id: 7,
+                        server_tick: 500,
+                        ..
+                    }
+                ))
+        );
+
+        packet.server_tick = 501;
+        deliver(&mut server, &mut active.state.core, &packet, 8);
+        process_active_snapshots(&mut active.state, MonoTime::ZERO).unwrap();
+        assert_eq!(active.state.world.server_tick, 501);
+        assert!(
+            receive_client_messages(&mut active.state.core, &mut server)
+                .iter()
+                .any(|message| matches!(
+                    message,
+                    C2SReliable::SnapshotApplied {
+                        transfer_id: 8,
+                        server_tick: 501,
+                        ..
+                    }
+                ))
+        );
+
+        packet.server_tick = 502;
+        packet.base_tick = Some(999);
+        packet.entity_visibility = qf_protocol::EntityVisibilityWire::Delta(Vec::new());
+        deliver(&mut server, &mut active.state.core, &packet, 9);
+        process_active_snapshots(&mut active.state, MonoTime::ZERO).unwrap();
+        assert_eq!(active.state.world.server_tick, 501);
+        let messages = receive_client_messages(&mut active.state.core, &mut server);
+        assert!(messages.contains(&C2SReliable::RequestFullSnapshot));
+        assert!(
+            messages
+                .iter()
+                .all(|message| !matches!(message, C2SReliable::SnapshotApplied { .. }))
+        );
     }
 
     #[test]
@@ -6270,8 +6520,7 @@ mod tests {
         assert!(output.events.animation_events.iter().any(|event| {
             event.actor == 2
                 && event.server_tick == 8
-                && event.kind
-                    == crate::player_animation_inputs::PlayerAnimationEventKind::Pain
+                && event.kind == crate::player_animation_inputs::PlayerAnimationEventKind::Pain
         }));
 
         let mut remote = SessionStepOutput::default();
@@ -6289,8 +6538,7 @@ mod tests {
         assert!(remote.events.animation_events.iter().any(|event| {
             event.actor == 3
                 && event.server_tick == 9
-                && event.kind
-                    == crate::player_animation_inputs::PlayerAnimationEventKind::Pain
+                && event.kind == crate::player_animation_inputs::PlayerAnimationEventKind::Pain
         }));
     }
 

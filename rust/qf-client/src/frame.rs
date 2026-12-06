@@ -65,12 +65,12 @@ impl App {
             .map_or(Duration::ZERO, |last| instant.duration_since(last));
         let mut now = self.protocol_time_at(instant);
 
-        if self.fatal_error.is_none()
+        if !self.frontend_visible
+            && self.fatal_error.is_none()
             && self.session.active().is_none()
             && let Err(error) = self.session.pump(now)
         {
-            self.fatal_error = Some(error.to_string());
-            self.shutdown_session();
+            self.fail_session(error.to_string());
         }
         if self.fatal_error.is_none() && self.session.active().is_some() {
             match self.attach_active_generation() {
@@ -83,13 +83,14 @@ impl App {
                 }
                 Ok(false) => {}
                 Err(error) => {
-                    self.fatal_error = Some(format!("failed to attach active map: {error}"));
-                    self.shutdown_session();
+                    self.fail_session(format!("failed to attach active map: {error}"));
                 }
             }
         }
 
-        if self.fatal_error.is_none() && self.session.active().is_some() {
+        if self.frontend_visible {
+            self.redraw_frontend();
+        } else if self.fatal_error.is_none() && self.session.active().is_some() {
             self.redraw_active(elapsed, now);
         } else {
             self.redraw_status();
@@ -127,6 +128,18 @@ impl App {
             .renderer
             .as_mut()
             .map(|renderer| renderer.render_status(&canvas, scale));
+        if let Some(outcome) = outcome {
+            self.observe_surface_outcome(outcome);
+        }
+    }
+
+    fn redraw_frontend(&mut self) {
+        let screen = self.screen();
+        let canvas = self.frontend_canvas(&screen);
+        let outcome = self
+            .renderer
+            .as_mut()
+            .map(|renderer| renderer.render_status(&canvas, screen.scale));
         if let Some(outcome) = outcome {
             self.observe_surface_outcome(outcome);
         }
@@ -173,8 +186,7 @@ impl App {
                 }) {
                 Ok(transaction) => transaction,
                 Err(error) => {
-                    self.fatal_error = Some(error.to_string());
-                    self.shutdown_session();
+                    self.fail_session(error.to_string());
                     return;
                 }
             };
@@ -276,12 +288,8 @@ impl App {
         }
         if let Some(animator) = &mut self.player_animator {
             let now_ms = protocol_elapsed.as_millis().min(u64::MAX as u128) as u64;
-            let poses = animator.update_snapshot(
-                now_ms,
-                &snapshot,
-                &step.events.animation_events,
-                map,
-            );
+            let poses =
+                animator.update_snapshot(now_ms, &snapshot, &step.events.animation_events, map);
             crate::world_props::apply_player_poses(&mut dynamic_props, &poses);
         }
         let screen = self.screen();
@@ -313,13 +321,30 @@ impl App {
             );
         }
         let empty_canvas = qf_render::canvas::Canvas::default();
+        let menu_notice = if self.ui.is_active() {
+            self.command_notice
+                .clone()
+                .or_else(|| self.font_warning.clone())
+        } else {
+            None
+        };
         let canvas = if let Some(hud) = &mut self.hud {
             hud.build_canvas(
                 &screen,
                 snapshot.is_spectating,
                 snapshot.bomb_hud.as_ref(),
                 self.ui.is_active(),
-                |screen, canvas| self.ui.draw(screen, canvas),
+                |screen, canvas| {
+                    self.ui.draw(screen, canvas);
+                    if let Some(notice) = &menu_notice {
+                        crate::ui::style::notice(
+                            screen,
+                            canvas,
+                            notice,
+                            notice.contains("FAILED") || notice.contains("NOT SAVED"),
+                        );
+                    }
+                },
             )
         } else {
             &empty_canvas

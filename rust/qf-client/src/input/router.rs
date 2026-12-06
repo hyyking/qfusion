@@ -1,8 +1,8 @@
 //! Winit event translation from UI/game context into input state and commands.
 //!
 //! Keyboard routing differs by [`crate::command::InputContext`]: menu context allows only named
-//! global shortcuts, game context adds weapon/keybind and look controls, and editor/console
-//! contexts do not route gameplay character keys here.  Pointer and mouse-wheel functions update
+//! global shortcuts, game context adds weapon/keybind and look controls, and the console
+//! contexts do not route gameplay character keys here. Pointer and mouse-wheel functions update
 //! [`crate::input::state::InputState`] but do not perform window grabbing themselves.
 //!
 //! # Example
@@ -68,19 +68,6 @@ pub enum MenuNavKey {
     Back,
 }
 
-/// Logical legacy HUD editor navigation key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EditorNavKey {
-    /// Select the next HUD element.
-    Next,
-    /// Select the previous HUD element.
-    Previous,
-    /// Save the working layout.
-    Save,
-    /// Cancel and restore the original layout.
-    Cancel,
-}
-
 #[allow(clippy::too_many_arguments)]
 /// Route one keyboard event into held state and queued client commands.
 ///
@@ -91,7 +78,7 @@ pub enum EditorNavKey {
 /// weapon digits/wheel-independent weapon keys, and configurable character commands.
 /// Repeated and released key events do not create one-shot commands.
 ///
-/// `HudEditor` and `Console` contexts receive no routes from this function.
+/// The `Console` context receives no routes from this function.
 pub fn route_keyboard_input(
     state: &mut InputState,
     keybinds: &Keybinds,
@@ -107,7 +94,12 @@ pub fn route_keyboard_input(
             state.update_physical_key(code, element_state);
         } else if matches!(
             code,
-            KeyCode::ShiftLeft | KeyCode::ShiftRight | KeyCode::AltLeft | KeyCode::AltRight
+            KeyCode::ShiftLeft
+                | KeyCode::ShiftRight
+                | KeyCode::AltLeft
+                | KeyCode::AltRight
+                | KeyCode::ControlLeft
+                | KeyCode::ControlRight
         ) {
             if element_state == ElementState::Pressed {
                 state.pressed_keys.insert(code);
@@ -266,25 +258,12 @@ pub fn menu_key_for(logical: &Key, shift: bool, alt: bool) -> Option<MenuNavKey>
     match logical {
         Key::Named(NamedKey::ArrowUp) => Some(MenuNavKey::Up),
         Key::Named(NamedKey::ArrowDown) => Some(MenuNavKey::Down),
+        Key::Named(NamedKey::Tab) if shift => Some(MenuNavKey::Up),
+        Key::Named(NamedKey::Tab) => Some(MenuNavKey::Down),
         Key::Named(NamedKey::ArrowLeft) => Some(MenuNavKey::Left),
         Key::Named(NamedKey::ArrowRight) => Some(MenuNavKey::Right),
         Key::Named(NamedKey::Enter) if !alt => Some(MenuNavKey::Activate),
         Key::Named(NamedKey::Escape) if !shift => Some(MenuNavKey::Back),
-        _ => None,
-    }
-}
-
-/// Translate a HUD editor logical key into an editor navigation/edit operation.
-///
-/// Tab with Shift selects the previous element; Tab normally selects the next.  Enter saves
-/// and Escape cancels.  Other character editing keys are handled by the app-command adapter,
-/// not this function.
-pub fn editor_key_for(logical: &Key, shift: bool) -> Option<EditorNavKey> {
-    match logical {
-        Key::Named(NamedKey::Tab) if shift => Some(EditorNavKey::Previous),
-        Key::Named(NamedKey::Tab) => Some(EditorNavKey::Next),
-        Key::Named(NamedKey::Enter) => Some(EditorNavKey::Save),
-        Key::Named(NamedKey::Escape) => Some(EditorNavKey::Cancel),
         _ => None,
     }
 }
@@ -445,7 +424,7 @@ mod tests {
     }
 
     #[test]
-    fn volume_slider_horizontal_arrow_keys_route_to_menu() {
+    fn menu_routes_horizontal_arrows_and_tab_navigation() {
         assert_eq!(
             menu_key_for(&Key::Named(NamedKey::ArrowLeft), false, false),
             Some(MenuNavKey::Left)
@@ -453,6 +432,14 @@ mod tests {
         assert_eq!(
             menu_key_for(&Key::Named(NamedKey::ArrowRight), false, false),
             Some(MenuNavKey::Right)
+        );
+        assert_eq!(
+            menu_key_for(&Key::Named(NamedKey::Tab), false, false),
+            Some(MenuNavKey::Down)
+        );
+        assert_eq!(
+            menu_key_for(&Key::Named(NamedKey::Tab), true, false),
+            Some(MenuNavKey::Up)
         );
     }
 

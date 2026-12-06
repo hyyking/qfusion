@@ -6,9 +6,9 @@
 
 ## Two-stage renderer lifecycle
 
-The client opens a single surface and status-capable overlay before the network handshake is complete. While connecting, downloading, validating/loading the map or waiting for the first snapshot, it draws a status/error panel. After verified content and an authoritative baseline make the session Active, it attaches the BSP scene, HUD and audio to the existing renderer/surface. The initial scene visibility is applied before its first draw. Resize and scene attachment do not require a second surface.
+The client opens a single surface and overlay for the disconnected menu or before the network handshake is complete. While connecting, downloading, validating/loading the map or waiting for the first snapshot, it draws a staged status/error panel. After verified content and an authoritative baseline make the session Active, it attaches the BSP scene, HUD and audio to the existing renderer/surface. The initial scene visibility is applied before its first draw. Resize, disconnect and scene attachment do not require a second surface.
 
-Connection statuses include the endpoint, current PK3 download progress, map load, waiting for snapshot and visible errors. Escape cancels before activation; Enter/Escape exits an error screen. Closing the window and bounded trace exit shut down the network session and local child.
+Connection statuses include the endpoint, current PK3 download progress, map load, waiting for snapshot and visible errors. Escape cancels before activation; Enter/Escape dismisses an error to the main menu. Disconnect resets map-bound state for another session. Closing the window and bounded trace exit shut down the network session and local child.
 
 ## World projection
 
@@ -24,9 +24,9 @@ For custom gametypes, the server sends `GametypeWire::Custom` but does not send 
 
 ## HUD, menus and audio
 
-`HudController` builds the same Canvas for windowed and screenshot output. Server-provided gametype HUD data and option schema feed presentation; gametype option actions become network commands and their values remain server-authoritative. Sound and HUD settings are local. See [menu inventory](./menu-ui-inventory.md).
+`HudController` builds the same Canvas for windowed and screenshot output. Server-provided gametype HUD data and option schema feed presentation; gametype option actions become network commands and their values remain server-authoritative. Sound and HUD settings are local. Menu typography uses the installed Adem font or a visibly reported system-font fallback; it is independent of the session's content. See the [menu inventory](./menu-ui-inventory.md) and [style guide](./ui-style-guide.md).
 
-The engine audio backend is implemented, and QFNP v4 carries typed sound events. The active client also initializes map-bound audio from verified content. However, custom gametype speaker/ambient initialization is not present in the server metadata; the client deliberately leaves those custom initial lists empty. Full authoritative custom ambient/loop behavior is therefore not claimed.
+The engine audio backend is implemented, and QFNP v5 carries typed sound events. The active client also initializes map-bound audio from verified content. However, custom gametype speaker/ambient initialization is not present in the server metadata; the client deliberately leaves those custom initial lists empty. Full authoritative custom ambient/loop behavior is therefore not claimed.
 
 ## Screenshots
 

@@ -97,6 +97,13 @@ impl MapEntities {
         self.world.resource_mut::<components::SimRng>().seed = seed;
     }
 
+    /// Sets the server-authoritative global and self knockback multipliers.
+    pub fn set_knockback_scales(&mut self, scales: crate::combat::KnockbackScales) {
+        self.world
+            .resource_mut::<components::CombatPolicy>()
+            .knockback = scales;
+    }
+
     /// Deterministic generator for `(current tick, purpose)`; independent of any
     /// other consumer's draws.
     pub fn rng_stream(&self, purpose: u32) -> crate::rng::Rng {

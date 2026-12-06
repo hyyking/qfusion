@@ -193,9 +193,9 @@ impl SimLog {
 
     /// Applies this log to `sim`, stopping at the first replay failure.
     ///
-    /// `sim` should be a fresh simulation of the same map and seed as the one that produced
-    /// this log. The supplied collision world and brush-model provider must also describe the
-    /// same geometry. Setup operations are replayed as written, and after each
+    /// `sim` should be a fresh simulation of the same map, seed, and knockback settings as
+    /// the one that produced this log. The supplied collision world and brush-model provider
+    /// must also describe the same geometry. Setup operations are replayed as written, and after each
     /// [`crate::sim::LogOp::Tick`] this function runs one fixed tick and compares the resulting
     /// [`crate::sim::Sim::state_hash`] with the recorded hash.
     ///
@@ -471,7 +471,7 @@ impl Sim {
     }
 
     /// Starts logging every input and the state hash after every tick. The log is
-    /// replayable on a fresh `Sim` of the same map and seed
+    /// replayable on a fresh `Sim` of the same map, seed, and knockback settings
     /// (see [`crate::sim::SimLog::replay`]).
     /// Replacing an active log discards the previously accumulated operations.
     pub fn start_log(&mut self) {

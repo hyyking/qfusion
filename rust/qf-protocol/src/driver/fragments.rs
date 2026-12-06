@@ -161,7 +161,7 @@ pub fn encode_snapshot_or_fragments(
     if !packet_ack_valid && (header.ack != 0 || header.ack_bits != 0) {
         return Err(ProtocolError::InvalidField("snapshot_datagram.ack"));
     }
-    let mut serialized = vec![0_u8; crate::types::MAX_RELIABLE_MESSAGE];
+    let mut serialized = vec![0_u8; crate::types::MAX_SNAPSHOT_BYTES];
     let len = encode_snapshot(snapshot, &mut serialized)?;
     serialized.truncate(len);
     let count = if len <= 1161 {

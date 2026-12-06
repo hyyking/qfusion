@@ -10,7 +10,7 @@ use crate::codec::{WireReader, WireWriter};
 use crate::sim_codec;
 use crate::types::{
     MAX_RELIABLE_EVENT_BATCH_BYTES, MAX_RELIABLE_EVENTS_PER_TICK, MAX_RELIABLE_MESSAGE,
-    ProtocolError, ReliableClass, SlotId, SpawnCount,
+    MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_PART_BYTES, ProtocolError, ReliableClass, SlotId, SpawnCount,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -261,13 +261,55 @@ fn validate_applied_damage(value: f32) -> Result<(), ProtocolError> {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum C2SReliable {
-    Begin { spawn_count: SpawnCount },
-    UpdateUserInfo { changed: Vec<(String, String)> },
+    Begin {
+        spawn_count: SpawnCount,
+    },
+    UpdateUserInfo {
+        changed: Vec<(String, String)>,
+    },
     JoinTeam(TeamChoiceWire),
     ToggleReady,
-    SetOption { command: String, args: String },
-    GameCommand { name: String, args: String },
+    SetOption {
+        command: String,
+        args: String,
+    },
+    GameCommand {
+        name: String,
+        args: String,
+    },
     RequestFullSnapshot,
+    SnapshotApplied {
+        transfer_id: u32,
+        spawn_count: SpawnCount,
+        server_tick: u32,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReliableSnapshotPart {
+    pub transfer_id: u32,
+    pub spawn_count: SpawnCount,
+    pub server_tick: u32,
+    pub total_len: u32,
+    pub offset: u32,
+    pub data: Vec<u8>,
+}
+
+impl ReliableSnapshotPart {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
+        let total = usize::try_from(self.total_len).map_err(|_| invalid("snapshot_part.total"))?;
+        let offset = usize::try_from(self.offset).map_err(|_| invalid("snapshot_part.offset"))?;
+        if total == 0 || total > MAX_SNAPSHOT_BYTES {
+            return Err(invalid("snapshot_part.total"));
+        }
+        if offset >= total || offset % MAX_SNAPSHOT_PART_BYTES != 0 {
+            return Err(invalid("snapshot_part.offset"));
+        }
+        if self.data.len() != (total - offset).min(MAX_SNAPSHOT_PART_BYTES) {
+            return Err(invalid("snapshot_part.length"));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -300,6 +342,7 @@ pub enum S2CReliable {
         server_tick: u32,
         events: Vec<NetGameEvent>,
     },
+    SnapshotPart(ReliableSnapshotPart),
 }
 
 fn invalid(field: &'static str) -> ProtocolError {
@@ -773,6 +816,16 @@ fn write_c2s_inner(w: &mut WireWriter<'_>, msg: &C2SReliable) -> Result<(), Prot
             w.write_str(args)
         }
         C2SReliable::RequestFullSnapshot => w.write_u8(6),
+        C2SReliable::SnapshotApplied {
+            transfer_id,
+            spawn_count,
+            server_tick,
+        } => {
+            w.write_u8(7)?;
+            w.write_u32(*transfer_id)?;
+            w.write_u32(spawn_count.get())?;
+            w.write_u32(*server_tick)
+        }
     }
 }
 
@@ -798,6 +851,13 @@ fn read_c2s_inner(r: &mut WireReader<'_>) -> Result<C2SReliable, ProtocolError> 
             args: r.read_str()?.to_owned(),
         }),
         6 => Ok(C2SReliable::RequestFullSnapshot),
+        7 => Ok(C2SReliable::SnapshotApplied {
+            transfer_id: r.read_u32()?,
+            spawn_count: SpawnCount(
+                NonZeroU32::new(r.read_u32()?).ok_or_else(|| invalid("spawn_count"))?,
+            ),
+            server_tick: r.read_u32()?,
+        }),
         _ => Err(invalid("c2s_tag")),
     }
 }
@@ -869,6 +929,19 @@ fn write_s2c_inner(w: &mut WireWriter<'_>, msg: &S2CReliable) -> Result<(), Prot
                 write_net_event(w, event)?;
             }
             Ok(())
+        }
+        S2CReliable::SnapshotPart(part) => {
+            part.validate()?;
+            w.write_u8(5)?;
+            w.write_u32(part.transfer_id)?;
+            w.write_u32(part.spawn_count.get())?;
+            w.write_u32(part.server_tick)?;
+            w.write_u32(part.total_len)?;
+            w.write_u32(part.offset)?;
+            w.write_u16(
+                u16::try_from(part.data.len()).map_err(|_| invalid("snapshot_part.length"))?,
+            )?;
+            w.write_bytes(&part.data)
         }
     }
 }
@@ -943,6 +1016,28 @@ fn read_s2c_inner(r: &mut WireReader<'_>) -> Result<S2CReliable, ProtocolError> 
                 server_tick,
                 events,
             })
+        }
+        5 => {
+            let transfer_id = r.read_u32()?;
+            let spawn_count =
+                SpawnCount(NonZeroU32::new(r.read_u32()?).ok_or_else(|| invalid("spawn_count"))?);
+            let server_tick = r.read_u32()?;
+            let total_len = r.read_u32()?;
+            let offset = r.read_u32()?;
+            let length = usize::from(r.read_u16()?);
+            if length > MAX_SNAPSHOT_PART_BYTES {
+                return Err(invalid("snapshot_part.length"));
+            }
+            let part = ReliableSnapshotPart {
+                transfer_id,
+                spawn_count,
+                server_tick,
+                total_len,
+                offset,
+                data: r.read_bytes(length)?.to_vec(),
+            };
+            part.validate()?;
+            Ok(S2CReliable::SnapshotPart(part))
         }
         _ => Err(invalid("s2c_tag")),
     }
@@ -1071,6 +1166,14 @@ mod tests {
             5,
         );
         check_c2s(C2SReliable::RequestFullSnapshot, 6);
+        check_c2s(
+            C2SReliable::SnapshotApplied {
+                transfer_id: 7,
+                spawn_count: spawn(),
+                server_tick: 42,
+            },
+            7,
+        );
     }
 
     #[test]
@@ -1169,6 +1272,17 @@ mod tests {
                 events,
             },
             4,
+        );
+        check_s2c(
+            S2CReliable::SnapshotPart(ReliableSnapshotPart {
+                transfer_id: 7,
+                spawn_count: spawn(),
+                server_tick: 42,
+                total_len: 3,
+                offset: 0,
+                data: vec![1, 2, 3],
+            }),
+            5,
         );
     }
 

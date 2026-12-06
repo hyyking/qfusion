@@ -12,7 +12,7 @@ use crate::combat::firing::{PlayerInput, Projectile, WeaponEvent};
 use crate::combat::weapons::WeaponId;
 
 use super::components::{Alive, Damageable, Health, Hitbox, Knockback, Slot, WeaponReaction};
-use super::players::TeamC;
+use super::players::{LastTick, TeamC};
 
 pub(super) use fire::step_weapon_state_and_fire;
 pub(super) use projectiles::{apply_knockback, step_projectiles};
@@ -85,6 +85,7 @@ pub(super) type TargetQueryData = (
     &'static TeamC,
     Option<&'static mut Knockback>,
     &'static mut WeaponReaction,
+    Option<&'static LastTick>,
 );
 pub(super) type TargetQueryFilter = With<Slot>;
 pub(super) type ShotQueryData = (Entity, &'static mut Shot);

@@ -8,6 +8,9 @@ use std::{
     time::Duration,
 };
 
+#[cfg(feature = "profile")]
+use std::{net::UdpSocket, path::PathBuf, time::SystemTime};
+
 use qf_protocol::{GametypeWire, OptionKind, S2CReliable, ServerFlags};
 use support::{ChildGuard, MapFixture, ReadyLine, parse_ready, probe_server_data};
 
@@ -148,6 +151,60 @@ fn assert_server_data(
         "ServerData omitted the Bomb carrier option: {options_schema:?}"
     );
     assert_eq!(carrier.unwrap().kind, OptionKind::Toggle);
+}
+
+#[cfg(feature = "profile")]
+#[test]
+fn trace_runtime_rejects_oversized_datagrams_and_exits_at_the_tick_limit() {
+    struct TraceFile(PathBuf);
+    impl Drop for TraceFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let unique = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "qf-server-trace-{}-{unique}.json",
+        std::process::id()
+    ));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    let trace = TraceFile(path);
+    let fixture = MapFixture::discover().unwrap_or_else(|reason| panic!("{reason}"));
+    let mut server = RunningServer::start(
+        &fixture,
+        &[
+            "--no-pure",
+            "--trace",
+            trace.0.to_str().unwrap(),
+            "--trace-ticks",
+            "1000",
+        ],
+    );
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket
+        .send_to(
+            &[0_u8; qf_protocol::types::MAX_DATAGRAM + 1],
+            server.ready.address,
+        )
+        .unwrap();
+    probe_server_data(
+        server.ready.address,
+        server.ready.spawn_count,
+        "carrier",
+        "off",
+        Duration::from_secs(8),
+    )
+    .expect("server remains responsive after an oversized datagram");
+    server.assert_exit(Duration::from_secs(15), 0);
+    assert!(std::fs::metadata(&trace.0).unwrap().len() > 0);
 }
 
 #[test]

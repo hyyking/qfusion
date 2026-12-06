@@ -44,7 +44,7 @@ pub enum PacingAction {
 
 /// Choose pacing from the earliest monotonic deadline without sleeping across its timer guard.
 ///
-/// Both the production UDP loop and trace-limited loop use this policy. All deadlines must share
+/// Both regular and trace-limited runs use this policy. All deadlines must share
 /// the same monotonic origin as `now`. When the remaining time
 /// is below the platform's sleep quantum, callers must continue bounded receive, tick, and send
 /// work before yielding or spinning; this avoids coarse Windows sleeps delaying an 8 ms tick.
@@ -152,6 +152,17 @@ impl UdpServer {
 
     pub fn run(&mut self, exit_on_disconnect: bool, idle_timeout: Duration) -> ServerResult<()> {
         self.inner.run(exit_on_disconnect, idle_timeout)
+    }
+
+    /// Run until the requested number of simulation ticks has elapsed.
+    pub fn run_trace_limited(
+        &mut self,
+        exit_on_disconnect: bool,
+        idle_timeout: Duration,
+        trace_ticks: u64,
+    ) -> ServerResult<()> {
+        self.inner
+            .run_trace_limited(exit_on_disconnect, idle_timeout, trace_ticks)
     }
 }
 

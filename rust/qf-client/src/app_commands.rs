@@ -1,43 +1,16 @@
-//! Application adapters for editor input and queued network-client commands.
+//! Application adapters for queued network-client commands.
 
 use winit::event_loop::ActiveEventLoop;
-use winit::keyboard::{Key, NamedKey};
-use winit::window::{CursorGrabMode, Fullscreen};
+use winit::window::{CursorGrabMode, Fullscreen, ImePurpose};
 
 use crate::app::App;
 use crate::audio::GameSound;
-use crate::command::{ClientCommand, LoadoutMenuId, TeamChoice};
+use crate::command::{
+    ClientCommand, FrontendCommand, FrontendField, FrontendPage, LoadoutMenuId, TeamChoice,
+};
 use crate::hud::Screen;
 use crate::session::{RecorderEvent, SessionSnapshot};
-use crate::ui::{EditorKey, EditorOutcome, LobbyMenuContext};
-
-/// Translate character and named keys while the legacy HUD editor owns input.
-pub(crate) fn hud_editor_key(logical: &Key, shift: bool) -> Option<EditorKey> {
-    match logical {
-        Key::Named(NamedKey::Tab) if shift => Some(EditorKey::Prev),
-        Key::Named(NamedKey::Tab) => Some(EditorKey::Next),
-        Key::Named(NamedKey::Enter) => Some(EditorKey::Save),
-        Key::Named(NamedKey::Escape) => Some(EditorKey::Cancel),
-        Key::Character(c) => match c.as_str() {
-            "e" | "E" => Some(EditorKey::Toggle),
-            "+" | "=" => Some(EditorKey::ScaleUp),
-            "-" | "_" => Some(EditorKey::ScaleDown),
-            "c" => Some(EditorKey::NextColor),
-            "C" => Some(EditorKey::PrevColor),
-            "r" => Some(EditorKey::Reset),
-            "R" => Some(EditorKey::ResetAll),
-            "x" | "X" => Some(EditorKey::Style),
-            "]" => Some(EditorKey::SizeUp),
-            "[" => Some(EditorKey::SizeDown),
-            "." => Some(EditorKey::ThicknessUp),
-            "," => Some(EditorKey::ThicknessDown),
-            "'" => Some(EditorKey::GapUp),
-            ";" => Some(EditorKey::GapDown),
-            _ => None,
-        },
-        _ => None,
-    }
-}
+use crate::ui::LobbyMenuContext;
 
 impl App {
     /// Current authoritative snapshot, when the network session is active.
@@ -240,7 +213,10 @@ impl App {
         if let Some(hud) = &mut self.hud {
             self.ui
                 .refresh_hud_settings(selected, &hud.layout, &hud.available_huds);
-            hud.save_layout();
+            if let Err(error) = hud.try_save_layout() {
+                tracing::error!(%error, "HUD settings not saved");
+                self.set_command_notice(format!("HUD SETTINGS NOT SAVED: {error}"));
+            }
         }
     }
 
@@ -291,34 +267,6 @@ impl App {
         } else {
             tracing::warn!("audio settings not saved: configuration directory unavailable");
             self.set_command_notice("SOUND SETTINGS NOT SAVED: NO CONFIGURATION DIRECTORY");
-        }
-    }
-
-    /// Apply or cancel a HUD editor outcome.
-    pub(crate) fn finish_editor(&mut self, outcome: EditorOutcome) {
-        match outcome {
-            EditorOutcome::None => {}
-            EditorOutcome::Changed => {
-                if let (Some(editor), Some(hud)) = (&self.ui.hud_editor, &mut self.hud) {
-                    hud.apply_layout(editor.layout());
-                }
-            }
-            EditorOutcome::Save(layout) => {
-                if let Some(hud) = &mut self.hud {
-                    hud.apply_layout(&layout);
-                    hud.save_layout();
-                }
-                self.ui.hud_editor = None;
-                self.set_mouse_grab(true);
-            }
-            EditorOutcome::Cancel => {
-                if let Some(editor) = self.ui.hud_editor.take()
-                    && let Some(hud) = &mut self.hud
-                {
-                    hud.apply_layout(editor.original());
-                }
-                self.set_mouse_grab(true);
-            }
         }
     }
 
@@ -374,6 +322,104 @@ impl App {
         option_values_match(option.kind, args, value)
     }
 
+    fn frontend_error(&mut self, error: impl Into<String>) {
+        self.frontend.error = Some(error.into());
+        self.rebuild_frontend(true);
+    }
+
+    fn settings_visible(&self) -> bool {
+        self.ui.menu.is_open()
+            && self.frontend.page == FrontendPage::Settings
+            && self.ui.menu.title() == "SETTINGS"
+    }
+
+    pub(crate) fn apply_frontend_command(&mut self, command: FrontendCommand) {
+        match command {
+            FrontendCommand::Open(page) => {
+                self.frontend.quit_from_game = page == FrontendPage::Quit && !self.frontend_visible;
+                if page == FrontendPage::Settings {
+                    self.frontend.settings_from_game = !self.frontend_visible;
+                }
+                self.lobby_menu_open = false;
+                self.team_menu_open = false;
+                self.last_lobby_context = None;
+                self.frontend.page = page;
+                self.frontend.error = None;
+                if page == FrontendPage::LocalMaps
+                    && self.frontend.catalog.is_none()
+                    && !self.frontend.catalog_pending()
+                {
+                    self.frontend.start_catalog();
+                }
+                self.rebuild_frontend(false);
+            }
+            FrontendCommand::Edit(field) => {
+                self.frontend.begin_edit(field);
+                if let Some(window) = &self.window {
+                    window.set_ime_purpose(if field == FrontendField::Password {
+                        ImePurpose::Password
+                    } else {
+                        ImePurpose::Normal
+                    });
+                    window.set_ime_allowed(true);
+                }
+                self.rebuild_frontend(true);
+            }
+            FrontendCommand::ChooseBomb | FrontendCommand::ChooseFreeplay => {
+                self.frontend.gametype = if matches!(command, FrontendCommand::ChooseBomb) {
+                    crate::session::GametypeKind::Bomb
+                } else {
+                    crate::session::GametypeKind::Freeplay
+                };
+                self.frontend.page = FrontendPage::LocalMaps;
+                self.frontend.start_catalog();
+                self.rebuild_frontend(false);
+            }
+            FrontendCommand::SelectMap(index) => {
+                let choice = self
+                    .frontend
+                    .catalog
+                    .as_ref()
+                    .and_then(|catalog| catalog.maps.get(index))
+                    .cloned();
+                if let Some(choice) = choice {
+                    self.frontend.selected_map = Some(choice);
+                    self.frontend.page = FrontendPage::LocalRules;
+                    self.frontend.error = None;
+                    self.rebuild_frontend(false);
+                } else {
+                    self.frontend_error("The selected map is no longer available");
+                }
+            }
+            FrontendCommand::RescanMaps => {
+                self.frontend.start_catalog();
+                self.start_font_lookup();
+                self.rebuild_frontend(false);
+            }
+            FrontendCommand::AdjustBots(delta) => {
+                self.frontend.bots =
+                    (i16::from(self.frontend.bots) + i16::from(delta)).clamp(0, 63) as u8;
+                self.rebuild_frontend(true);
+            }
+            FrontendCommand::ToggleDownloads => {
+                self.frontend.no_downloads = !self.frontend.no_downloads;
+                self.rebuild_frontend(true);
+            }
+            FrontendCommand::StartLocal => match self.frontend.local_options(&self.options) {
+                Ok(options) => self.begin_launch(options),
+                Err(error) => {
+                    self.frontend_error(error);
+                }
+            },
+            FrontendCommand::Connect => match self.frontend.remote_options(&self.options) {
+                Ok(options) => self.begin_launch(options),
+                Err(error) => {
+                    self.frontend_error(error);
+                }
+            },
+        }
+    }
+
     /// Drain and apply queued commands in FIFO order.
     pub(crate) fn process_commands(&mut self, event_loop: &ActiveEventLoop) {
         let commands = self.commands.drain().collect::<Vec<_>>();
@@ -401,13 +447,42 @@ impl App {
                     self.input.on_ui_transition(false);
                     self.set_mouse_grab(true);
                 }
-                ClientCommand::Quit => self.request_exit(event_loop),
+                ClientCommand::Quit => {
+                    self.request_exit(event_loop);
+                    break;
+                }
+                ClientCommand::Disconnect => {
+                    self.return_to_menu();
+                    break;
+                }
+                ClientCommand::Frontend(command) => {
+                    let was_frontend = self.frontend_visible;
+                    self.apply_frontend_command(command);
+                    if was_frontend && !self.frontend_visible {
+                        break;
+                    }
+                }
+                ClientCommand::Unavailable(reason) => self.set_command_notice(reason),
+                ClientCommand::BackToPause if self.settings_submenu => {
+                    self.save_audio_settings();
+                    self.settings_submenu = false;
+                    self.frontend.page = FrontendPage::Settings;
+                    self.rebuild_frontend(false);
+                }
+                ClientCommand::OpenPauseMenu | ClientCommand::BackToPause
+                    if self.frontend_visible =>
+                {
+                    self.save_audio_settings();
+                    self.frontend.page = FrontendPage::Settings;
+                    self.rebuild_frontend(false);
+                }
                 ClientCommand::OpenPauseMenu | ClientCommand::BackToPause => {
                     self.save_audio_settings();
                     self.open_in_game_menu();
                 }
                 ClientCommand::OpenHudSettings => {
                     if let Some(hud) = &self.hud {
+                        self.settings_submenu = self.settings_visible();
                         self.ui.open_hud_settings(&hud.layout, &hud.available_huds);
                         self.lobby_menu_open = false;
                         self.team_menu_open = false;
@@ -417,23 +492,15 @@ impl App {
                     }
                 }
                 ClientCommand::OpenSoundSettings => {
+                    self.settings_submenu = self.settings_visible();
                     self.ui
                         .open_sound_settings(self.audio_settings.master_volume);
+                    self.ui.menu.set_dim_background(!self.frontend_visible);
                     self.lobby_menu_open = false;
                     self.team_menu_open = false;
                     self.last_lobby_context = None;
                     self.input.on_ui_transition(true);
                     self.set_mouse_grab(false);
-                }
-                ClientCommand::OpenHudEditor => {
-                    if let Some(hud) = &self.hud {
-                        self.ui.start_hud_editor(&hud.layout);
-                        self.lobby_menu_open = false;
-                        self.team_menu_open = false;
-                        self.last_lobby_context = None;
-                        self.input.on_ui_transition(true);
-                        self.set_mouse_grab(false);
-                    }
                 }
                 ClientCommand::OpenTeamMenu => {
                     if let Some(snapshot) = self.current_snapshot() {
@@ -491,12 +558,36 @@ impl App {
                         hud.cycle_crosshair_color();
                     }
                 }
-                ClientCommand::ToggleFullscreen => self.toggle_fullscreen(),
+                ClientCommand::ToggleFullscreen => {
+                    self.toggle_fullscreen();
+                    if self.settings_visible() {
+                        self.rebuild_frontend(true);
+                    }
+                }
                 ClientCommand::AdjustSensitivity(value) => println!("sensitivity {value}"),
+                ClientCommand::SetSensitivity(value) => {
+                    if value.is_finite() && value > 0.0 {
+                        self.input.sensitivity = value;
+                        self.options.sensitivity = value;
+                        if self.settings_visible() {
+                            self.rebuild_frontend(true);
+                        }
+                    } else {
+                        self.set_command_notice("INVALID SENSITIVITY");
+                    }
+                }
                 ClientCommand::SetFov(value) => {
-                    self.input.fov = value;
-                    if let Some(renderer) = &mut self.renderer {
-                        renderer.set_fov_x(value);
+                    if value.is_finite() && value > 1.0 && value < 179.0 {
+                        self.input.fov = value;
+                        self.options.fov = value;
+                        if let Some(renderer) = &mut self.renderer {
+                            renderer.set_fov_x(value);
+                        }
+                        if self.settings_visible() {
+                            self.rebuild_frontend(true);
+                        }
+                    } else {
+                        self.set_command_notice("INVALID FIELD OF VIEW");
                     }
                 }
                 ClientCommand::SetMasterVolume(value) => self.set_master_volume(value),
@@ -645,11 +736,7 @@ fn toggle_value(value: &str) -> Option<bool> {
 mod tests {
     use super::*;
     use crate::config::audio::AudioSettings;
-    use crate::hud::layout::HudLayout;
-    use crate::input::InputState;
-    use crate::ui::{HudEditor, MenuKey};
-    use winit::event::ElementState;
-    use winit::keyboard::KeyCode;
+    use crate::ui::MenuKey;
 
     #[test]
     fn volume_slider_changes_persist_without_an_audio_device_and_flush_on_shutdown() {
@@ -744,15 +831,17 @@ mod tests {
     }
 
     #[test]
-    fn shift_tab_in_hud_editor_selects_previous_element() {
-        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
-        state.update_physical_key(KeyCode::ShiftLeft, ElementState::Pressed);
-        let key = hud_editor_key(&Key::Named(NamedKey::Tab), state.shift_held());
-        assert_eq!(key, Some(EditorKey::Prev));
-        let mut editor = HudEditor::new(&HudLayout::default());
-        assert_eq!(editor.key(key.unwrap()), EditorOutcome::None);
-        assert_eq!(editor.selected(), crate::hud::layout::CROSSHAIR);
-        state.update_physical_key(KeyCode::ShiftLeft, ElementState::Released);
-        assert!(!state.shift_held());
+    fn local_bot_control_respects_the_server_launch_limit() {
+        let crate::cli::CliAction::Run(options) = crate::cli::parse_args_from(Vec::new()).unwrap()
+        else {
+            panic!("expected run");
+        };
+        let mut app = App::new(&options, None);
+        app.frontend.bots = 63;
+        app.apply_frontend_command(FrontendCommand::AdjustBots(1));
+        assert_eq!(app.frontend.bots, 63);
+        app.frontend.bots = 0;
+        app.apply_frontend_command(FrontendCommand::AdjustBots(-1));
+        assert_eq!(app.frontend.bots, 0);
     }
 }

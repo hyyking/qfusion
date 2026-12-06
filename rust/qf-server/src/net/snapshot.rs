@@ -14,12 +14,11 @@ pub(crate) fn build_snapshot_with_replication(
     spawn_count: SpawnCount,
     acked_cmd_seq: u32,
     replication: ReplicationChanges,
+    allow_pinned_base: bool,
 ) -> ServerResult<SnapshotPacket> {
     if let Some(base) = base
-        && !matches!(
-            frame.server_tick.checked_sub(base.server_tick),
-            Some(1..=256)
-        )
+        && (!qf_protocol::sequence_is_newer(frame.server_tick, base.server_tick)
+            || (!allow_pinned_base && frame.server_tick.wrapping_sub(base.server_tick) > 256))
     {
         return Err(ServerError::new(
             "snapshot base is outside the publication window",

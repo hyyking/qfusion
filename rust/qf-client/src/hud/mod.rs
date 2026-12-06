@@ -370,14 +370,19 @@ impl HudController {
 
     /// Persists the current layout to the platform HUD configuration path.
     ///
-    /// File creation and serialization errors are logged; this method does not return or expose
-    /// an error to the caller. If no layout path is available, it leaves the layout unchanged.
+    /// Logs an error when the configuration path or file cannot be written.
     pub fn save_layout(&self) {
-        if let Some(path) = hud_layout_path() {
-            if let Err(error) = self.layout.save(&path) {
-                tracing::error!(path = %path.display(), %error, "HUD settings not saved");
-            }
+        if let Err(error) = self.try_save_layout() {
+            tracing::error!(%error, "HUD settings not saved");
         }
+    }
+
+    /// Returns an error when the configuration path or file cannot be written.
+    pub fn try_save_layout(&self) -> Result<(), String> {
+        let path = hud_layout_path().ok_or("no configuration directory")?;
+        self.layout
+            .save(&path)
+            .map_err(|error| format!("{}: {error}", path.display()))
     }
 
     /// Reloads the regular and spectator HUD programs and refreshes discovered preset names.

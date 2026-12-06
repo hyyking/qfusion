@@ -20,6 +20,7 @@ pub enum DisconnectReason {
     ServerShutdown,
     Timeout,
     ProtocolViolation,
+    SnapshotTooLarge,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -164,6 +165,7 @@ fn write_disconnect_reason(
         DisconnectReason::ServerShutdown => 2,
         DisconnectReason::Timeout => 3,
         DisconnectReason::ProtocolViolation => 4,
+        DisconnectReason::SnapshotTooLarge => 5,
     })
 }
 
@@ -174,6 +176,7 @@ fn read_disconnect_reason(r: &mut WireReader<'_>) -> Result<DisconnectReason, Pr
         2 => Ok(DisconnectReason::ServerShutdown),
         3 => Ok(DisconnectReason::Timeout),
         4 => Ok(DisconnectReason::ProtocolViolation),
+        5 => Ok(DisconnectReason::SnapshotTooLarge),
         _ => Err(invalid("disconnect_reason")),
     }
 }
@@ -506,6 +509,7 @@ mod tests {
             DisconnectReason::ServerShutdown,
             DisconnectReason::Timeout,
             DisconnectReason::ProtocolViolation,
+            DisconnectReason::SnapshotTooLarge,
         ]
         .into_iter()
         .enumerate()

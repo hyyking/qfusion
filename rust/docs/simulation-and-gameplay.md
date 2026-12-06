@@ -38,7 +38,10 @@ Server gameplay events include typed weapon, trigger, pickup, sound, explosion, 
 
 - `qf-server --instagib` gives players in built-in Bomb and Freeplay an instagun with unlimited ammunition and lethal weapon damage. Normal loadout options and map pickups are disabled.
 - Fall events and lava immersion cause authoritative damage; fall-damage exclusions such as jump pads and no-damage surfaces still apply.
-- Weapon hits apply knockback and stun timers as well as velocity, including the distinctions for self, teammate and soft-knockback hits.
+- Weapon hits apply knockback and stun timers as well as velocity, including the distinctions for self, teammate and soft-knockback hits. Splash knockback uses legacy capsule falloff, vertical push bias and default weapon-jump scaling; low projectile hits on grounded players push upward, spread weapons push along the aim direction, and electrobolt knockback falls off with distance.
+- Projectile splash damage and stun use legacy capsule falloff. Five visibility traces and a bounded wave-front allow splash to reach players around obstacles.
+- `qf-server --g-knockback-scale VALUE` and `--g-self-knockback VALUE` configure global and eligible self-splash knockback at startup (defaults `1.0` and `1.18`). Values must be finite; non-positive values suppress the corresponding push. Gametype scripts can read the values with `g.cvar`.
+- Shockwave projectiles apply their legacy-default corona damage, stun and knockback after the flight grace period, subject to range and world obstruction.
 - Bomb players joining during the pre-round can participate in that round, spawn locations avoid occupied player bounds, and a full team rejects join requests. If no safe spawn can be found, the player remains ghosted and the server emits `spawn_failed`.
 
 ## Known legacy behavior differences
@@ -46,6 +49,8 @@ Server gameplay events include typed weapon, trigger, pickup, sound, explosion, 
 The legacy C++ engine and its AngelScript gametypes are the behavioral reference, but the Rust server is not yet a complete port. The [Rust Bomb rules](../qf-server/scripts/gametypes/bomb.rhai) can be compared with the [legacy Bomb rules](../../source/server/game/progs/gametypes/bomb/main.as). In particular:
 
 - Weapon traces use current server hitboxes; legacy anti-lag traces against collision history.
+- Splash propagation covers players against world geometry and solid movers; legacy also considers damageable non-player entities and volatile projectiles. Rust intentionally fixes the legacy fallback's zero-mask bug so the wave can propagate around obstacles.
+- The knockback cvars are startup settings, not runtime console variables. The shockwave corona uses the legacy default `g_shockwave_fly_*` scales, which are not configurable.
 - Slime and drowning do not yet cause the legacy world-effect damage. Instagun wall impacts apply knockback, but the legacy `g_instajump` toggle is not exposed.
 - World-death kill-feed entries still use the existing gunblade fallback; the event does not encode falling or lava as a cause.
 - Bomb can start with only one team ready and does not abort when a team becomes empty. After a match reaches postmatch, the built-in script does not restart or rotate the map.

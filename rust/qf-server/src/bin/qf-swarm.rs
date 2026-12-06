@@ -11,9 +11,9 @@ use qf_math::ViewAngles;
 use qf_protocol::{
     C2SReliable, ClientHandshake, ClientId, DisconnectReason, DriverEvents, GametypeHudWire,
     HandshakeMsg, HandshakeStatus, InventoryWire, LocalPlayerSnap, MonoTime, PacketHeader,
-    PacketKind, PlayerRosterEntry, RejectReason, S2CReliable, SessionEndpoint, SessionToken,
-    SlotId, SnapshotPacket, SpawnCount, UnreliableBody, UserCmd, UserCmdBatch,
-    decode_handshake_datagram, encode_handshake_datagram, sequence_is_newer,
+    PacketKind, PlayerRosterEntry, RejectReason, ReliableSnapshotAssembler, S2CReliable,
+    SessionEndpoint, SessionToken, SlotId, SnapshotPacket, SpawnCount, UnreliableBody, UserCmd,
+    UserCmdBatch, decode_handshake_datagram, encode_handshake_datagram, sequence_is_newer,
 };
 use qf_sim::{
     combat::{PlayerInput, Projectile, Team},
@@ -186,6 +186,8 @@ struct EventState<'a> {
     toggle_sent: &'a mut bool,
     options_before_toggle: &'a mut usize,
     snapshots: &'a mut HashMap<u32, AppliedSnapshot>,
+    snapshot_assembler: &'a mut ReliableSnapshotAssembler,
+    pinned_tick: &'a mut Option<u32>,
     stats: &'a mut ClientStats,
 }
 
@@ -512,6 +514,8 @@ fn run_session(
     let mut next_cmd_seq = 0_u32;
     let mut client_tick = 0_u32;
     let mut snapshots = HashMap::<u32, AppliedSnapshot>::new();
+    let mut snapshot_assembler = ReliableSnapshotAssembler::new();
+    let mut pinned_tick = None;
     let mut stats = ClientStats::default();
     let mut active_since = None;
     let mut buffer = [0_u8; qf_protocol::types::MAX_DATAGRAM];
@@ -548,12 +552,14 @@ fn run_session(
                             toggle_sent: &mut toggle_sent,
                             options_before_toggle: &mut options_before_toggle,
                             snapshots: &mut snapshots,
+                            snapshot_assembler: &mut snapshot_assembler,
+                            pinned_tick: &mut pinned_tick,
                             stats: &mut stats,
                         },
                         &mut endpoint,
                         ready_gate.as_deref(),
                     )?;
-                    if server_spawn_count.is_some() && active_since.is_none() {
+                    if stats.full_snapshots > 0 && active_since.is_none() {
                         active_since = Some(Instant::now());
                     }
                 }
@@ -656,8 +662,11 @@ fn handle_events(
         toggle_sent,
         options_before_toggle,
         snapshots,
+        snapshot_assembler,
+        pinned_tick,
         stats,
     } = state;
+    let mut received = Vec::new();
     for message in events.reliable {
         match message {
             S2CReliable::ServerData {
@@ -722,18 +731,34 @@ fn handle_events(
             }
             S2CReliable::ServerPrint { .. } | S2CReliable::ServerInfoUpdate { .. } => {}
             S2CReliable::Events { .. } => {}
+            S2CReliable::SnapshotPart(part) => {
+                if *server_spawn_count != Some(part.spawn_count) {
+                    return Err("snapshot transfer spawn_count does not match ServerData".into());
+                }
+                if let Some((id, packet)) = snapshot_assembler
+                    .push(part)
+                    .map_err(|error| format!("invalid snapshot transfer: {error}"))?
+                {
+                    received.push((Some(id), packet));
+                }
+            }
         }
     }
     if let Some(UnreliableBody::Snapshot(packet)) = events.unreliable {
+        received.push((None, packet));
+    }
+    for (transfer_id, packet) in received {
         let is_full = packet.base_tick.is_none();
+        let spawn_count = packet.spawn_count;
+        let server_tick = packet.server_tick;
         if *server_spawn_count != Some(packet.spawn_count) {
             return Err("snapshot spawn_count does not match ServerData".into());
         }
-        let Some(applied) = apply_snapshot(packet, snapshots)? else {
+        let Some(applied) = apply_snapshot(packet, snapshots, pinned_tick)? else {
             endpoint
                 .queue_reliable(&C2SReliable::RequestFullSnapshot)
                 .map_err(|error| format!("cannot request a full snapshot: {error}"))?;
-            return Ok(());
+            continue;
         };
         if !applied.roster.contains_key(&welcome.slot) {
             return Err("reconstructed snapshot is missing the local player roster entry".into());
@@ -754,6 +779,16 @@ fn handle_events(
         if applied.spawn_count != *server_spawn_count {
             return Err("reconstructed snapshot changed spawn_count".into());
         }
+        if let Some(transfer_id) = transfer_id {
+            *pinned_tick = Some(server_tick);
+            endpoint
+                .queue_reliable(&C2SReliable::SnapshotApplied {
+                    transfer_id,
+                    spawn_count,
+                    server_tick,
+                })
+                .map_err(|error| format!("cannot acknowledge snapshot transfer: {error}"))?;
+        }
         // The base marker is checked before application; the stored tick is authoritative.
         if is_full {
             stats.full_snapshots = stats.full_snapshots.saturating_add(1);
@@ -768,8 +803,14 @@ fn handle_events(
 fn apply_snapshot(
     packet: SnapshotPacket,
     snapshots: &mut HashMap<u32, AppliedSnapshot>,
+    pinned_tick: &mut Option<u32>,
 ) -> Result<Option<AppliedSnapshot>, String> {
     let full = packet.base_tick.is_none();
+    let release_pin = pinned_tick.is_some_and(|pinned| {
+        full || packet
+            .base_tick
+            .is_some_and(|base| sequence_is_newer(base, pinned))
+    });
     let mut state = if let Some(base_tick) = packet.base_tick {
         let Some(base) = snapshots.get(&base_tick) else {
             return Ok(None);
@@ -859,9 +900,16 @@ fn apply_snapshot(
     if packet.gametype_hud.is_some() || full {
         state.gametype_hud = packet.gametype_hud;
     }
+    if release_pin {
+        *pinned_tick = None;
+    }
     snapshots.insert(state.server_tick, state.clone());
-    if snapshots.len() > 257
-        && let Some(oldest) = snapshots.keys().copied().min()
+    if snapshots.len() > 257 + usize::from(pinned_tick.is_some())
+        && let Some(oldest) = snapshots
+            .keys()
+            .copied()
+            .filter(|tick| Some(*tick) != *pinned_tick && *tick != state.server_tick)
+            .max_by_key(|tick| state.server_tick.wrapping_sub(*tick))
     {
         snapshots.remove(&oldest);
     }
@@ -954,8 +1002,11 @@ fn index_seed(welcome: Welcome) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReadyGate, parse_clients};
-    use std::{sync::Arc, thread};
+    use super::*;
+    use qf_math::Vec3;
+    use qf_protocol::{DynamicModelSnap, EntityVisibilityWire, ReliableSnapshotPart};
+    use qf_sim::movement::pmove::PmoveState;
+    use std::{num::NonZeroU32, sync::Arc, thread};
 
     #[test]
     fn client_count_parser_enforces_inclusive_range() {
@@ -977,5 +1028,134 @@ mod tests {
 
         first_thread.join().expect("first gate waiter panicked");
         second_thread.join().expect("second gate waiter panicked");
+    }
+
+    #[test]
+    fn swarm_applies_and_acknowledges_a_large_snapshot() {
+        let spawn_count = SpawnCount(NonZeroU32::new(1).unwrap());
+        let token = SessionToken(NonZeroU32::new(2).unwrap());
+        let slot = SlotId::new(0).unwrap();
+        let welcome = Welcome {
+            client_id: ClientId(NonZeroU32::new(3).unwrap()),
+            slot,
+            session_token: token,
+            sim_hz: 125,
+        };
+        let packet = SnapshotPacket {
+            spawn_count,
+            server_tick: 10,
+            base_tick: None,
+            acked_cmd_seq: 0,
+            local_player: LocalPlayerSnap {
+                pmove: PmoveState::new(Vec3::ZERO),
+                noclip: false,
+                alive: true,
+                team: Team::Alpha,
+                health: 100,
+                armor: 0,
+                can_shoot: true,
+                movement_locked: false,
+                is_ready: false,
+                can_ready: true,
+                teleport_seq: 0,
+                inventory: InventoryWire::Absent,
+            },
+            roster_upserts: vec![PlayerRosterEntry {
+                slot,
+                name: Some("swarm".into()),
+                is_bot: false,
+                team: Team::Alpha,
+                alive: true,
+                ready: false,
+                is_carrier: false,
+                teleport_seq: 0,
+                pose: None,
+            }],
+            roster_removed: Vec::new(),
+            movers: Vec::new(),
+            movers_removed: Vec::new(),
+            projectiles_upserted: Vec::new(),
+            projectiles_removed: Vec::new(),
+            entity_visibility: EntityVisibilityWire::FullBitset {
+                lump_count: 0,
+                bits: Vec::new(),
+            },
+            dynamic_models_upserted: (0..2)
+                .map(|id| DynamicModelSnap {
+                    id,
+                    origin: Vec3::ZERO,
+                    yaw_degrees: 0.0,
+                    model_path: "x".repeat(2500),
+                    skin: None,
+                })
+                .collect(),
+            dynamic_models_removed: Vec::new(),
+            gametype_hud: None,
+        };
+        let mut bytes = vec![0; qf_protocol::MAX_SNAPSHOT_BYTES];
+        let length = qf_protocol::encode_snapshot(&packet, &mut bytes).unwrap();
+        assert!(length > 4 * qf_protocol::MAX_FRAGMENT_DATA);
+        let mut endpoint = SessionEndpoint::<C2SReliable, S2CReliable>::new(token, MonoTime::ZERO);
+        let mut server = SessionEndpoint::<S2CReliable, C2SReliable>::new(token, MonoTime::ZERO);
+        let mut server_spawn_count = Some(spawn_count);
+        let mut begin_sent = true;
+        let mut toggle_sent = true;
+        let mut options_before_toggle = 0;
+        let mut snapshots = HashMap::new();
+        let mut assembler = ReliableSnapshotAssembler::new();
+        let mut pinned_tick = None;
+        let mut stats = ClientStats::default();
+        for (index, data) in bytes[..length]
+            .chunks(qf_protocol::MAX_SNAPSHOT_PART_BYTES)
+            .enumerate()
+        {
+            handle_events(
+                DriverEvents {
+                    reliable: vec![S2CReliable::SnapshotPart(ReliableSnapshotPart {
+                        transfer_id: 7,
+                        spawn_count,
+                        server_tick: 10,
+                        total_len: u32::try_from(length).unwrap(),
+                        offset: u32::try_from(index * qf_protocol::MAX_SNAPSHOT_PART_BYTES)
+                            .unwrap(),
+                        data: data.to_vec(),
+                    })],
+                    unreliable: None,
+                    timed_out: false,
+                },
+                welcome,
+                EventState {
+                    server_spawn_count: &mut server_spawn_count,
+                    begin_sent: &mut begin_sent,
+                    toggle_sent: &mut toggle_sent,
+                    options_before_toggle: &mut options_before_toggle,
+                    snapshots: &mut snapshots,
+                    snapshot_assembler: &mut assembler,
+                    pinned_tick: &mut pinned_tick,
+                    stats: &mut stats,
+                },
+                &mut endpoint,
+                None,
+            )
+            .unwrap();
+        }
+        assert_eq!(stats.full_snapshots, 1);
+        assert_eq!(pinned_tick, Some(10));
+        let mut datagram = [0; qf_protocol::MAX_DATAGRAM];
+        let length = endpoint
+            .poll_transmit(MonoTime::ZERO, 10, None, &mut datagram)
+            .unwrap()
+            .unwrap();
+        let events = server
+            .handle_datagram(MonoTime::ZERO, &datagram[..length])
+            .unwrap();
+        assert!(matches!(
+            events.reliable.as_slice(),
+            [C2SReliable::SnapshotApplied {
+                transfer_id: 7,
+                server_tick: 10,
+                ..
+            }]
+        ));
     }
 }

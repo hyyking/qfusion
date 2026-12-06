@@ -205,6 +205,7 @@ pub struct ClientRenderer {
     depth_view: wgpu::TextureView,
     start: Instant,
     fov_x: f32,
+    ui_font: Option<(Vec<u8>, Option<Vec<u8>>)>,
     #[cfg(feature = "profile")]
     gpu_profile: Option<GpuProfiler>,
 }
@@ -251,6 +252,7 @@ impl ClientRenderer {
             depth_view,
             start: Instant::now(),
             fov_x,
+            ui_font: None,
             #[cfg(feature = "profile")]
             gpu_profile,
         })
@@ -259,6 +261,41 @@ impl ClientRenderer {
     /// Returns the currently attached server generation, if any.
     pub fn generation(&self) -> Option<qf_protocol::SpawnCount> {
         self.generation
+    }
+
+    /// Install a menu font that survives replacement of the map-bound HUD pass.
+    pub fn set_ui_font(&mut self, bytes: Vec<u8>, bold: Option<Vec<u8>>) -> Result<(), String> {
+        self.overlay.hud.set_ui_font(bytes.clone(), bold.clone())?;
+        self.ui_font = Some((bytes, bold));
+        Ok(())
+    }
+
+    /// Remove all map-bound renderer state before a different session is launched.
+    pub fn detach_scene(&mut self, content: &Arc<AssetManager>) -> Result<(), String> {
+        self.scene = None;
+        self.generation = None;
+        self.replace_overlay_assets(content)
+    }
+
+    fn replace_overlay_assets(&mut self, content: &Arc<AssetManager>) -> Result<(), String> {
+        let mut hud = HudPass::new(
+            &self.context.device,
+            &self.context.queue,
+            self.config.format,
+            Arc::clone(content),
+        );
+        if let Some((font, bold)) = &self.ui_font {
+            hud.set_ui_font(font.clone(), bold.clone())?;
+        }
+        let mut models = HudModelPass::new(
+            &self.context.device,
+            self.config.format,
+            Arc::clone(content),
+        );
+        models.resize(&self.context.device, self.config.width, self.config.height);
+        self.overlay.hud = hud;
+        self.overlay.models = models;
+        Ok(())
     }
 
     /// Returns whether an active session needs a new world scene.
@@ -305,21 +342,7 @@ impl ClientRenderer {
         let ordered_visibility = initial_visibility_order(visibility);
         scene.set_entities_visible(&ordered_visibility);
 
-        // The outer overlay (and its registered extensions) stays in place. The
-        // built-in passes are rebuilt because their caches retain their old assets.
-        self.overlay.hud = HudPass::new(
-            &self.context.device,
-            &self.context.queue,
-            self.config.format,
-            Arc::clone(content),
-        );
-        let mut models = HudModelPass::new(
-            &self.context.device,
-            self.config.format,
-            Arc::clone(content),
-        );
-        models.resize(&self.context.device, self.config.width, self.config.height);
-        self.overlay.models = models;
+        self.replace_overlay_assets(content)?;
 
         self.scene = Some(scene);
         self.generation = Some(generation);

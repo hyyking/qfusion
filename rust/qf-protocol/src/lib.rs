@@ -1,10 +1,8 @@
 //! Deterministic, bounded, sans-I/O wire protocol for qfusion sessions.
 //!
-//! Version 4 uses explicit, stable one-byte discriminants and big-endian integers
-//! and IEEE-754 `f32` bit patterns. It adds attributed movement and trigger
-//! events, directed damage feedback, recipient-specific hit confirmation, and
-//! visual-only held-weapon/crouch fields in authorized roster poses. Version 4
-//! also carries an authorized remote pain marker with actor and origin only.
+//! Version 5 uses explicit, stable one-byte discriminants, big-endian integers,
+//! and IEEE-754 `f32` bit patterns. It retains the v4 gameplay and visual fields
+//! and adds bounded reliable multipart snapshot transfers.
 //! Encoders reject non-finite floats and invalid values rather than normalizing
 //! or silently clamping them. Decoders reject
 //! unknown tags, malformed lengths, invalid UTF-8, and trailing bytes.
@@ -12,8 +10,10 @@
 //! Datagrams are limited to 1,200 bytes including the 28-byte header (at most
 //! 1,172 payload bytes). Reliable messages are limited to 65,536 bytes; strings
 //! to 4,096 UTF-8 bytes; collections to 1,024 elements; player slots to 64; and
-//! user-command batches to one through four commands. Snapshot fragmentation is
-//! limited to four datagrams. Individual structures may impose stricter limits.
+//! user-command batches to one through four commands. Ordinary snapshot
+//! fragmentation is limited to four datagrams; larger snapshots use reliable
+//! parts and a 65,536-byte uncompressed snapshot limit. Individual structures
+//! may impose stricter limits.
 //! Lengths and counts are checked before slicing, arithmetic, or allocation.
 //! Session payload flag bits 0 and 1 mark packet/reliable ACK fields as valid;
 //! bit 2 (`SESSION_FLAG_FROM_SERVER`) identifies server-originated datagrams,
@@ -28,7 +28,7 @@
 //! transport, peer binding, and scheduling; protocol validation does not provide
 //! cryptographic authentication.
 
-//! ## QFNP v4 snapshot body and CMP1 encoding
+//! ## QFNP v5 snapshot body and CMP1 encoding
 //!
 //! Snapshot-body integers and `f32` bit patterns are big-endian. A `bool` is
 //! one byte (`0` or `1`); strings are a big-endian `u16` UTF-8 byte length
@@ -149,11 +149,17 @@
 //! controls. The decoder rejects truncated tokens, zero or out-of-range
 //! back-reference distances, and output beyond the bounded snapshot buffer.
 //!
-//! These rules are the QFNP v4 snapshot contract. v2 and v3 wire layouts are not
-//! compatible and are rejected before v4 payload decoding. The server recognizes
-//! structurally valid legacy v2/v3 Hellos through the stable handshake envelope
-//! and sends bounded, non-amplifying VersionMismatch responses; it does not decode
-//! legacy session payloads as v4.
+//! A large snapshot is sent as ordered `S2CReliable::SnapshotPart` messages:
+//! each has a transfer ID, spawn generation, server tick, total encoded length,
+//! offset, and up to 800 bytes. Offsets are 800-byte aligned and all nonfinal
+//! parts are full-sized. A client sends `C2SReliable::SnapshotApplied` with the
+//! transfer ID, generation, and tick only after applying the complete snapshot.
+//! The server retains that baseline until a newer one is acknowledged.
+//!
+//! These rules are the QFNP v5 snapshot contract. v2, v3 and v4 are rejected
+//! before v5 session decoding. The server recognizes structurally valid legacy
+//! Hellos through the stable handshake envelope and sends bounded,
+//! non-amplifying VersionMismatch responses.
 //!
 /// Session payload flag identifying datagrams sent from server to client.
 pub const SESSION_FLAG_FROM_SERVER: u8 = 0x04;

@@ -13,13 +13,13 @@ use qf_math::{Vec3, ViewAngles};
 use qf_protocol::driver::UnreliableBody;
 use qf_protocol::{
     C2SReliable, ClientHandshake, EntityVisibilityWire, GametypeHudWire, GametypeWire,
-    HandshakeMsg, MonoTime, PacketHeader, PacketKind, PlayerRosterEntry, S2CReliable, ServerFlags,
-    SessionEndpoint, SessionToken, SlotId, SnapshotPacket, SpawnCount, decode_handshake_datagram,
-    decode_snapshot, encode_handshake_datagram, encode_snapshot,
+    HandshakeMsg, MonoTime, PacketHeader, PacketKind, PlayerRosterEntry, ReliableSnapshotAssembler,
+    S2CReliable, ServerFlags, SessionEndpoint, SessionToken, SlotId, SnapshotPacket, SpawnCount,
+    decode_handshake_datagram, decode_snapshot, encode_handshake_datagram, encode_snapshot,
 };
 use qf_server::gametype::{BOMB_SCRIPT, RhaiGametypeHost};
 use qf_server::net::{ActiveSessions, NetConfig, ServerCore};
-use qf_server::{MatchInput, ServerConfig, ServerMatch};
+use qf_server::{MatchCommand, MatchInput, ServerConfig, ServerMatch};
 use qf_sim::combat::Team;
 use qf_sim::combat::{PlayerInput, Projectile};
 use qf_sim::entities::MoverPose;
@@ -348,6 +348,8 @@ struct SnapshotHarness {
     client: SessionEndpoint<C2SReliable, S2CReliable>,
     address: SocketAddr,
     spawn: SpawnCount,
+    local_slot: SlotId,
+    client_name: String,
     now_ms: u64,
     committed: BTreeMap<u32, CommittedWorld>,
     accepted: BTreeMap<u32, CommittedWorld>,
@@ -357,14 +359,32 @@ struct SnapshotHarness {
     missing_base_once: bool,
     forced_full_seen: bool,
     awaiting_forced_full: bool,
+    snapshot_assembler: ReliableSnapshotAssembler,
+    completed_transfers: usize,
+    defer_transfer_ack: bool,
+    pending_transfer_ack: Option<(u32, SpawnCount, u32)>,
 }
 
 impl SnapshotHarness {
     fn new() -> Self {
-        Self::with_script(BOMB_SCRIPT, common::SyntheticWorld::default())
+        Self::build(BOMB_SCRIPT, common::SyntheticWorld::default(), true, 18)
+    }
+
+    fn large_roster() -> Self {
+        Self::build(BOMB_SCRIPT, common::SyntheticWorld::default(), true, 63)
     }
 
     fn with_script(script: &str, world: common::SyntheticWorld) -> Self {
+        Self::build(script, world, false, 18)
+    }
+
+    fn build(
+        script: &str,
+        world: common::SyntheticWorld,
+        reserve_alpha: bool,
+        bot_count: u8,
+    ) -> Self {
+        let max_clients = if bot_count == 63 { 64 } else { 32 };
         let models = world_models(false);
         let entities = bomb_map(
             &[Vec3::new(0.0, 0.0, 24.0)],
@@ -376,7 +396,7 @@ impl SnapshotHarness {
         let mut game = ServerMatch::with_world(
             ServerConfig {
                 seed: 0xA4_08,
-                max_clients: 32,
+                max_clients,
                 flags: ServerFlags {
                     pure: false,
                     cheats: false,
@@ -391,10 +411,10 @@ impl SnapshotHarness {
         )
         .unwrap();
         // A wide roster makes the server's real initial snapshot fragment.
-        for index in 0..18_u8 {
+        for index in 0..bot_count {
             game.add_bot(
                 SlotId::new(index).unwrap(),
-                format!("bot-{index:02}-{}", "r".repeat(56)),
+                format!("bot-{index:02}-{}", "r".repeat(57)),
                 Box::new(
                     qf_server::bot::RhaiBotHost::compile("fn init_bot(b) { } fn tick_bot(b) { }")
                         .unwrap(),
@@ -403,6 +423,17 @@ impl SnapshotHarness {
             .unwrap();
         }
         game.tick(&[]).unwrap();
+        if reserve_alpha {
+            assert!(
+                game.command(MatchCommand {
+                    slot: SlotId::new(0).unwrap(),
+                    name: "join".into(),
+                    args: "spectator".into(),
+                })
+                .unwrap()
+            );
+            game.tick(&[]).unwrap();
+        }
         let spawn = SpawnCount(NonZeroU32::new(7).unwrap());
         let flags = ServerFlags {
             pure: false,
@@ -419,7 +450,7 @@ impl SnapshotHarness {
             content_manifest: Vec::new(),
             content_http_url: None,
             server_info: vec![("name".into(), "snapshot-test".into())],
-            max_clients: 32,
+            max_clients,
             local_slot: SlotId::new(0).unwrap(),
             options_schema: Vec::new(),
         };
@@ -443,6 +474,12 @@ impl SnapshotHarness {
             client: SessionEndpoint::new(SessionToken(NonZeroU32::new(1).unwrap()), MonoTime::ZERO),
             address,
             spawn,
+            local_slot: SlotId::new(bot_count).unwrap(),
+            client_name: if bot_count == 63 {
+                "c".repeat(64)
+            } else {
+                "snapshot-client".into()
+            },
             now_ms: 0,
             committed: BTreeMap::new(),
             accepted: BTreeMap::new(),
@@ -452,6 +489,10 @@ impl SnapshotHarness {
             missing_base_once: false,
             forced_full_seen: false,
             awaiting_forced_full: false,
+            snapshot_assembler: ReliableSnapshotAssembler::new(),
+            completed_transfers: 0,
+            defer_transfer_ack: false,
+            pending_transfer_ack: None,
         };
         result.connect();
         result
@@ -461,12 +502,12 @@ impl SnapshotHarness {
         let hello = HandshakeMsg::Hello {
             client_nonce: 0x5101,
             version: qf_protocol::types::PROTOCOL_VERSION,
-            name: "snapshot-client".into(),
+            name: self.client_name.clone(),
         };
         let connect_template = HandshakeMsg::Connect {
             client_nonce: 0x5101,
             server_challenge: 1,
-            user_info: vec![("name".into(), "snapshot-client".into())],
+            user_info: vec![("name".into(), self.client_name.clone())],
             password: None,
             initial_team: Some(Team::Alpha),
         };
@@ -528,7 +569,7 @@ impl SnapshotHarness {
 
     fn committed_now(&mut self) {
         let frame = self.core.game().frame(None).unwrap();
-        let slot = SlotId::new(18).unwrap();
+        let slot = self.local_slot;
         if frame.locals.iter().any(|(local, _)| *local == slot) {
             self.committed
                 .insert(frame.server_tick, CommittedWorld::from_frame(&frame, slot));
@@ -555,7 +596,11 @@ impl SnapshotHarness {
     }
 
     fn step(&mut self) {
-        self.now_ms += 8;
+        self.advance(8);
+    }
+
+    fn advance(&mut self, millis: u64) {
+        self.now_ms += millis;
         let now = self.now();
         self.core.tick(now).unwrap();
         self.committed_now();
@@ -589,7 +634,34 @@ impl SnapshotHarness {
 
         for bytes in outbound {
             let events = self.client.handle_datagram(now, &bytes).unwrap();
-            self.reliable.extend(events.reliable);
+            for message in events.reliable {
+                match message {
+                    S2CReliable::SnapshotPart(part) => {
+                        if let Some((transfer_id, packet)) =
+                            self.snapshot_assembler.push(part).unwrap()
+                        {
+                            let spawn_count = packet.spawn_count;
+                            let server_tick = packet.server_tick;
+                            if self.accept_packet(packet) {
+                                self.completed_transfers += 1;
+                                if self.defer_transfer_ack {
+                                    self.pending_transfer_ack =
+                                        Some((transfer_id, spawn_count, server_tick));
+                                } else {
+                                    self.client
+                                        .queue_reliable(&C2SReliable::SnapshotApplied {
+                                            transfer_id,
+                                            spawn_count,
+                                            server_tick,
+                                        })
+                                        .unwrap();
+                                }
+                            }
+                        }
+                    }
+                    message => self.reliable.push(message),
+                }
+            }
             if let Some(UnreliableBody::Snapshot(packet)) = events.unreliable {
                 self.accept_packet(packet);
             }
@@ -600,7 +672,7 @@ impl SnapshotHarness {
         self.flush_client(now);
     }
 
-    fn accept_packet(&mut self, packet: SnapshotPacket) {
+    fn accept_packet(&mut self, packet: SnapshotPacket) -> bool {
         if packet.base_tick.is_none() && self.awaiting_forced_full {
             self.forced_full_seen = true;
             self.awaiting_forced_full = false;
@@ -627,7 +699,7 @@ impl SnapshotHarness {
                         .unwrap();
                     self.awaiting_forced_full = true;
                     self.received.push(packet);
-                    return;
+                    return false;
                 };
                 base.clone()
             }
@@ -635,7 +707,7 @@ impl SnapshotHarness {
         if let Err(request) = next.apply(&packet) {
             self.client.queue_reliable(&request).unwrap();
             self.received.push(packet);
-            return;
+            return false;
         }
         let expected = self
             .committed
@@ -648,6 +720,7 @@ impl SnapshotHarness {
         );
         self.accepted.insert(packet.server_tick, next);
         self.received.push(packet);
+        true
     }
 }
 
@@ -1191,6 +1264,137 @@ fn dynamic_bomb_model_zero_publishes_dropped_planted_and_armed_origin_to_all_pla
     );
 }
 #[test]
+fn sixty_four_maximum_names_transfer_a_full_snapshot_and_resume_deltas() {
+    let mut harness = SnapshotHarness::large_roster();
+    for _ in 0..400 {
+        harness.step();
+        if harness.completed_transfers > 0
+            && harness
+                .received
+                .iter()
+                .any(|packet| packet.base_tick.is_some())
+        {
+            break;
+        }
+    }
+
+    let full = harness
+        .received
+        .iter()
+        .find(|packet| packet.base_tick.is_none())
+        .expect("the complete large baseline must be applied");
+    assert_eq!(full.roster_upserts.len(), 64);
+    assert!(
+        full.roster_upserts
+            .iter()
+            .all(|entry| entry.name.as_ref().is_some_and(|name| name.len() == 64))
+    );
+    let mut encoded = vec![0; qf_protocol::types::MAX_SNAPSHOT_BYTES];
+    let length = encode_snapshot(full, &mut encoded).unwrap();
+    assert!(length > 4 * qf_protocol::types::MAX_FRAGMENT_DATA);
+    assert!(harness.completed_transfers > 0);
+    assert!(
+        harness
+            .received
+            .iter()
+            .any(|packet| packet.base_tick.is_some()),
+        "the server must resume deltas after the application acknowledgment"
+    );
+}
+
+#[test]
+fn large_baseline_keeps_occluded_enemy_pose_redacted() {
+    let wall = common::SyntheticWorld::with_wall(
+        Vec3::new(490.0, -100.0, 0.0),
+        Vec3::new(510.0, 100.0, 128.0),
+    );
+    let mut harness = SnapshotHarness::build(BOMB_SCRIPT, wall, true, 63);
+    for _ in 0..100 {
+        harness.step();
+        if harness.completed_transfers > 0 {
+            break;
+        }
+    }
+    let full = harness
+        .received
+        .iter()
+        .find(|packet| packet.base_tick.is_none())
+        .expect("the client must apply the large baseline");
+    let enemy = full
+        .roster_upserts
+        .iter()
+        .find(|entry| entry.slot.as_u8() == 1)
+        .unwrap();
+    assert_eq!(enemy.team, Team::Beta);
+    assert!(enemy.alive);
+    assert!(enemy.pose.is_none());
+}
+
+#[test]
+fn large_baseline_waits_for_application_ack_and_catches_up_after_history_expires() {
+    let mut harness = SnapshotHarness::large_roster();
+    harness.defer_transfer_ack = true;
+    for _ in 0..100 {
+        harness.step();
+        if harness.pending_transfer_ack.is_some() {
+            break;
+        }
+    }
+    let (transfer_id, spawn_count, baseline_tick) = harness
+        .pending_transfer_ack
+        .expect("the client must assemble the large baseline");
+    harness
+        .client
+        .queue_reliable(&C2SReliable::SnapshotApplied {
+            transfer_id,
+            spawn_count,
+            server_tick: baseline_tick.wrapping_add(1),
+        })
+        .unwrap();
+    for _ in 0..270 {
+        harness.step();
+    }
+    for _ in 0..7 {
+        harness.advance(5_000);
+    }
+    assert!(harness.now_ms > 30_000);
+    assert_eq!(harness.core.human_count(), 1);
+    assert!(
+        harness
+            .received
+            .iter()
+            .all(|packet| packet.base_tick.is_none()),
+        "a wrong or missing application acknowledgment must not establish a delta base"
+    );
+
+    harness.defer_transfer_ack = false;
+    harness
+        .client
+        .queue_reliable(&C2SReliable::SnapshotApplied {
+            transfer_id,
+            spawn_count,
+            server_tick: baseline_tick,
+        })
+        .unwrap();
+    for _ in 0..100 {
+        harness.step();
+        if harness
+            .received
+            .iter()
+            .any(|packet| packet.base_tick == Some(baseline_tick))
+        {
+            break;
+        }
+    }
+    let delta = harness
+        .received
+        .iter()
+        .find(|packet| packet.base_tick == Some(baseline_tick))
+        .expect("the pinned baseline must support catch-up");
+    assert!(delta.server_tick.wrapping_sub(baseline_tick) > 256);
+}
+
+#[test]
 fn full_and_delta_snapshots_reconstruct_committed_frames_across_fragments_and_replay() {
     let mut harness = SnapshotHarness::new();
     for _ in 0..80 {
@@ -1283,6 +1487,11 @@ fn metadata_only_snapshots_preserve_hud_and_entity_state() {
         .accepted
         .get(&baseline_tick)
         .expect("the full baseline reconstructs its committed frame");
+    assert_eq!(
+        baseline.local.team,
+        Team::Alpha,
+        "the ready-command fixture must join a playing team"
+    );
     assert!(
         matches!(baseline.hud.as_ref(), Some(GametypeHudWire::Bomb(hud)) if !hud.ready),
         "ready must still be false in the acknowledged baseline"

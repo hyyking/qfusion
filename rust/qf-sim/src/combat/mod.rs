@@ -36,7 +36,9 @@ pub mod pickups;
 pub mod player;
 pub mod weapons;
 
-pub use firing::{CombatTarget, LASERGUN_TRACE_EXTENT, PlayerInput, Projectile, WeaponEvent};
+pub use firing::{
+    CombatTarget, KnockbackScales, LASERGUN_TRACE_EXTENT, PlayerInput, Projectile, WeaponEvent,
+};
 pub use inventory::{Inventory, WeaponState};
 pub use items::{ItemDef, ItemId, ItemKind};
 pub use pickups::{Pickup, PickupEvent, Pickups};

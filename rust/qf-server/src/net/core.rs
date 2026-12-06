@@ -1,16 +1,22 @@
+mod handshake;
+mod peer;
+mod snapshot_transfer;
+
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
+    sync::Arc,
     time::Duration,
 };
 
 use qf_protocol::{
     BoundedDatagram, C2SReliable, ChallengeCookie, ClientId, DisconnectReason, HandshakeMsg,
-    MAX_RELIABLE_EVENT_BATCH_BYTES, MAX_RELIABLE_EVENTS_PER_TICK, MonoTime, PacketHeader,
-    PacketKind, PrintKind, ProtocolError, RejectReason, ReliableAdmission, ReliableClass,
+    MAX_RELIABLE_EVENT_BATCH_BYTES, MAX_RELIABLE_EVENTS_PER_TICK, MAX_SNAPSHOT_BYTES,
+    MAX_SNAPSHOT_PART_BYTES, MonoTime, PacketHeader, PacketKind, PrintKind, ProtocolError,
+    RejectReason, ReliableAdmission, ReliableClass, ReliableMessageId, ReliableSnapshotPart,
     ReliableWire, S2CReliable, SessionEndpoint, SessionToken, SlotId, SpawnCount, UnreliableBody,
     UserCmd, UserCmdBatch, decode_handshake_datagram, decode_header, encode_handshake_datagram,
-    encode_snapshot_or_fragments, sequence_is_newer, split_events_for_reliable,
+    encode_snapshot, encode_snapshot_or_fragments, sequence_is_newer, split_events_for_reliable,
 };
 use qf_sim::combat::Team;
 
@@ -30,20 +36,25 @@ const MAX_DEFERRED_RELIABLE_MESSAGES: usize = 256;
 const MAX_DEFERRED_RELIABLE_BYTES: usize =
     MAX_DEFERRED_RELIABLE_MESSAGES * MAX_RELIABLE_EVENT_BATCH_BYTES;
 const MAX_SNAPSHOT_CANDIDATES: usize = 64;
+const MAX_SNAPSHOT_RELIABLE_MESSAGES: usize = 8;
 const MAX_DATAGRAM: usize = qf_protocol::types::MAX_DATAGRAM;
 type ServerEndpoint = SessionEndpoint<S2CReliable, C2SReliable>;
 const LEGACY_PROTOCOL_VERSION: u8 = 2;
 const LEGACY_PROTOCOL_V3: u8 = 3;
-const LEGACY_VERSION_MISMATCH_TEXT: &str = "Server requires QFNP v4";
+const LEGACY_PROTOCOL_V4: u8 = 4;
+const LEGACY_VERSION_MISMATCH_TEXT: &str = "Server requires QFNP v5";
 
-// Read only the stable legacy Hello envelope; never pass a v2/v3 body to the v4 decoder.
+// Read only the stable legacy Hello envelope; never decode an old session body as v5.
 fn legacy_hello_nonce(bytes: &[u8]) -> Option<u64> {
     let header_len = qf_protocol::types::HEADER_LEN;
     if bytes.len() < header_len + 12 || bytes.len() > MAX_DATAGRAM {
         return None;
     }
     if bytes.get(..4)? != &qf_protocol::types::PROTOCOL_MAGIC[..]
-        || !matches!(bytes[4], LEGACY_PROTOCOL_VERSION | LEGACY_PROTOCOL_V3)
+        || !matches!(
+            bytes[4],
+            LEGACY_PROTOCOL_VERSION | LEGACY_PROTOCOL_V3 | LEGACY_PROTOCOL_V4
+        )
         || bytes[5] != PacketKind::Handshake as u8
     {
         return None;
@@ -70,6 +81,7 @@ fn legacy_hello_nonce(bytes: &[u8]) -> Option<u64> {
     Some(client_nonce)
 }
 
+#[cfg(test)]
 fn legacy_v2_hello_nonce(bytes: &[u8]) -> Option<u64> {
     if bytes.get(4).copied() == Some(LEGACY_PROTOCOL_VERSION) {
         legacy_hello_nonce(bytes)
@@ -78,6 +90,7 @@ fn legacy_v2_hello_nonce(bytes: &[u8]) -> Option<u64> {
     }
 }
 
+#[cfg(test)]
 fn legacy_v2_version_mismatch_datagram(
     client_nonce: u64,
     max_reply_len: usize,
@@ -90,7 +103,10 @@ fn legacy_version_mismatch_datagram(
     client_nonce: u64,
     max_reply_len: usize,
 ) -> Result<Option<BoundedDatagram>, ProtocolError> {
-    if !matches!(legacy_version, LEGACY_PROTOCOL_VERSION | LEGACY_PROTOCOL_V3) {
+    if !matches!(
+        legacy_version,
+        LEGACY_PROTOCOL_VERSION | LEGACY_PROTOCOL_V3 | LEGACY_PROTOCOL_V4
+    ) {
         return Ok(None);
     }
     const REJECT_PREFIX_LEN: usize = 1 + 8 + 1 + 2;
@@ -102,8 +118,8 @@ fn legacy_version_mismatch_datagram(
     let available_message_len = max_reply_len.saturating_sub(header_len + REJECT_PREFIX_LEN);
     let message = if available_message_len >= LEGACY_VERSION_MISMATCH_TEXT.len() {
         LEGACY_VERSION_MISMATCH_TEXT
-    } else if available_message_len >= "Use v4".len() {
-        "Use v4"
+    } else if available_message_len >= "Use v5".len() {
+        "Use v5"
     } else {
         ""
     };
@@ -115,7 +131,7 @@ fn legacy_version_mismatch_datagram(
         return Ok(None);
     }
 
-    // Legacy v2/v3 ConnectRejected: tag 4, nonce, VersionMismatch tag 0, then a u16 string.
+    // Legacy ConnectRejected: tag 4, nonce, VersionMismatch tag 0, then a u16 string.
     let mut bytes = [0_u8; MAX_DATAGRAM];
     bytes[..4].copy_from_slice(&qf_protocol::types::PROTOCOL_MAGIC);
     bytes[4] = legacy_version;
@@ -156,6 +172,9 @@ struct ActivePeer {
     emissions: VecDeque<SnapshotEmission>,
     candidates: VecDeque<SnapshotCandidate>,
     next_candidate_id: u64,
+    transfer: Option<SnapshotTransfer>,
+    next_transfer_id: u32,
+    pinned_base: Option<Arc<PublishedFrame>>,
 }
 impl ActivePeer {
     fn new(accepted_challenge: u64) -> Self {
@@ -171,6 +190,9 @@ impl ActivePeer {
             emissions: VecDeque::new(),
             candidates: VecDeque::new(),
             next_candidate_id: 0,
+            transfer: None,
+            next_transfer_id: 0,
+            pinned_base: None,
         }
     }
 }
@@ -248,6 +270,14 @@ struct SnapshotCandidate {
     fragmented: bool,
     invalidated: bool,
     sequences: Vec<CandidateSequence>,
+}
+struct SnapshotTransfer {
+    id: u32,
+    frame: Arc<PublishedFrame>,
+    bytes: Vec<u8>,
+    next_offset: usize,
+    last_message: Option<ReliableMessageId>,
+    applied: bool,
 }
 impl SnapshotCandidate {
     fn complete(&self) -> bool {
@@ -347,7 +377,7 @@ pub(crate) struct Impl {
     recent_disconnects: VecDeque<RecentDisconnect>,
     outbound: VecDeque<Outbound>,
     game: ServerMatch,
-    frames: VecDeque<PublishedFrame>,
+    frames: VecDeque<Arc<PublishedFrame>>,
     lump_count: u16,
     snapshots_ready: bool,
     ever_had_human: bool,
@@ -388,7 +418,7 @@ impl Impl {
         let initial_frame = game.frame(None)?;
         let lump_count = super::snapshot::highest_lump_count(&initial_frame)?;
         let mut frames = VecDeque::new();
-        frames.push_back(initial_frame);
+        frames.push_back(Arc::new(initial_frame));
         let slots = (0..max_clients)
             .map(|index| {
                 let slot = SlotId::new(index).expect("bounded slot count");
@@ -447,7 +477,10 @@ impl Impl {
         let header = match decode_header(bytes) {
             Ok(header) => header,
             Err(ProtocolError::UnsupportedVersion(legacy_version))
-                if matches!(legacy_version, LEGACY_PROTOCOL_VERSION | LEGACY_PROTOCOL_V3) =>
+                if matches!(
+                    legacy_version,
+                    LEGACY_PROTOCOL_VERSION | LEGACY_PROTOCOL_V3 | LEGACY_PROTOCOL_V4
+                ) =>
             {
                 if self.outbound.len() < MAX_QUEUED_OUTBOUND
                     && let Some(client_nonce) = legacy_hello_nonce(bytes)
@@ -518,7 +551,17 @@ impl Impl {
             .unwrap_or(0);
         for offset in 0..addresses.len() {
             let addr = addresses[(start + offset) % addresses.len()];
-            self.prepare_snapshot(addr, now)?;
+            if matches!(
+                self.prepare_snapshot(addr, now)?,
+                snapshot_transfer::SnapshotPreparation::TooLarge
+            ) {
+                tracing::warn!(%addr, "snapshot exceeds the 64 KiB server limit");
+                self.remove_peer(addr, DisconnectReason::SnapshotTooLarge, now, true)?;
+                if let Some(outbound) = self.outbound.pop_front() {
+                    return Ok(Some(outbound));
+                }
+                continue;
+            }
             let tick = self.frames.back().map_or(0, |frame| frame.server_tick);
             let Some(index) = self.peers.get(&addr).copied() else {
                 continue;
@@ -646,882 +689,6 @@ impl Impl {
         }
     }
 
-    fn handle_handshake(
-        &mut self,
-        now: MonoTime,
-        addr: SocketAddr,
-        message: HandshakeMsg,
-    ) -> ServerResult<()> {
-        match message {
-            HandshakeMsg::Hello {
-                client_nonce,
-                version,
-                name,
-            } => {
-                if version != qf_protocol::types::PROTOCOL_VERSION {
-                    return self.send_rejection(
-                        addr,
-                        client_nonce,
-                        RejectReason::VersionMismatch,
-                        "unsupported protocol version",
-                    );
-                }
-                if client_nonce == 0
-                    || name.is_empty()
-                    || name.len() > 64
-                    || name.chars().any(char::is_control)
-                {
-                    return self.send_rejection(
-                        addr,
-                        client_nonce.max(1),
-                        RejectReason::InvalidRequest,
-                        "invalid client identity",
-                    );
-                }
-                let challenged = Challenged {
-                    addr,
-                    nonce: client_nonce,
-                    cookie: self
-                        .cookie
-                        .generate(addr, client_nonce, cookie_bucket(now))
-                        .map_err(protocol_error)?,
-                };
-                self.queue_handshake(
-                    challenged.addr,
-                    HandshakeMsg::Challenge {
-                        client_nonce: challenged.nonce,
-                        server_challenge: challenged.cookie,
-                    },
-                    0,
-                )?;
-            }
-            HandshakeMsg::Connect {
-                client_nonce,
-                server_challenge,
-                user_info,
-                password,
-                initial_team,
-            } => {
-                self.accept_connect(
-                    now,
-                    Challenged {
-                        addr,
-                        nonce: client_nonce,
-                        cookie: server_challenge,
-                    },
-                    user_info,
-                    password,
-                    initial_team,
-                )?;
-            }
-            HandshakeMsg::Disconnect {
-                client_id,
-                session_token,
-            } => {
-                self.disconnect_message(now, addr, client_id, session_token)?;
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-
-    fn accept_connect(
-        &mut self,
-        now: MonoTime,
-        challenged: Challenged,
-        user_info: Vec<(String, String)>,
-        password: Option<String>,
-        initial_team: Option<Team>,
-    ) -> ServerResult<()> {
-        let addr = challenged.addr;
-        let client_nonce = challenged.nonce;
-        let server_challenge = challenged.cookie;
-        if !self.cookie.verify(
-            challenged.addr,
-            challenged.nonce,
-            cookie_bucket(now),
-            challenged.cookie,
-        ) {
-            return self.send_rejection(
-                addr,
-                client_nonce.max(1),
-                RejectReason::InvalidRequest,
-                "challenge expired or invalid",
-            );
-        }
-        if let Some((known_nonce, known_challenge, client_id, slot, token)) =
-            self.peer(addr).map(|peer| {
-                (
-                    peer.client_nonce,
-                    peer.server_challenge,
-                    peer.client_id,
-                    peer.slot,
-                    peer.session_token,
-                )
-            })
-        {
-            if known_nonce == client_nonce && known_challenge == server_challenge {
-                return self.send_welcome(addr, client_id, slot, token);
-            }
-            return self.send_rejection(
-                addr,
-                client_nonce,
-                RejectReason::InvalidRequest,
-                "address already has an established session",
-            );
-        }
-        if self
-            .password
-            .as_ref()
-            .is_some_and(|expected| password.as_deref() != Some(expected.as_str()))
-        {
-            return self.send_rejection(
-                addr,
-                client_nonce,
-                RejectReason::BadPassword,
-                "incorrect server password",
-            );
-        }
-        if !valid_user_info(&user_info) {
-            return self.send_rejection(
-                addr,
-                client_nonce,
-                RejectReason::InvalidRequest,
-                "invalid user information",
-            );
-        }
-        let name = user_info
-            .iter()
-            .find(|(key, _)| key == "name")
-            .map(|(_, value)| value.clone())
-            .unwrap_or_else(|| format!("player-{client_nonce}"));
-        if !valid_player_name(&name) {
-            return self.send_rejection(
-                addr,
-                client_nonce,
-                RejectReason::InvalidRequest,
-                "invalid player name",
-            );
-        }
-        if self.outbound.len() >= MAX_QUEUED_OUTBOUND {
-            return Ok(());
-        }
-        let Some(slot_index) = self
-            .slots
-            .iter()
-            .position(|slot| matches!(slot, ServerSlot::Empty))
-        else {
-            return self.send_rejection(
-                addr,
-                client_nonce,
-                RejectReason::ServerFull,
-                "server is full",
-            );
-        };
-        let slot = SlotId::new(slot_index as u8).map_err(protocol_error)?;
-        let (client_id, session_token) = self.allocate_credentials()?;
-        let mut endpoint = ServerEndpoint::new(session_token, now);
-        let mut server_data = self.server_data.clone();
-        if let S2CReliable::ServerData {
-            spawn_count,
-            local_slot,
-            content_http_url,
-            ..
-        } = &mut server_data
-        {
-            *spawn_count = self.config_spawn_count;
-            *local_slot = slot;
-            let external_url = content_http_url.clone();
-            *content_http_url = content_http_url_for_peer(
-                external_url.as_deref(),
-                self.builtin_content_listener,
-                addr,
-            );
-        }
-        endpoint
-            .queue_reliable(&server_data)
-            .map_err(protocol_error)?;
-        let mut info = BTreeMap::new();
-        for (key, value) in user_info {
-            info.insert(key, value);
-        }
-        self.sessions
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert((client_id.get(), session_token.get()));
-        self.slots[slot_index] = ServerSlot::Human(Box::new(PeerSession {
-            client_id,
-            session_token,
-            slot,
-            client_nonce,
-            server_challenge,
-            name,
-            user_info: info,
-            reliable_overflowed: false,
-            deferred_reliable: VecDeque::new(),
-            deferred_reliable_bytes: 0,
-            initial_team: initial_team.unwrap_or(Team::Spectator),
-            endpoint,
-            phase: PeerPhase::ConnectedAwaitingBegin(challenged.into_connected()),
-            last_seen: now,
-        }));
-        self.peers.insert(addr, slot_index);
-        self.ever_had_human = true;
-        self.send_welcome(addr, client_id, slot, session_token)
-    }
-
-    fn send_welcome(
-        &mut self,
-        addr: SocketAddr,
-        client_id: ClientId,
-        slot: SlotId,
-        session_token: SessionToken,
-    ) -> ServerResult<()> {
-        self.queue_handshake(
-            addr,
-            HandshakeMsg::Welcome {
-                client_id,
-                slot,
-                session_token,
-                sim_hz: 125,
-                snapshot_hz: self.snapshot_hz,
-            },
-            session_token.get(),
-        )
-    }
-
-    fn send_rejection(
-        &mut self,
-        addr: SocketAddr,
-        client_nonce: u64,
-        reason: RejectReason,
-        message: &str,
-    ) -> ServerResult<()> {
-        if client_nonce == 0 {
-            return Ok(());
-        }
-        self.queue_handshake(
-            addr,
-            HandshakeMsg::ConnectRejected {
-                client_nonce,
-                reason,
-                message: message.to_owned(),
-            },
-            0,
-        )
-    }
-
-    fn queue_handshake(
-        &mut self,
-        addr: SocketAddr,
-        message: HandshakeMsg,
-        session_token: u32,
-    ) -> ServerResult<()> {
-        if self.outbound.len() >= MAX_QUEUED_OUTBOUND {
-            return Ok(());
-        }
-        let mut bytes = [0_u8; MAX_DATAGRAM];
-        let length = encode_handshake_datagram(
-            PacketHeader {
-                kind: PacketKind::Handshake,
-                payload_len: 0,
-                sequence: 0,
-                ack: 0,
-                ack_bits: 0,
-                session_token,
-                tick: self.frames.back().map_or(0, |frame| frame.server_tick),
-            },
-            &message,
-            &mut bytes,
-        )
-        .map_err(protocol_error)?;
-        let datagram = BoundedDatagram::from_slice(&bytes[..length]).map_err(protocol_error)?;
-        self.outbound.push_back(Outbound { addr, datagram });
-        Ok(())
-    }
-
-    fn handle_session(
-        &mut self,
-        now: MonoTime,
-        addr: SocketAddr,
-        header: PacketHeader,
-        bytes: &[u8],
-    ) -> ServerResult<()> {
-        let (timed_out, packet_data) = {
-            let Some(peer) = self.peer_mut(addr) else {
-                return Ok(());
-            };
-            if peer.reliable_overflowed || header.session_token != peer.session_token.get() {
-                return Ok(());
-            }
-            let before = peer.endpoint.stats().rx_packets;
-            let events = match peer.endpoint.handle_datagram(now, bytes) {
-                Ok(events) => events,
-                Err(_) => return Ok(()),
-            };
-            if events.timed_out {
-                (true, None)
-            } else if peer.endpoint.stats().rx_packets == before {
-                (false, None)
-            } else {
-                peer.last_seen = now;
-                let slot = peer.slot;
-                let ack = (bytes.len() > qf_protocol::types::HEADER_LEN
-                    && bytes[qf_protocol::types::HEADER_LEN] & 1 != 0)
-                    .then_some((header.ack, header.ack_bits));
-                (false, Some((slot, ack, events.unreliable, events.reliable)))
-            }
-        };
-        if timed_out {
-            return self.remove_peer(addr, DisconnectReason::Timeout, now, true);
-        }
-        let Some((slot, ack, body, reliable)) = packet_data else {
-            return Ok(());
-        };
-        if let Some((latest, bits)) = ack
-            && let Some(index) = self.peers.get(&addr).copied()
-            && let Some(ServerSlot::Human(peer)) = self.slots.get_mut(index)
-            && let Some(active) = peer.active_mut()
-        {
-            acknowledge_snapshots(active, latest, bits, &self.frames);
-        }
-        let mut remaining_reliable = Vec::with_capacity(reliable.len());
-        for message in reliable {
-            if matches!(message, C2SReliable::Begin { .. }) {
-                self.handle_reliable(addr, slot, message)?;
-            } else {
-                remaining_reliable.push(message);
-            }
-        }
-        if let Some(UnreliableBody::UserCmdBatch(batch)) = body
-            && let Some(peer) = self.peer_mut(addr)
-            && !peer.reliable_overflowed
-            && let Some(active) = peer.active_mut()
-        {
-            accept_usercmds(active, batch);
-        }
-        for message in remaining_reliable {
-            self.handle_reliable(addr, slot, message)?;
-            if self.peer(addr).is_some_and(|peer| peer.reliable_overflowed) {
-                break;
-            }
-        }
-        self.flush_deferred_reliable_peer(addr)?;
-        Ok(())
-    }
-    fn handle_reliable(
-        &mut self,
-        addr: SocketAddr,
-        slot: SlotId,
-        message: C2SReliable,
-    ) -> ServerResult<()> {
-        match message {
-            C2SReliable::Begin { spawn_count } => {
-                if spawn_count != self.config_spawn_count {
-                    self.queue_peer_message(
-                        addr,
-                        S2CReliable::ServerPrint {
-                            kind: PrintKind::Warning,
-                            text: "Begin spawn_count does not match this server".into(),
-                        },
-                    )?;
-                    return Ok(());
-                }
-                let (name, team, awaiting) = match self.peer(addr) {
-                    Some(peer) => match &peer.phase {
-                        PeerPhase::ConnectedAwaitingBegin(state)
-                            if state.addr == addr
-                                && state.nonce == peer.client_nonce
-                                && state.cookie == peer.server_challenge =>
-                        {
-                            (peer.name.clone(), peer.initial_team, true)
-                        }
-                        PeerPhase::ConnectedAwaitingBegin(_) => return Ok(()),
-                        PeerPhase::Active(_) => (String::new(), Team::Alpha, false),
-                    },
-                    None => return Ok(()),
-                };
-                if awaiting {
-                    self.game.add_human(slot, name, team)?;
-                    if let Some(peer) = self.peer_mut(addr) {
-                        let fallback = PeerPhase::Active(ActivePeer::new(peer.server_challenge));
-                        let previous = std::mem::replace(&mut peer.phase, fallback);
-                        if let PeerPhase::ConnectedAwaitingBegin(connected) = previous {
-                            let mut active = connected.activate();
-                            active.options_status_due = true;
-                            peer.phase = PeerPhase::Active(active);
-                        }
-                    }
-                    if team.is_playing() {
-                        self.pending_initial_team_feedback
-                            .push_back((addr, slot, team));
-                    }
-                }
-            }
-            C2SReliable::RequestFullSnapshot => {
-                if let Some(peer) = self.peer_mut(addr)
-                    && let Some(active) = peer.active_mut()
-                {
-                    active.confirmed_base_tick = None;
-                    active.force_full_snapshot = true;
-                    active.snapshot_due = true;
-                    for candidate in &mut active.candidates {
-                        candidate.invalidated = true;
-                    }
-                }
-            }
-            C2SReliable::UpdateUserInfo { changed } => {
-                self.update_user_info(addr, changed)?;
-            }
-            C2SReliable::JoinTeam(team) => {
-                let args = match team {
-                    qf_protocol::TeamChoiceWire::Alpha => "alpha",
-                    qf_protocol::TeamChoiceWire::Beta => "beta",
-                    qf_protocol::TeamChoiceWire::AnyTeam => "any",
-                    qf_protocol::TeamChoiceWire::Spectator => "spec",
-                };
-                self.run_game_command(addr, slot, "join", args, true)?;
-            }
-            C2SReliable::ToggleReady => {
-                self.run_game_command(addr, slot, "toggleready", "", true)?
-            }
-            C2SReliable::SetOption { command, args } => {
-                self.run_game_command(addr, slot, &command, &args, true)?
-            }
-            C2SReliable::GameCommand { name, args } => {
-                if name.eq_ignore_ascii_case("noclip") {
-                    self.run_noclip_command(addr, slot, &args)?;
-                } else {
-                    self.run_game_command(addr, slot, &name, &args, false)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn update_user_info(
-        &mut self,
-        addr: SocketAddr,
-        changed: Vec<(String, String)>,
-    ) -> ServerResult<()> {
-        let Some((slot, old_name, mut prospective)) = self
-            .peer(addr)
-            .filter(|peer| peer.is_active())
-            .map(|peer| (peer.slot, peer.name.clone(), peer.user_info.clone()))
-        else {
-            return Ok(());
-        };
-        if !valid_user_info(&changed) {
-            return self.queue_peer_message(
-                addr,
-                S2CReliable::ServerPrint {
-                    kind: PrintKind::CommandError,
-                    text: "invalid user information update".into(),
-                },
-            );
-        }
-
-        for (key, value) in changed {
-            prospective.insert(key, value);
-        }
-        let name = prospective
-            .get("name")
-            .cloned()
-            .unwrap_or_else(|| old_name.clone());
-        let prospective = prospective.into_iter().collect::<Vec<_>>();
-        if !valid_user_info(&prospective) || !valid_player_name(&name) {
-            return self.queue_peer_message(
-                addr,
-                S2CReliable::ServerPrint {
-                    kind: PrintKind::CommandError,
-                    text: "invalid user information update".into(),
-                },
-            );
-        }
-        if name != old_name {
-            self.game.rename_player(slot, name.clone())?;
-        }
-        let user_info = prospective.into_iter().collect();
-        if let Some(peer) = self.peer_mut(addr) {
-            peer.name = name;
-            peer.user_info = user_info;
-        }
-        Ok(())
-    }
-
-    fn run_game_command(
-        &mut self,
-        addr: SocketAddr,
-        slot: SlotId,
-        name: &str,
-        args: &str,
-        refresh_options: bool,
-    ) -> ServerResult<()> {
-        let result_id = self.next_command_id;
-        self.next_command_id = self.next_command_id.wrapping_add(1).max(1);
-        match self.game.command_with_result_id(
-            MatchCommand {
-                slot,
-                name: name.to_owned(),
-                args: args.to_owned(),
-            },
-            result_id,
-        ) {
-            Ok(true) => {
-                self.pending_command_replies
-                    .insert(result_id, (addr, slot, refresh_options));
-            }
-            Ok(false) => self.queue_peer_message(
-                addr,
-                S2CReliable::ServerPrint {
-                    kind: PrintKind::CommandError,
-                    text: "game command was rejected".into(),
-                },
-            )?,
-            Err(error) => self.queue_peer_message(
-                addr,
-                S2CReliable::ServerPrint {
-                    kind: PrintKind::CommandError,
-                    text: error.to_string(),
-                },
-            )?,
-        }
-        Ok(())
-    }
-
-    fn run_noclip_command(
-        &mut self,
-        addr: SocketAddr,
-        slot: SlotId,
-        args: &str,
-    ) -> ServerResult<()> {
-        let cheats_enabled = matches!(
-            &self.server_data,
-            S2CReliable::ServerData { flags, .. } if flags.cheats
-        );
-        if !cheats_enabled {
-            return self.queue_peer_message(
-                addr,
-                S2CReliable::ServerPrint {
-                    kind: PrintKind::CommandError,
-                    text: "noclip is disabled on this server".into(),
-                },
-            );
-        }
-        if !args.trim().is_empty() {
-            return self.queue_peer_message(
-                addr,
-                S2CReliable::ServerPrint {
-                    kind: PrintKind::CommandError,
-                    text: "noclip does not accept arguments".into(),
-                },
-            );
-        }
-        let result_id = self.next_command_id;
-        self.next_command_id = self.next_command_id.wrapping_add(1).max(1);
-        match self.game.toggle_noclip_with_result_id(slot, result_id) {
-            Ok(true) => {
-                self.pending_command_replies
-                    .insert(result_id, (addr, slot, false));
-                Ok(())
-            }
-            Ok(false) => self.queue_peer_message(
-                addr,
-                S2CReliable::ServerPrint {
-                    kind: PrintKind::CommandError,
-                    text: "game command was rejected".into(),
-                },
-            ),
-            Err(error) => self.queue_peer_message(
-                addr,
-                S2CReliable::ServerPrint {
-                    kind: PrintKind::CommandError,
-                    text: error.to_string(),
-                },
-            ),
-        }
-    }
-    fn resolve_game_command_results(&mut self) -> ServerResult<()> {
-        for (result_id, accepted) in self.game.drain_command_results() {
-            let Some((addr, _slot, refresh_options)) =
-                self.pending_command_replies.remove(&result_id)
-            else {
-                continue;
-            };
-            if accepted {
-                if refresh_options
-                    && let Some(peer) = self.peer_mut(addr)
-                    && let Some(active) = peer.active_mut()
-                {
-                    active.options_status_due = true;
-                }
-            } else {
-                self.queue_peer_message(
-                    addr,
-                    S2CReliable::ServerPrint {
-                        kind: PrintKind::CommandError,
-                        text: "game command was rejected".into(),
-                    },
-                )?;
-            }
-        }
-        Ok(())
-    }
-
-    fn queue_options_status(&mut self, addr: SocketAddr, slot: SlotId) -> ServerResult<()> {
-        let values = self.game.option_values(slot)?;
-        self.queue_peer_message(addr, S2CReliable::OptionsStatus { values })
-    }
-
-    fn queue_peer_message(&mut self, addr: SocketAddr, message: S2CReliable) -> ServerResult<()> {
-        if let Some(peer) = self.peer_mut(addr) {
-            queue_reliable_or_mark_overflow(peer, &message)?;
-        }
-        Ok(())
-    }
-
-    fn flush_deferred_reliable(&mut self) -> ServerResult<()> {
-        let addresses = self.peers.keys().copied().collect::<Vec<_>>();
-        for addr in addresses {
-            self.flush_deferred_reliable_peer(addr)?;
-        }
-        Ok(())
-    }
-
-    fn flush_deferred_reliable_peer(&mut self, addr: SocketAddr) -> ServerResult<()> {
-        let Some(peer) = self.peer_mut(addr) else {
-            return Ok(());
-        };
-        if peer.reliable_overflowed {
-            return Ok(());
-        }
-        loop {
-            let admission = {
-                let Some(pending) = peer.deferred_reliable.front() else {
-                    break;
-                };
-                peer.endpoint
-                    .queue_reliable_with_class(&pending.message, pending.class)
-                    .map_err(protocol_error)?
-            };
-            match admission {
-                ReliableAdmission::Queued => {
-                    let pending = peer
-                        .deferred_reliable
-                        .pop_front()
-                        .expect("front deferred message was present");
-                    peer.deferred_reliable_bytes = peer
-                        .deferred_reliable_bytes
-                        .saturating_sub(pending.encoded_bytes);
-                }
-                ReliableAdmission::Backpressure => break,
-            }
-        }
-        Ok(())
-    }
-
-    fn disconnect_message(
-        &mut self,
-        now: MonoTime,
-        addr: SocketAddr,
-        client_id: ClientId,
-        session_token: SessionToken,
-    ) -> ServerResult<()> {
-        if self
-            .peer(addr)
-            .is_some_and(|peer| peer.client_id == client_id && peer.session_token == session_token)
-        {
-            self.queue_handshake(
-                addr,
-                HandshakeMsg::Disconnected {
-                    client_id,
-                    reason: DisconnectReason::ClientQuit,
-                    message: "disconnected".into(),
-                },
-                session_token.get(),
-            )?;
-            self.remove_peer(addr, DisconnectReason::ClientQuit, now, false)?;
-        } else if let Some(reason) = self
-            .recent_disconnects
-            .iter()
-            .rev()
-            .find(|record| {
-                record.addr == addr
-                    && record.client_id == client_id
-                    && record.session_token == session_token
-                    && record.expires.0 >= now.0
-            })
-            .map(|record| record.reason)
-        {
-            self.queue_handshake(
-                addr,
-                HandshakeMsg::Disconnected {
-                    client_id,
-                    reason,
-                    message: "disconnect already processed".into(),
-                },
-                session_token.get(),
-            )?;
-        }
-        Ok(())
-    }
-
-    fn remove_reliable_overflowed_peers(&mut self, now: MonoTime) -> ServerResult<()> {
-        let overflowed = self
-            .peers
-            .iter()
-            .filter_map(|(addr, index)| {
-                self.slot_peer(*index)
-                    .filter(|peer| peer.reliable_overflowed)
-                    .map(|_| *addr)
-            })
-            .collect::<Vec<_>>();
-        for addr in overflowed {
-            self.remove_peer(addr, DisconnectReason::ProtocolViolation, now, true)?;
-        }
-        Ok(())
-    }
-
-    fn expire_idle_peers(&mut self, now: MonoTime) -> ServerResult<()> {
-        let expired = self
-            .peers
-            .iter()
-            .filter_map(|(addr, index)| {
-                self.slot_peer(*index)
-                    .filter(|peer| now.saturating_sub(peer.last_seen) >= PEER_IDLE)
-                    .map(|_| *addr)
-            })
-            .collect::<Vec<_>>();
-        for addr in expired {
-            self.remove_peer(addr, DisconnectReason::Timeout, now, true)?;
-        }
-        Ok(())
-    }
-
-    fn remove_peer(
-        &mut self,
-        addr: SocketAddr,
-        reason: DisconnectReason,
-        now: MonoTime,
-        send_notice: bool,
-    ) -> ServerResult<()> {
-        let Some(index) = self.peers.remove(&addr) else {
-            return Ok(());
-        };
-        let peer = match self.slots.get_mut(index) {
-            Some(slot) => match std::mem::replace(slot, ServerSlot::Empty) {
-                ServerSlot::Human(peer) => *peer,
-                other => {
-                    *slot = other;
-                    return Ok(());
-                }
-            },
-            None => return Ok(()),
-        };
-        if peer.is_active() {
-            let _ = self.game.remove(peer.slot);
-        }
-        self.sessions
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&(peer.client_id.get(), peer.session_token.get()));
-        self.recent_disconnects.push_back(RecentDisconnect {
-            addr,
-            client_id: peer.client_id,
-            session_token: peer.session_token,
-            reason,
-            expires: now.checked_add(RECENT_DISCONNECT_TTL).unwrap_or(now),
-        });
-        while self.recent_disconnects.len() > MAX_RECENT_DISCONNECTS {
-            self.recent_disconnects.pop_front();
-        }
-        if send_notice {
-            let message = match reason {
-                DisconnectReason::Timeout => "connection timed out",
-                DisconnectReason::ProtocolViolation => "reliable message queue overflow",
-                DisconnectReason::ServerShutdown => "server shutting down",
-                _ => "disconnected",
-            };
-            self.queue_handshake(
-                addr,
-                HandshakeMsg::Disconnected {
-                    client_id: peer.client_id,
-                    reason,
-                    message: message.into(),
-                },
-                peer.session_token.get(),
-            )?;
-        }
-        Ok(())
-    }
-    fn prune_recent_disconnects(&mut self, now: MonoTime) {
-        self.recent_disconnects
-            .retain(|record| record.expires.0 >= now.0);
-    }
-
-    fn allocate_credentials(&mut self) -> ServerResult<(ClientId, SessionToken)> {
-        let active = self
-            .peers
-            .values()
-            .filter_map(|index| self.slot_peer(*index))
-            .collect::<Vec<_>>();
-        let mut ids = active
-            .iter()
-            .map(|peer| peer.client_id.get())
-            .chain(
-                self.recent_disconnects
-                    .iter()
-                    .map(|record| record.client_id.get()),
-            )
-            .collect::<HashSet<_>>();
-        let mut tokens = active
-            .iter()
-            .map(|peer| peer.session_token.get())
-            .chain(
-                self.recent_disconnects
-                    .iter()
-                    .map(|record| record.session_token.get()),
-            )
-            .collect::<HashSet<_>>();
-        {
-            let sessions = self
-                .sessions
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for &(id, token) in sessions.iter() {
-                ids.insert(id);
-                tokens.insert(token);
-            }
-        }
-        let client_id = self.secure_nonzero(&ids)?;
-        let mut token_exclusions = tokens;
-        token_exclusions.insert(client_id.get());
-        let token = self.secure_nonzero(&token_exclusions)?;
-        Ok((ClientId(client_id), SessionToken(token)))
-    }
-    fn secure_nonzero(&mut self, exclusions: &HashSet<u32>) -> ServerResult<std::num::NonZeroU32> {
-        for _ in 0..64 {
-            let mut bytes = [0_u8; 4];
-            getrandom::fill(&mut bytes)
-                .map_err(|error| ServerError::new(format!("OS random source failed: {error}")))?;
-            let seed_index = ((self.credential_counter as usize) % 8) * 4;
-            self.credential_counter = self.credential_counter.wrapping_add(1);
-            let seed = u32::from_be_bytes(
-                self.token_seed[seed_index..seed_index + 4]
-                    .try_into()
-                    .expect("token seed chunk"),
-            );
-            if let Some(value) = std::num::NonZeroU32::new(u32::from_be_bytes(bytes) ^ seed)
-                && !exclusions.contains(&value.get())
-            {
-                return Ok(value);
-            }
-        }
-        Err(ServerError::new(
-            "could not allocate unique secure session credentials",
-        ))
-    }
-
     fn step_game_tick(&mut self) -> ServerResult<()> {
         let mut inputs = Vec::new();
         let mut stepped = Vec::new();
@@ -1587,7 +754,7 @@ impl Impl {
         self.lump_count = self
             .lump_count
             .max(super::snapshot::highest_lump_count(&frame)?);
-        self.frames.push_back(frame);
+        self.frames.push_back(Arc::new(frame));
         while self.frames.len() > 257 {
             self.frames.pop_front();
         }
@@ -1686,189 +853,6 @@ impl Impl {
         }
         Ok(())
     }
-
-    fn prepare_snapshot(&mut self, addr: SocketAddr, now: MonoTime) -> ServerResult<()> {
-        if !self.snapshots_ready {
-            return Ok(());
-        }
-        let Some(index) = self.peers.get(&addr).copied() else {
-            return Ok(());
-        };
-        let Some(ServerSlot::Human(peer)) = self.slots.get_mut(index) else {
-            return Ok(());
-        };
-        if peer.reliable_overflowed {
-            return Ok(());
-        }
-        let slot = peer.slot;
-        let session_token = peer.session_token;
-        let endpoint = &mut peer.endpoint;
-        let Some(active) = (match &mut peer.phase {
-            PeerPhase::Active(active) => Some(active),
-            PeerPhase::ConnectedAwaitingBegin(_) => None,
-        }) else {
-            return Ok(());
-        };
-        if !active.emissions.is_empty() {
-            return Ok(());
-        }
-        active.candidates.retain(|candidate| {
-            !(candidate.fragmented
-                && candidate.base_tick.is_none()
-                && !candidate.complete()
-                && now.saturating_sub(candidate.created_at) >= Duration::from_secs(2))
-        });
-        if !active.snapshot_due {
-            return Ok(());
-        }
-        let Some(frame) = self.frames.back() else {
-            return Ok(());
-        };
-        let mut base = if active.force_full_snapshot {
-            None
-        } else {
-            active.confirmed_base_tick.and_then(|tick| {
-                let front = self.frames.front()?;
-                let offset = tick.checked_sub(front.server_tick)?;
-                match self.frames.get(offset as usize) {
-                    Some(frame) if frame.server_tick == tick => Some(frame),
-                    _ => self.frames.iter().find(|frame| frame.server_tick == tick),
-                }
-            })
-        };
-        if base.is_some_and(|base| {
-            frame
-                .server_tick
-                .checked_sub(base.server_tick)
-                .is_none_or(|distance| distance == 0 || distance > 256)
-        }) {
-            base = None;
-            active.confirmed_base_tick = None;
-            active.force_full_snapshot = true;
-        }
-        if base.is_none()
-            && active.candidates.iter().any(|candidate| {
-                candidate.fragmented && candidate.base_tick.is_none() && !candidate.invalidated
-            })
-        {
-            return Ok(());
-        }
-
-        let base_tick = base.map(|base| base.server_tick);
-        let replication = if let Some(cache) = &self.replication_snapshot_cache
-            && cache.server_tick == frame.server_tick
-            && cache.base_tick == base_tick
-        {
-            cache.value.clone()
-        } else {
-            let value = super::snapshot::replication_changes(
-                &frame.replication,
-                base.map(|base| &base.replication),
-                self.lump_count,
-            )?;
-            self.replication_snapshot_cache = Some(ReplicationSnapshotCache {
-                server_tick: frame.server_tick,
-                base_tick,
-                value: value.clone(),
-            });
-            value
-        };
-        let mut packet = super::snapshot::build_snapshot_with_replication(
-            frame,
-            base,
-            slot,
-            self.config_spawn_count,
-            active.acked_cmd_seq,
-            replication,
-        )?;
-        let header = PacketHeader {
-            kind: PacketKind::Session,
-            payload_len: 0,
-            sequence: endpoint.next_packet_sequence(),
-            ack: 0,
-            ack_bits: 0,
-            session_token: session_token.get(),
-            tick: frame.server_tick,
-        };
-        let mut encoded = encode_snapshot_or_fragments(header, false, &packet);
-        if encoded
-            .as_ref()
-            .is_err_and(|error| matches!(error, ProtocolError::TooManyFragments(_)))
-            && base.is_some()
-        {
-            active.confirmed_base_tick = None;
-            active.force_full_snapshot = true;
-            let value =
-                super::snapshot::replication_changes(&frame.replication, None, self.lump_count)?;
-            self.replication_snapshot_cache = Some(ReplicationSnapshotCache {
-                server_tick: frame.server_tick,
-                base_tick: None,
-                value: value.clone(),
-            });
-            packet = super::snapshot::build_snapshot_with_replication(
-                frame,
-                None,
-                slot,
-                self.config_spawn_count,
-                active.acked_cmd_seq,
-                value,
-            )?;
-            encoded = encode_snapshot_or_fragments(header, false, &packet);
-        }
-        let datagrams = encoded.map_err(protocol_error)?;
-        let count = u8::try_from(datagrams.datagrams.len())
-            .map_err(|_| ServerError::new("snapshot fragment count overflow"))?;
-        let first = endpoint
-            .reserve_snapshot_sequences(count)
-            .map_err(protocol_error)?;
-        let encoded_first = datagrams
-            .datagrams
-            .first()
-            .and_then(|packet| decode_header(packet.as_slice()).ok())
-            .map(|header| header.sequence)
-            .ok_or_else(|| ServerError::new("snapshot helper returned no datagrams"))?;
-        if first != encoded_first {
-            return Err(ServerError::new("snapshot sequence reservation drifted"));
-        }
-
-        let candidate_id = active.next_candidate_id;
-        active.next_candidate_id = active.next_candidate_id.wrapping_add(1);
-        let tick = packet.server_tick;
-        let base_tick = packet.base_tick;
-        let sequences = datagrams
-            .datagrams
-            .into_iter()
-            .enumerate()
-            .map(|(index, datagram)| {
-                let sequence = first.wrapping_add(index as u32);
-                active.emissions.push_back(SnapshotEmission {
-                    candidate_id,
-                    sequence,
-                    datagram,
-                });
-                CandidateSequence {
-                    sequence,
-                    emitted: false,
-                    acknowledged: false,
-                }
-            })
-            .collect::<Vec<_>>();
-        active.candidates.push_back(SnapshotCandidate {
-            id: candidate_id,
-            created_at: now,
-            tick,
-            base_tick,
-            fragmented: sequences.len() > 1,
-            invalidated: false,
-            sequences,
-        });
-        while active.candidates.len() > MAX_SNAPSHOT_CANDIDATES {
-            active.candidates.pop_front();
-        }
-        active.snapshot_due = false;
-        active.force_full_snapshot = false;
-        Ok(())
-    }
 }
 
 impl Drop for Impl {
@@ -1931,7 +915,7 @@ fn acknowledge_snapshots(
     active: &mut ActivePeer,
     latest: u32,
     bits: u32,
-    frames: &VecDeque<PublishedFrame>,
+    frames: &VecDeque<Arc<PublishedFrame>>,
 ) {
     for candidate in &mut active.candidates {
         if candidate.invalidated {
@@ -1961,6 +945,13 @@ fn acknowledge_snapshots(
         if newer {
             active.confirmed_base_tick = Some(tick);
             active.force_full_snapshot = false;
+            if active
+                .pinned_base
+                .as_ref()
+                .is_some_and(|base| sequence_is_newer(tick, base.server_tick))
+            {
+                active.pinned_base = None;
+            }
         }
     }
     active
@@ -2061,8 +1052,8 @@ fn protocol_error(error: impl std::fmt::Display) -> ServerError {
 #[cfg(test)]
 mod legacy_v2_version_mismatch_tests {
     use super::{
-        LEGACY_PROTOCOL_V3, LEGACY_PROTOCOL_VERSION, MAX_DATAGRAM, legacy_hello_nonce,
-        legacy_v2_hello_nonce, legacy_v2_version_mismatch_datagram,
+        LEGACY_PROTOCOL_V3, LEGACY_PROTOCOL_V4, LEGACY_PROTOCOL_VERSION, MAX_DATAGRAM,
+        legacy_hello_nonce, legacy_v2_hello_nonce, legacy_v2_version_mismatch_datagram,
         legacy_version_mismatch_datagram,
     };
     use qf_protocol::codec::{PacketHeader, PacketKind, decode_header};
@@ -2118,7 +1109,7 @@ mod legacy_v2_version_mismatch_tests {
             HandshakeMsg::ConnectRejected {
                 client_nonce: short_nonce,
                 reason: RejectReason::VersionMismatch,
-                message: "Use v4".into(),
+                message: "Use v5".into(),
             }
         );
         assert_eq!(bytes[4], LEGACY_PROTOCOL_VERSION);
@@ -2131,7 +1122,7 @@ mod legacy_v2_version_mismatch_tests {
             HandshakeMsg::ConnectRejected {
                 client_nonce: nonce,
                 reason: RejectReason::VersionMismatch,
-                message: "Server requires QFNP v4".into(),
+                message: "Server requires QFNP v5".into(),
             }
         );
 
@@ -2144,28 +1135,27 @@ mod legacy_v2_version_mismatch_tests {
     }
 
     #[test]
-    fn legacy_v3_hello_gets_v4_version_rejection() {
+    fn legacy_v3_and_v4_hellos_get_v5_version_rejection() {
         let (request, request_len) = legacy_hello("v3-client-name-long-enough");
-        let mut request = request;
-        request[4] = LEGACY_PROTOCOL_V3;
-        request[HEADER_LEN + 9] = LEGACY_PROTOCOL_V3;
-        let nonce = legacy_hello_nonce(&request[..request_len]).unwrap();
-        let reply = legacy_version_mismatch_datagram(
-            LEGACY_PROTOCOL_V3,
-            nonce,
-            request_len,
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(reply.as_slice()[4], LEGACY_PROTOCOL_V3);
-        assert_eq!(
-            decode_handshake(&reply.as_slice()[HEADER_LEN..]).unwrap(),
-            HandshakeMsg::ConnectRejected {
-                client_nonce: nonce,
-                reason: RejectReason::VersionMismatch,
-                message: "Server requires QFNP v4".into(),
-            }
-        );
+        for version in [LEGACY_PROTOCOL_V3, LEGACY_PROTOCOL_V4] {
+            let mut request = request;
+            request[4] = version;
+            request[HEADER_LEN + 9] = version;
+            let nonce = legacy_hello_nonce(&request[..request_len]).unwrap();
+            let reply = legacy_version_mismatch_datagram(version, nonce, request_len)
+                .unwrap()
+                .unwrap();
+            assert!(reply.as_slice().len() <= request_len);
+            assert_eq!(reply.as_slice()[4], version);
+            assert_eq!(
+                decode_handshake(&reply.as_slice()[HEADER_LEN..]).unwrap(),
+                HandshakeMsg::ConnectRejected {
+                    client_nonce: nonce,
+                    reason: RejectReason::VersionMismatch,
+                    message: "Server requires QFNP v5".into(),
+                }
+            );
+        }
     }
 }
 

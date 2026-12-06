@@ -19,6 +19,83 @@ use qf_content::sha256::sha256_bytes;
 use qf_sim::combat::Team;
 
 #[test]
+fn real_client_and_swarm_activate_from_a_large_snapshot() {
+    if skip_requested(
+        "QF_E2E_SKIP",
+        "large snapshot client/server/swarm lifecycle",
+    ) {
+        return;
+    }
+    let _serial = real_content_e2e_guard();
+    let fixture = MapFixture::discover().unwrap_or_else(|reason| panic!("{reason}"));
+    let server_bin =
+        resolve_binary("QF_SERVER_BIN", "qf-server").unwrap_or_else(|reason| panic!("{reason}"));
+    let swarm_bin =
+        resolve_binary("QF_SWARM_BIN", "qf-swarm").unwrap_or_else(|reason| panic!("{reason}"));
+    let scratch = ScratchDir::create("large-snapshot").unwrap();
+    let script_path = scratch.path().join("large.rhai");
+    let model = "x".repeat(3000);
+    fs::write(
+        &script_path,
+        format!(
+            r#"
+            fn spawn_filter() {{ #{{ mode_tag: "freeplay", team_based: false,
+                spawn_pickups: false, max_players_in_team: 0 }} }}
+            fn init(g) {{
+                g.set_world_model(0, "{model}", [0, 0, 0], 0);
+                g.set_world_model(1, "{model}", [1, 0, 0], 0);
+            }}
+            fn tick(g) {{ }}
+            fn on_player_joined(g, id) {{ g.spawn_at(id, [0, 0, 24], 0); }}
+            fn hud(g, id) {{ #{{ gametype: "freeplay", can_shoot: false }} }}
+            "#
+        ),
+    )
+    .unwrap();
+    let (mut server, peer, _) = start_server(
+        &server_bin,
+        &fixture,
+        &[
+            "--bind",
+            "127.0.0.1:0",
+            "--no-pure",
+            "--no-http-content",
+            "--gametype-script",
+            script_path.to_str().unwrap(),
+        ],
+    )
+    .unwrap_or_else(|error| panic!("cannot start large-snapshot server: {error}"));
+    let mut client = remote_session(peer, &fixture, Some(Team::Alpha)).unwrap();
+    pump_until_active(&mut client.session, Duration::from_secs(30))
+        .unwrap_or_else(|error| panic!("client did not apply the large baseline: {error}"));
+    let snapshot = client.session.active().unwrap().snapshot();
+    assert_eq!(snapshot.dynamic_models.len(), 2);
+    assert!(
+        snapshot
+            .dynamic_models
+            .iter()
+            .all(|model| model.models[0].model.len() == 3000)
+    );
+
+    let mut swarm = ChildGuard::spawn(
+        &swarm_bin,
+        &[
+            OsString::from("--connect"),
+            OsString::from(peer.to_string()),
+            OsString::from("--clients"),
+            OsString::from("1"),
+            OsString::from("--duration-ms"),
+            OsString::from("1500"),
+        ],
+    )
+    .unwrap();
+    let status = swarm.wait_for_exit(Duration::from_secs(20)).unwrap();
+    assert_eq!(status.code(), Some(0), "{}", swarm.diagnostics());
+    client.session.shutdown();
+    server.kill_and_wait(Duration::from_secs(5)).unwrap();
+}
+
+#[test]
 fn real_server_local_remote_reconnect_and_swarm_lifecycle() {
     if skip_requested("QF_E2E_SKIP", "live NetworkSession/server/swarm lifecycle") {
         return;

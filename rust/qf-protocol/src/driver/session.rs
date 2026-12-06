@@ -6,7 +6,7 @@ use crate::codec::{
 };
 use crate::driver::fragments::SnapshotFragmentAssembler;
 use crate::driver::reliable::{
-    ReliableChannel, ReliableChunk, ReliableDirectionPair, ReliableWire,
+    ReliableChannel, ReliableChunk, ReliableDirectionPair, ReliableMessageId, ReliableWire,
 };
 use crate::messages::{
     SnapshotFragment, SnapshotPacket, UserCmdBatch, decode_snapshot, decode_usercmd_batch,
@@ -129,6 +129,23 @@ impl<Out: ReliableDirectionPair<In>, In: ReliableWire> SessionEndpoint<Out, In> 
         class: ReliableClass,
     ) -> Result<ReliableAdmission, ProtocolError> {
         self.channel.queue_with_class(message, class)
+    }
+
+    /// Queue a reliable message with a delivery-tracking identifier.
+    pub fn queue_reliable_tracked(
+        &mut self,
+        message: &Out,
+        class: ReliableClass,
+    ) -> Result<Option<ReliableMessageId>, ProtocolError> {
+        self.channel.queue_with_class_tracked(message, class)
+    }
+
+    pub fn reliable_message_pending(&self, id: ReliableMessageId) -> bool {
+        self.channel.message_pending(id)
+    }
+
+    pub fn pending_reliable_messages(&self) -> usize {
+        self.channel.pending_messages()
     }
 
     /// Convenience path for explicitly coalescible presentation-only messages.

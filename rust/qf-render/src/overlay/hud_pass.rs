@@ -82,10 +82,18 @@ pub struct HudPass {
     repeat_sampler: wgpu::Sampler,
     materials: super::material::HudMaterialCache,
     fonts: crate::canvas::font::FontSystem,
+    ui_font_missing_warned: bool,
 }
 
 impl HudPass {
     const INITIAL_CAPACITY: usize = 4096;
+
+    /// Installs the menu font independently of the HUD's game-content assets.
+    pub fn set_ui_font(&mut self, bytes: Vec<u8>, bold: Option<Vec<u8>>) -> Result<(), String> {
+        self.fonts.set_ui_font(bytes, bold)?;
+        self.ui_font_missing_warned = false;
+        Ok(())
+    }
 
     /// Creates the HUD shader, screen uniform, font/white textures, and material cache.
     ///
@@ -231,6 +239,7 @@ impl HudPass {
             repeat_sampler,
             materials: super::material::HudMaterialCache::new(assets),
             fonts,
+            ui_font_missing_warned: false,
         };
         pass.ensure_builtin_groups(device);
         let _ = format;
@@ -597,7 +606,11 @@ impl HudPass {
                     HudTextureKey::Font,
                 );
             }
-        } else {
+        } else if !text
+            .font
+            .family
+            .eq_ignore_ascii_case(crate::canvas::font::UI_FONT_FAMILY)
+        {
             let pixel = (text.font.size_px / 7.0).max(0.5);
             let fallback_text = crate::canvas::font::strip_color_tokens(&text.text);
             let mut fallback = Canvas::default();
@@ -622,6 +635,9 @@ impl HudPass {
                     HudTextureKey::White,
                 );
             }
+        } else if !self.ui_font_missing_warned {
+            tracing::warn!("UI text requested before a menu font was installed");
+            self.ui_font_missing_warned = true;
         }
     }
 

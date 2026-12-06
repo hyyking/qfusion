@@ -1,6 +1,6 @@
 //! Snapshot and snapshot-fragment wire messages.
 //!
-//! Version 4 encodes fields in declaration order, uses one-byte sequential
+//! Version 5 encodes fields in declaration order, uses one-byte sequential
 //! tags for options and variants, and prefixes vectors with a big-endian `u16`
 //! count. Snapshot codecs write into caller-owned storage without allocating.
 use crate::codec::{WireReader, WireWriter};
@@ -10,8 +10,8 @@ use crate::sim_codec::{
     write_weapon_id,
 };
 use crate::types::{
-    BoundedDatagram, MAX_FRAGMENT_DATA, MAX_RELIABLE_MESSAGE, MAX_SNAPSHOT_FRAGMENTS,
-    ProtocolError, SlotId, SpawnCount,
+    BoundedDatagram, MAX_FRAGMENT_DATA, MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_FRAGMENTS, ProtocolError,
+    SlotId, SpawnCount,
 };
 use qf_math::Vec3;
 use qf_sim::combat::{Inventory, Projectile, Team, WeaponState};
@@ -788,7 +788,7 @@ pub fn encode_snapshot(msg: &SnapshotPacket, out: &mut [u8]) -> Result<usize, Pr
     if msg.base_tick.is_none() || msg.roster_upserts.len() < 3 {
         return encode_snapshot_raw(msg, out);
     }
-    let mut raw = [0_u8; MAX_RELIABLE_MESSAGE];
+    let mut raw = [0_u8; MAX_SNAPSHOT_BYTES];
     let raw_length = encode_snapshot_raw(msg, &mut raw)?;
     if let Ok(length) = compress_snapshot(&raw[..raw_length], out)
         && length < raw_length
@@ -804,7 +804,7 @@ pub fn encode_snapshot(msg: &SnapshotPacket, out: &mut [u8]) -> Result<usize, Pr
 /// Encode a snapshot directly into caller-owned storage without heap allocation.
 fn encode_snapshot_raw(msg: &SnapshotPacket, out: &mut [u8]) -> Result<usize, ProtocolError> {
     validate_snapshot(msg)?;
-    let capacity = out.len().min(MAX_RELIABLE_MESSAGE);
+    let capacity = out.len().min(MAX_SNAPSHOT_BYTES);
     let mut w = WireWriter::new(&mut out[..capacity]);
     w.write_u32(msg.spawn_count.get())?;
     w.write_u32(msg.server_tick)?;
@@ -892,7 +892,7 @@ fn encode_snapshot_raw(msg: &SnapshotPacket, out: &mut [u8]) -> Result<usize, Pr
 /// Decode an owned snapshot with bounded vectors and strict field validation.
 pub fn decode_snapshot(bytes: &[u8]) -> Result<SnapshotPacket, ProtocolError> {
     if bytes.starts_with(COMPRESSION_MARKER) {
-        let mut raw = [0_u8; MAX_RELIABLE_MESSAGE];
+        let mut raw = [0_u8; MAX_SNAPSHOT_BYTES];
         let length = decompress_snapshot(&bytes[COMPRESSION_MARKER.len()..], &mut raw)?;
         return decode_snapshot_raw(&raw[..length]);
     }
@@ -900,7 +900,7 @@ pub fn decode_snapshot(bytes: &[u8]) -> Result<SnapshotPacket, ProtocolError> {
 }
 
 fn decode_snapshot_raw(bytes: &[u8]) -> Result<SnapshotPacket, ProtocolError> {
-    if bytes.len() > MAX_RELIABLE_MESSAGE {
+    if bytes.len() > MAX_SNAPSHOT_BYTES {
         return Err(invalid("snapshot.length"));
     }
     let mut r = WireReader::new(bytes);
@@ -1121,13 +1121,13 @@ mod tests {
         }
     }
     fn bytes(value: &SnapshotPacket) -> Vec<u8> {
-        let mut out = vec![0; MAX_RELIABLE_MESSAGE];
+        let mut out = vec![0; MAX_SNAPSHOT_BYTES];
         let n = encode_snapshot(value, &mut out).unwrap();
         out.truncate(n);
         out
     }
     fn raw_bytes(value: &SnapshotPacket) -> Vec<u8> {
-        let mut out = vec![0; MAX_RELIABLE_MESSAGE];
+        let mut out = vec![0; MAX_SNAPSHOT_BYTES];
         let n = encode_snapshot_raw(value, &mut out).unwrap();
         out.truncate(n);
         out

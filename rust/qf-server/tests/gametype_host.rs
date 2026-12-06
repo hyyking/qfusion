@@ -6,7 +6,7 @@ use qf_math::Vec3;
 use qf_protocol::GametypeHudWire;
 use qf_server::ServerResult;
 use qf_server::bot::{BotContext, BotDecision, BotProgram};
-use qf_server::gametype::{BOMB_SCRIPT, FREEPLAY_SCRIPT, ScriptValue};
+use qf_server::gametype::{BOMB_SCRIPT, FREEPLAY_SCRIPT, RhaiGametypeHost, ScriptValue};
 use qf_sim::combat::{PlayerInput, Team, WeaponId};
 use qf_sim::movement::pmove::{PMFEAT_DASH, PMFEAT_JUMP, PMFEAT_WALLJUMP};
 use std::sync::{Arc, Mutex};
@@ -639,6 +639,198 @@ fn movement_unlock_does_not_restore_expired_hit_reactions() {
     h.tick();
     assert_eq!(h.local(1).pmove.stats.stun, 0);
     assert_eq!(h.local(1).pmove.stats.knockback, 0);
+}
+
+#[test]
+fn freeplay_publishes_rocket_jump_knockback_in_local_snapshot() {
+    let models = world_models(false);
+    let map = vec![
+        entity(&[("classname", "worldspawn"), ("gravity", "850")]),
+        entity(&[
+            ("classname", "info_player_deathmatch"),
+            ("origin", "950 0 24"),
+        ]),
+    ];
+    let world = common::SyntheticWorld::with_wall(
+        Vec3::new(1000.0, -100.0, 0.0),
+        Vec3::new(1010.0, 100.0, 128.0),
+    );
+    let mut h = Harness::new(test_match(FREEPLAY_SCRIPT, &map, &models, world, 0x55));
+    h.add_human(0, "jumper", Team::Alpha);
+    h.tick();
+    h.ticks(20);
+
+    h.tick_with(&[(
+        0,
+        walk(0.0, 0.0),
+        PlayerInput {
+            fire: true,
+            ..PlayerInput::default()
+        },
+    )]);
+
+    let snapshot = h.local(0);
+    assert!((snapshot.pmove.velocity.x + 339.902).abs() < 0.2);
+    assert!((snapshot.pmove.velocity.z + 8.158).abs() < 0.2);
+    assert_eq!(snapshot.pmove.stats.knockback, 0);
+    assert_eq!(snapshot.pmove.stats.stun, 0);
+}
+
+#[test]
+fn configured_knockback_is_available_at_init_and_used_by_server() {
+    let models = world_models(false);
+    let map = vec![
+        entity(&[("classname", "worldspawn"), ("gravity", "850")]),
+        entity(&[
+            ("classname", "info_player_deathmatch"),
+            ("origin", "950 0 24"),
+        ]),
+    ];
+    let script = FREEPLAY_SCRIPT.replacen(
+        "fn init(g) {",
+        r#"fn init(g) {
+            if g.cvar("g_knockback_scale") != "0.5" { throw "wrong global scale"; }
+            if g.cvar("g_self_knockback") != "2.0" { throw "wrong self scale"; }
+        "#,
+        1,
+    );
+    let world: Arc<dyn qf_server::GameWorld> = Arc::new(common::SyntheticWorld::with_wall(
+        Vec3::new(1000.0, -100.0, 0.0),
+        Vec3::new(1010.0, 100.0, 128.0),
+    ));
+    let brushes: Arc<dyn qf_server::GameModels> =
+        Arc::new(common::SyntheticModels::from_models(&models));
+    let game = qf_server::ServerMatch::with_world_and_knockback(
+        qf_server::ServerConfig {
+            seed: 0x55,
+            max_clients: 8,
+            flags: qf_protocol::ServerFlags {
+                pure: false,
+                cheats: false,
+                instagib: false,
+            },
+        },
+        world,
+        brushes,
+        &map,
+        &models,
+        Box::new(RhaiGametypeHost::compile(&script).unwrap()),
+        qf_server::KnockbackScales::new(0.5, 2.0).unwrap(),
+    )
+    .unwrap();
+    let mut h = Harness::new(game);
+    h.add_human(0, "jumper", Team::Alpha);
+    h.tick();
+    h.ticks(20);
+
+    h.tick_with(&[(
+        0,
+        walk(0.0, 0.0),
+        PlayerInput {
+            fire: true,
+            ..PlayerInput::default()
+        },
+    )]);
+
+    let velocity = h.local(0).pmove.velocity;
+    assert!((velocity.length() - 285.0).abs() < 0.2, "{velocity:?}");
+}
+
+#[test]
+fn rocket_splash_damage_and_stun_reach_the_server_player() {
+    let script = r#"
+        fn spawn_filter() { #{ mode_tag: "splash", team_based: false, spawn_pickups: false, max_players_in_team: 0 } }
+        fn init(g) { g.set_movement_locked(false); }
+        fn tick(g) { }
+        fn on_player_joined(g, id) {
+            g.spawn_at(id, [id * 58.0, 0.0, 24.0], 0.0);
+            g.set_health(id, 500.0);
+            g.set_armor(id, 0.0);
+            g.give_weapon(id, "rl", 10);
+            g.select_weapon(id, "rl");
+        }
+        fn on_damage(g, victim, attacker, amount, cause) { g.apply_damage(victim, amount); }
+        fn hud(g, id) { #{ gametype: "freeplay", can_shoot: true } }
+    "#;
+    let models = world_models(false);
+    let mut h = Harness::new(test_match(
+        script,
+        &simple_map(),
+        &models,
+        common::SyntheticWorld::default(),
+        0x58,
+    ));
+    h.add_human(0, "shooter", Team::Alpha);
+    h.add_human(1, "target", Team::Beta);
+    h.tick();
+    h.ticks(50);
+    h.tick_with(&[(
+        0,
+        qf_sim::movement::walk::WalkCommand {
+            view_angles: qf_math::ViewAngles::new(-89.0, 0.0, 0.0),
+            ..Default::default()
+        },
+        PlayerInput {
+            fire: true,
+            ..PlayerInput::default()
+        },
+    )]);
+
+    assert_eq!(h.local(1).pmove.stats.stun, 870);
+    h.tick();
+    assert_eq!(h.local(1).health, 434);
+}
+
+#[test]
+fn shockwave_corona_damages_and_pushes_before_direct_impact() {
+    let script = r#"
+        fn spawn_filter() { #{ mode_tag: "corona", team_based: false, spawn_pickups: false, max_players_in_team: 0 } }
+        fn init(g) { g.set_movement_locked(false); }
+        fn tick(g) { }
+        fn on_player_joined(g, id) {
+            g.spawn_at(id, [id * 300.0, 0.0, 24.0], 0.0);
+            g.set_health(id, 500.0);
+            g.set_armor(id, 0.0);
+            g.give_weapon(id, "sw", 10);
+            g.select_weapon(id, "sw");
+        }
+        fn on_damage(g, victim, attacker, amount, cause) { g.apply_damage(victim, amount); }
+        fn hud(g, id) { #{ gametype: "freeplay", can_shoot: true } }
+    "#;
+    let models = world_models(false);
+    let mut h = Harness::new(test_match(
+        script,
+        &simple_map(),
+        &models,
+        common::SyntheticWorld::default(),
+        0x57,
+    ));
+    h.add_human(0, "shooter", Team::Alpha);
+    h.add_human(1, "target", Team::Beta);
+    h.tick();
+    h.ticks(50);
+    h.tick_with(&[(
+        0,
+        walk(0.0, 0.0),
+        PlayerInput {
+            fire: true,
+            ..PlayerInput::default()
+        },
+    )]);
+
+    h.run_until(30, |h| h.local(1).health < 500);
+    let target = h.local(1);
+    assert!(target.health > 490, "{}", target.health);
+    assert!(target.pmove.velocity.x > 0.0);
+    assert_eq!(target.pmove.stats.knockback, 100);
+    assert!(!h.events.iter().any(|event| matches!(
+        event,
+        qf_protocol::NetGameEvent::Weapon(qf_sim::combat::WeaponEvent::Impact {
+            victim: Some(1),
+            weapon: WeaponId::Shockwave,
+            ..
+        })
+    )));
 }
 
 #[test]

@@ -8,3 +8,4 @@ pub use engine::{
     GameModels, GameWorld, MatchCommand, MatchInput, PublishedFrame, ServerConfig, ServerError,
     ServerMatch, ServerResult, SlotKind,
 };
+pub use qf_sim::combat::KnockbackScales;

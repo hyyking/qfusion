@@ -13,9 +13,9 @@ use qf_math::Vec3;
 use qf_protocol::driver::UnreliableBody;
 use qf_protocol::{
     C2SReliable, ClientHandshake, GametypeHudWire, GametypeWire, HandshakeMsg, InventoryWire,
-    MonoTime, PacketHeader, PacketKind, PrintKind, S2CReliable, ServerFlags, SessionEndpoint,
-    SessionToken, SlotId, SpawnCount, TeamChoiceWire, UserCmd, UserCmdBatch,
-    decode_handshake_datagram, encode_handshake_datagram,
+    MonoTime, PacketHeader, PacketKind, PrintKind, ReliableSnapshotAssembler, S2CReliable,
+    ServerFlags, SessionEndpoint, SessionToken, SlotId, SpawnCount, TeamChoiceWire, UserCmd,
+    UserCmdBatch, decode_handshake_datagram, encode_handshake_datagram,
 };
 use qf_server::bot::RhaiBotHost;
 use qf_server::gametype::{BOMB_SCRIPT, FREEPLAY_SCRIPT};
@@ -181,6 +181,9 @@ struct Client {
     pending_commands: VecDeque<UserCmd>,
     drive: Option<(WalkCommand, PlayerInput)>,
     snapshots: Vec<qf_protocol::SnapshotPacket>,
+    snapshot_assembler: ReliableSnapshotAssembler,
+    snapshot_transfer_ids: Vec<u32>,
+    snapshot_parts_seen: usize,
     reliable: Vec<S2CReliable>,
     received_disconnect: bool,
 }
@@ -221,6 +224,9 @@ impl Client {
             pending_commands: VecDeque::new(),
             drive: None,
             snapshots: Vec::new(),
+            snapshot_assembler: ReliableSnapshotAssembler::new(),
+            snapshot_transfer_ids: Vec::new(),
+            snapshot_parts_seen: 0,
             reliable: Vec::new(),
             received_disconnect: false,
         }
@@ -260,6 +266,9 @@ impl Client {
         self.token = None;
         self.received_disconnect = false;
         self.pending_commands.clear();
+        self.snapshot_assembler.reset();
+        self.snapshot_transfer_ids.clear();
+        self.snapshot_parts_seen = 0;
     }
 }
 
@@ -588,7 +597,42 @@ impl VirtualNet {
                     return;
                 };
                 if let Ok(events) = endpoint.handle_datagram(now, bytes) {
-                    client.reliable.extend(events.reliable);
+                    for message in events.reliable {
+                        match message {
+                            S2CReliable::SnapshotPart(part) => {
+                                client.snapshot_parts_seen += 1;
+                                if !client.snapshot_transfer_ids.contains(&part.transfer_id) {
+                                    client.snapshot_transfer_ids.push(part.transfer_id);
+                                }
+                                if let Some((transfer_id, packet)) =
+                                    client.snapshot_assembler.push(part).unwrap()
+                                {
+                                    assert_eq!(packet.spawn_count, client.spawn);
+                                    if packet.base_tick.is_none()
+                                        || client
+                                            .snapshots
+                                            .iter()
+                                            .any(|base| Some(base.server_tick) == packet.base_tick)
+                                    {
+                                        let server_tick = packet.server_tick;
+                                        client.snapshots.push(packet);
+                                        endpoint
+                                            .queue_reliable(&C2SReliable::SnapshotApplied {
+                                                transfer_id,
+                                                spawn_count: client.spawn,
+                                                server_tick,
+                                            })
+                                            .unwrap();
+                                    } else {
+                                        endpoint
+                                            .queue_reliable(&C2SReliable::RequestFullSnapshot)
+                                            .unwrap();
+                                    }
+                                }
+                            }
+                            message => client.reliable.push(message),
+                        }
+                    }
                     match events.unreliable {
                         Some(UnreliableBody::Snapshot(packet)) => client.snapshots.push(packet),
                         Some(UnreliableBody::SnapshotFragment(_))
@@ -1315,6 +1359,82 @@ fn actual_two_by_two_bomb_explodes_and_swaps_roles_on_round_sixteen() {
         !switched.attacker,
         "the opening Alpha attack has switched to Beta"
     );
+}
+
+fn large_model_game() -> ServerMatch {
+    let path = "x".repeat(3000);
+    let script = format!(
+        r#"
+        fn spawn_filter() {{ #{{ mode_tag: "freeplay", team_based: false,
+            spawn_pickups: false, max_players_in_team: 0 }} }}
+        fn init(g) {{
+            g.set_world_model(0, "{path}", [0, 0, 0], 0);
+            g.set_world_model(1, "{path}", [1, 0, 0], 0);
+        }}
+        fn tick(g) {{ }}
+        fn on_player_joined(g, id) {{ g.spawn_at(id, [0, 0, 24], 0); }}
+        fn hud(g, id) {{ #{{ gametype: "freeplay", can_shoot: false }} }}
+        "#
+    );
+    test_match(
+        &script,
+        &simple_map(),
+        &world_models(false),
+        common::SyntheticWorld::default(),
+        0xB451,
+    )
+}
+
+#[test]
+fn large_baseline_recovers_under_seeded_loss_and_reordering() {
+    let mut net = VirtualNet::new(
+        large_model_game(),
+        0xB451,
+        LossProfile::SEEDED_IMPAIRED,
+        false,
+        GametypeWire::Freeplay,
+    );
+    net.add_client(0, Team::Alpha, "large-baseline");
+    net.wait_until(1500, |net| {
+        net.clients[0]
+            .snapshots
+            .iter()
+            .any(|packet| packet.base_tick.is_none() && packet.dynamic_models_upserted.len() == 2)
+            && net.clients[0]
+                .snapshots
+                .iter()
+                .any(|packet| packet.base_tick.is_some())
+    });
+    for _ in 0..250 {
+        net.step();
+    }
+    assert!(net.router.stats.dropped > 0);
+    assert!(net.router.stats.duplicated > 0);
+    assert!(net.router.stats.reordered > 0);
+}
+
+#[test]
+fn full_resync_replaces_an_incomplete_reliable_snapshot_transfer() {
+    let mut net = VirtualNet::new(
+        large_model_game(),
+        0xC452,
+        LossProfile::SEEDED_IMPAIRED,
+        false,
+        GametypeWire::Freeplay,
+    );
+    net.add_client(0, Team::Alpha, "resync");
+    net.wait_until(1000, |net| {
+        net.clients[0].snapshot_parts_seen > 0 && net.clients[0].snapshots.is_empty()
+    });
+    net.clients[0].queue_reliable(C2SReliable::RequestFullSnapshot);
+    net.wait_until(1500, |net| {
+        net.clients[0].snapshot_transfer_ids.len() >= 2
+            && net.clients[0]
+                .snapshots
+                .iter()
+                .any(|packet| packet.base_tick.is_some())
+    });
+    assert_eq!(net.core.human_count(), 1);
 }
 
 #[test]

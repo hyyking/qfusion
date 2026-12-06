@@ -6,16 +6,18 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 pub const PROTOCOL_MAGIC: [u8; 4] = *b"QFNP";
-/// Canonical QF network protocol version. Version 4 adds visual-only held-weapon and crouch
-/// state to authorized roster poses. Older wire layouts are intentionally rejected rather than
-/// being misread as the new snapshot contract.
-pub const PROTOCOL_VERSION: u8 = 4;
+/// Canonical QF network protocol version. Version 5 adds reliable multipart snapshots.
+pub const PROTOCOL_VERSION: u8 = 5;
 pub const HEADER_LEN: usize = 28;
 pub const MAX_DATAGRAM: usize = 1200;
 pub const MAX_PAYLOAD: usize = MAX_DATAGRAM - HEADER_LEN;
 pub const MAX_SLOTS: u8 = 64;
 pub const MAX_USERCMD_BATCH: usize = 4;
 pub const MAX_SNAPSHOT_FRAGMENTS: u8 = 4;
+/// Maximum uncompressed snapshot body, independent of reliable-message framing.
+pub const MAX_SNAPSHOT_BYTES: usize = 65_536;
+/// Snapshot data in one ordered reliable message, leaving room for its envelope.
+pub const MAX_SNAPSHOT_PART_BYTES: usize = 800;
 pub const MAX_RELIABLE_MESSAGE: usize = 65536;
 /// Maximum reliable payload carried by one ordered chunk.
 pub const MAX_RELIABLE_CHUNK_DATA: usize = 900;

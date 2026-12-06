@@ -89,6 +89,10 @@ struct Assembly {
     bytes: Vec<u8>,
 }
 
+/// Identifier of a reliable message queued on one channel.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReliableMessageId(u32);
+
 /// Bounded, ordered, selectively acknowledged reliable-message channel.
 pub struct ReliableChannel<Out: ReliableWire, In: ReliableWire> {
     outgoing: VecDeque<OutChunk>,
@@ -223,6 +227,26 @@ impl<Out: ReliableWire, In: ReliableWire> ReliableChannel<Out, In> {
         });
         self.queued_bytes = next_total;
         Ok(ReliableAdmission::Queued)
+    }
+
+    /// Queue a message and return its identifier, or `None` when admission is blocked.
+    pub fn queue_with_class_tracked(
+        &mut self,
+        message: &Out,
+        class: ReliableClass,
+    ) -> Result<Option<ReliableMessageId>, ProtocolError> {
+        let id = ReliableMessageId(self.next_send);
+        match self.queue_with_class(message, class)? {
+            ReliableAdmission::Queued => Ok(Some(id)),
+            ReliableAdmission::Backpressure => Ok(None),
+        }
+    }
+
+    /// Whether a previously queued message still has unacknowledged chunks.
+    pub fn message_pending(&self, id: ReliableMessageId) -> bool {
+        self.messages
+            .iter()
+            .any(|message| message.id == id.0 && !message.complete)
     }
 
     /// Queues a cosmetic message subject to the reserved critical-traffic budget.
@@ -546,6 +570,27 @@ mod tests {
         tx.apply_ack(2, 0b11).unwrap();
         assert!(tx.poll_timeout().is_none());
     }
+
+    #[test]
+    fn tracked_message_completes_only_after_all_chunks_are_acknowledged() {
+        let mut channel = ReliableChannel::<C2SReliable, S2CReliable>::new();
+        let message = C2SReliable::UpdateUserInfo {
+            changed: vec![("k".into(), "x".repeat(1800))],
+        };
+        let id = channel
+            .queue_with_class_tracked(&message, ReliableClass::Critical)
+            .unwrap()
+            .unwrap();
+        let chunks = channel.ready_chunks(MonoTime::ZERO);
+        for chunk in &chunks {
+            channel.mark_sent(chunk.sequence, MonoTime::ZERO);
+        }
+        channel.apply_ack(2, 0b10).unwrap();
+        assert!(channel.message_pending(id));
+        channel.apply_ack(1, 0).unwrap();
+        assert!(!channel.message_pending(id));
+    }
+
     #[test]
     fn rejects_queue_overflow_without_partial_enqueue() {
         let mut channel = ReliableChannel::<C2SReliable, S2CReliable>::new();

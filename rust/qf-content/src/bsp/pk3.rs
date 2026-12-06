@@ -23,6 +23,55 @@ pub fn read_pk3_entry(pk3: &std::path::Path, entry: &str) -> Result<Vec<u8>, Str
     Ok(buf)
 }
 
+/// Reads the last case-insensitive PK3 entry up to `max_bytes`, returning `None` when absent.
+pub fn find_pk3_entry(
+    pk3: &std::path::Path,
+    entry: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    use std::io::Read;
+    let file = std::fs::File::open(pk3).map_err(|error| error.to_string())?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|error| error.to_string())?;
+    let mut matched = None;
+    for index in 0..archive.len() {
+        let file = archive
+            .by_index_raw(index)
+            .map_err(|error| error.to_string())?;
+        if file
+            .name()
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .eq_ignore_ascii_case(entry.trim_start_matches('/'))
+        {
+            matched = Some(index);
+        }
+    }
+    let Some(index) = matched else {
+        return Ok(None);
+    };
+    let file = archive
+        .by_index(index)
+        .map_err(|error| format!("{entry}: {error}"))?;
+    if file.size() > max_bytes as u64 {
+        return Err(format!("{entry} exceeds the {max_bytes}-byte limit"));
+    }
+    let mut data = Vec::new();
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut data)
+        .map_err(|error| error.to_string())?;
+    if data.len() > max_bytes {
+        return Err(format!("{entry} exceeds the {max_bytes}-byte limit"));
+    }
+    Ok(Some(data))
+}
+
+/// Lists map entries in a PK3, retaining their exact archive spelling.
+pub fn list_pk3_bsp_entries(pk3: &std::path::Path) -> Result<Vec<String>, String> {
+    let file = std::fs::File::open(pk3).map_err(|error| error.to_string())?;
+    let archive = zip::ZipArchive::new(file).map_err(|error| error.to_string())?;
+    Ok(map_entries(archive.file_names()))
+}
+
 /// Reads a requested BSP entry, or selects the sole `maps/*.bsp` entry.
 ///
 /// If `entry` is `Some(name)`, that exact ZIP entry name is opened.  If it is
@@ -59,18 +108,7 @@ pub fn read_pk3_bsp(
 }
 
 fn detect_bsp_entry<'a>(entries: impl Iterator<Item = &'a str>) -> Result<String, String> {
-    let candidates: Vec<_> = entries
-        .filter(|entry| {
-            entry.len() > "maps/.bsp".len()
-                && entry
-                    .get(..5)
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("maps/"))
-                && entry
-                    .get(entry.len().saturating_sub(4)..)
-                    .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".bsp"))
-        })
-        .map(str::to_owned)
-        .collect();
+    let candidates = map_entries(entries);
 
     match candidates.as_slice() {
         [entry] => Ok(entry.clone()),
@@ -82,9 +120,24 @@ fn detect_bsp_entry<'a>(entries: impl Iterator<Item = &'a str>) -> Result<String
     }
 }
 
+fn map_entries<'a>(entries: impl Iterator<Item = &'a str>) -> Vec<String> {
+    entries
+        .filter(|entry| {
+            entry.len() > "maps/.bsp".len()
+                && entry
+                    .get(..5)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("maps/"))
+                && entry
+                    .get(entry.len().saturating_sub(4)..)
+                    .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".bsp"))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::detect_bsp_entry;
+    use super::{detect_bsp_entry, find_pk3_entry, list_pk3_bsp_entries};
 
     #[test]
     fn detects_the_only_maps_bsp() {
@@ -110,5 +163,46 @@ mod tests {
         let error = detect_bsp_entry(entries.into_iter()).unwrap_err();
         assert!(error.contains("maps/one.bsp, maps/two.bsp"));
         assert!(error.contains("--entry"));
+    }
+
+    #[test]
+    fn archive_catalog_retains_exact_names_and_bounds_optional_reads() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!(
+            "qf-pk3-catalog-{}-{}.pk3",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut archive = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        for name in [
+            "Maps/Arena.BSP",
+            "maps/second.bsp",
+            "models/other.bsp",
+            "FONTS\\DROIDSANS.TTF",
+        ] {
+            archive
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            archive.write_all(b"map").unwrap();
+        }
+        archive.finish().unwrap();
+        assert_eq!(
+            list_pk3_bsp_entries(&path).unwrap(),
+            ["Maps/Arena.BSP", "maps/second.bsp"]
+        );
+        assert_eq!(
+            find_pk3_entry(&path, "maps/arena.bsp", 3).unwrap(),
+            Some(b"map".to_vec())
+        );
+        assert!(find_pk3_entry(&path, "Maps/Arena.BSP", 2).is_err());
+        assert_eq!(
+            find_pk3_entry(&path, "fonts/DroidSans.ttf", 3).unwrap(),
+            Some(b"map".to_vec())
+        );
+        assert_eq!(find_pk3_entry(&path, "missing", 3).unwrap(), None);
+        std::fs::remove_file(path).unwrap();
     }
 }

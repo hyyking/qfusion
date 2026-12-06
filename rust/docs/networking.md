@@ -1,4 +1,4 @@
-# Networking and QFNP v4
+# Networking and QFNP v5
 
 ## Implemented topology
 
@@ -16,23 +16,29 @@ The protocol is new and custom; it is not compatible with legacy Qfusion/Warsow 
 - **Roster visual state:** an authorized `PlayerRosterPose` carries visual-only `held_weapon: Option<WeaponId>`, `weapon_phase: Option<WeaponState>` (`Ready`, `Firing`, `Reloading`, `SwitchingUp`, `SwitchingDown`), and `crouch: bool`. `crouch` is true only for an exact crouched collision-bound match; transition bounds are not treated as fully crouched. Enemy inventories remain absent; a visible pose never regains its inventory for privacy reasons.
 - **Presentation clock:** `SessionSnapshot.presentation_time` carries the displayed fixed `tick`, its fractional position and the newer `source_tick`; it is presentation metadata, not a teleport or inventory reveal.
 
-## QFNP v4 wire envelope
+## QFNP v5 wire envelope
 
 The protocol constants in `qf-protocol/src/types.rs` are authoritative:
 
 | Property | Value |
 |---|---:|
-| Magic / version | `QFNP` / 4 |
+| Magic / version | `QFNP` / 5 |
 | Header | 28 bytes |
 | Maximum UDP datagram | 1,200 bytes including header |
 | Maximum payload | 1,172 bytes |
 | User-command batch | 1–4 commands |
-| Snapshot fragments | At most 4 datagrams |
+| Ordinary snapshot fragments | At most 4 datagrams |
+| Uncompressed snapshot body | At most 65,536 bytes |
+| Reliable snapshot part data | At most 800 bytes per message |
 | Reliable message | At most 65,536 bytes |
 
 ## Compatibility boundary
 
-QFNP v4 is not compatible with v2/v3 snapshot or session payload layouts. Datagram headers outside version 4 are rejected before body decoding. The server retains a bounded, non-amplifying Hello rejection path for the stable v2/v3 Hello envelope, so structurally valid v2 or v3 clients receive a version-mismatch `ConnectRejected` datagram without the server decoding legacy session bodies. No v2/v3 snapshot body is promoted to v4.
+QFNP v5 is not compatible with v2/v3/v4 session payloads. Datagram headers outside version 5 are rejected before body decoding. The server retains a bounded, non-amplifying Hello rejection path for the stable v2/v3/v4 Hello envelope, so structurally valid older clients receive a version-mismatch `ConnectRejected` datagram without the server decoding legacy session bodies.
+
+Encoded snapshots fitting the ordinary four-fragment path retain packet-ACK baseline tracking. Larger full snapshots and deltas use ordered reliable parts, with at most eight reliable messages pending before more parts are admitted. The receiver validates and assembles one bounded transfer, applies the complete snapshot, then acknowledges its transfer ID, spawn generation and tick. The server pins that recipient's baseline until a newer base is acknowledged, allowing catch-up beyond the normal 256-tick history window. A delta that cannot fit the 65,536-byte body limit falls back to a full snapshot; if the full snapshot also exceeds the limit, the server reports `SnapshotTooLarge` and disconnects only that peer.
+
+There is no additional total transfer deadline. Existing session idle timeouts still apply; a peer exchanging valid traffic without completing a transfer can remain pending indefinitely, with one bounded transfer and pinned baseline per peer. Reliable parts share the ordered channel with control and event messages, so loss or backpressure can delay them.
 
 Integers and floating-point bit patterns use big-endian wire order. Decoders reject unknown tags, invalid UTF-8, trailing bytes, malformed lengths and invalid values. The crate provides codecs and deterministic session logic, not sockets or cryptographic authentication.
 
@@ -40,7 +46,7 @@ Reliable messages include server/map/content metadata and gametype option schema
 
 ## Server and client commands
 
-The following `qf-server --help` output was checked from the existing built executable in this worktree. The server requires `<MAP>` (raw BSP or PK3). Key options include `--bind` (default `0.0.0.0:27960`), `--entry`, repeatable `--game-dir`, `--gametype bomb|freeplay`, `--gametype-script`, `--bots 0..63`, `--enemy`, `--bot-script`, `--max-clients 1..64`, `--snapshot-hz 1..125`, `--password`, `--pure`, `--no-pure`, `--cheats`, `--instagib`, `--http-bind`, `--no-http-content`, `--content-base-url`, `--exit-on-disconnect`, `--idle-timeout-ms`, `--start-match`, `--trace` and `--trace-ticks`.
+The server requires `<MAP>` (raw BSP or PK3). Key options include `--bind` (default `0.0.0.0:27960`), `--entry`, repeatable `--game-dir`, `--gametype bomb|freeplay`, `--gametype-script`, `--bots 0..63`, `--enemy`, `--bot-script`, `--max-clients 1..64`, `--snapshot-hz 1..125`, `--password`, `--pure`, `--no-pure`, `--cheats`, `--instagib`, `--g-knockback-scale`, `--g-self-knockback`, `--http-bind`, `--no-http-content`, `--content-base-url`, `--exit-on-disconnect`, `--idle-timeout-ms`, `--start-match`, `--trace` and `--trace-ticks`.
 
 A PK3 map is pure by default unless `--no-pure` is selected; `--pure` requires a PK3 input. In pure mode the server advertises the allowed pack set as required and constrains its VFS to that set. `--no-pure` does not mean “no map verification”: the selected map pack and map bytes are still checked by the client.
 
@@ -56,7 +62,7 @@ Then connect a client from another terminal:
 qf-client.exe --connect 127.0.0.1:27960 --name Ada --game-dir 'C:\Warsow\basewsw'
 ```
 
-`qf-server --help` and `qf-swarm --help` are the CLI authority. `qf-client` requires exactly one positional map or `--connect`; its generated `--help` includes `--name`, `--password`, `--no-downloads`, `--team`, repeatable `--game-dir`, `--hud`, `--screenshot` and rendering/profiling flags. The executable parser is in `qf-client/src/cli.rs`.
+`qf-server --help` and `qf-swarm --help` are the CLI authority. `qf-client` opens its main menu without a target, or accepts one positional map or `--connect`; screenshots require a target. Its generated `--help` includes `--name`, `--password`, `--no-downloads`, `--team`, repeatable `--game-dir`, `--hud`, `--screenshot` and rendering/profiling flags. The executable parser is in `qf-client/src/cli.rs`.
 
 ## HTTP content and pure VFS
 

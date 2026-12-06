@@ -9,15 +9,15 @@
 //! - [`crate::session`] owns the network-authoritative session and its local-server child.
 //! - [`crate::input`] converts Winit events into held state and client commands.
 //! - [`crate::config`] resolves user configuration paths and parses key bindings.
-//! - [`crate::ui`] contains menu and HUD-layout-editor state drawn through the renderer's canvas.
+//! - [`crate::ui`] contains menu state drawn through the renderer's canvas.
 //! - [`crate::audio`] bridges authoritative network events to the audio system.
 //! - [`crate::telemetry`] initializes console and optional Chrome tracing.
 //! - [`crate::app`] ties the window, renderer, session, input, HUD, UI, and effects together.
 //!
 //! # Lifecycle
 //!
-//! The executable parses tracing and CLI options, then either loads a local BSP/PK3 and starts a
-//! managed `qf-server`, or connects directly to a remote server. Both paths construct a
+//! The executable parses tracing and CLI options, then opens a menu, loads a local BSP/PK3 and
+//! starts a managed `qf-server`, or connects directly to a remote server. Both play paths construct a
 //! [`crate::session::net::NetworkSession`]. The client verifies server content before entering
 //! the active phase; active state, visibility, and player poses come from authoritative network
 //! snapshots. Window close and event-loop exit shut down the network session and local child.
@@ -90,19 +90,19 @@ pub mod frame;
 pub mod hud;
 /// Keyboard, pointer, mouse-wheel, and weapon input state.
 pub mod input;
-/// Headless screenshot generation.
-pub mod screenshot;
-/// Network session, content verification, and recording.
-pub mod session;
 /// Pure Qfusion player base-animation and actor-event classification.
 pub mod player_animation_inputs;
 /// Internal integration for the parallel player-animation runtime track.
 pub(crate) mod player_animation_runtime;
+/// Headless screenshot generation.
+pub mod screenshot;
+/// Network session, content verification, and recording.
+pub mod session;
 /// Local/remote network-only session construction.
 pub mod session_factory;
 /// Console logging and optional profiling trace setup.
 pub mod telemetry;
-/// Menus and the legacy HUD layout editor.
+/// Disconnected and in-game menus.
 pub mod ui;
 /// Snapshot-to-scene dynamic prop and player projection.
 pub mod world_props;

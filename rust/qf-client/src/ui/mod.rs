@@ -1,15 +1,18 @@
-//! UI state for menus and the legacy HUD layout editor.
+//! UI state for disconnected and in-game menus.
 //!
-//! [`crate::ui::UiManager`] owns the currently open menu and optional editor, routes pointer and keyboard
-//! input to those states, and draws them onto the HUD canvas.  Menu actions are represented by
+//! [`crate::ui::UiManager`] owns the currently open menu, routes pointer and keyboard
+//! input to it, and draws it onto the HUD canvas. Menu actions are represented by
 //! [`crate::command::ClientCommand`] values and are applied by the application command handler.
-//! The module re-exports the menu toolkit and editor types used by event handling.
+//! The module re-exports the menu toolkit used by event handling.
 
-pub mod hud_editor;
+pub(crate) mod catalog;
+pub(crate) mod font;
+pub(crate) mod frontend;
 pub mod loadout;
 pub mod menu;
+pub(crate) mod progress;
+pub(crate) mod style;
 
-pub use hud_editor::{EditorKey, EditorOutcome, HudEditor};
 use loadout::authoritative_page_id;
 pub use loadout::options_menu;
 pub use menu::{Bounds, LobbyMenuContext, Menu, MenuItem, MenuKey, UiAction};
@@ -18,15 +21,10 @@ use crate::command::{InputContext, LoadoutMenuId, TeamChoice};
 use crate::hud::layout::HudLayout;
 use qf_render::canvas::{Canvas, Screen};
 
-/// Coordinates the active menu, legacy HUD editor, and cursor overlay.
-///
-/// Exactly one UI mode is intended to be active at a time: the editor supersedes menu input,
-/// and opening or closing the menu/editor transitions the state through the methods below.
+/// Coordinates the active menu and cursor overlay.
 pub struct UiManager {
     /// Current pause, lobby, team, options, sound, or HUD settings menu.
     pub menu: Menu,
-    /// Working legacy HUD layout editor; `None` outside editor mode.
-    pub hud_editor: Option<HudEditor>,
     /// Latest cursor position in screen pixels.
     pub cursor: [f32; 2],
     option_menu_id: Option<LoadoutMenuId>,
@@ -36,7 +34,6 @@ impl Default for UiManager {
     fn default() -> Self {
         Self {
             menu: Menu::pause(),
-            hud_editor: None,
             cursor: [0.0, 0.0],
             option_menu_id: None,
         }
@@ -44,18 +41,15 @@ impl Default for UiManager {
 }
 
 impl UiManager {
-    /// Return whether a menu or HUD editor is currently active.
+    /// Return whether a menu is currently active.
     pub fn is_active(&self) -> bool {
-        self.menu.is_open() || self.hud_editor.is_some()
+        self.menu.is_open()
     }
 
     /// Select the input context for the currently active UI.
     ///
-    /// The HUD editor has priority over a menu, followed by menu, then game.
     pub fn input_context(&self) -> InputContext {
-        if self.hud_editor.is_some() {
-            InputContext::HudEditor
-        } else if self.menu.is_open() {
+        if self.menu.is_open() {
             InputContext::Menu
         } else {
             InputContext::Game
@@ -71,10 +65,8 @@ impl UiManager {
 
     /// Replace the menu with the session-specific lobby/in-game menu and open it.
     ///
-    /// This also clears the HUD editor state.
     pub fn open_in_game(&mut self, ctx: &LobbyMenuContext) {
         self.option_menu_id = None;
-        self.hud_editor = None;
         self.menu = Menu::in_game(ctx);
         self.menu.open();
     }
@@ -147,18 +139,10 @@ impl UiManager {
         self.option_menu_id.as_ref()
     }
 
-    /// Close the menu and create a working HUD layout editor from `layout`.
-    pub fn start_hud_editor(&mut self, layout: &HudLayout) {
-        self.option_menu_id = None;
-        self.menu.close();
-        self.hud_editor = Some(HudEditor::new(layout));
-    }
-
-    /// Close the menu and remove the HUD editor.
+    /// Close the menu.
     pub fn close_menu(&mut self) {
         self.option_menu_id = None;
         self.menu.close();
-        self.hud_editor = None;
     }
 
     /// Update cursor state and hover-highlight the menu.
@@ -166,30 +150,9 @@ impl UiManager {
         self.cursor = cursor;
         self.menu.hover(screen, cursor);
     }
-    /// Update cursor state and forward pointer movement to the active HUD editor.
-    ///
-    /// Returns [`crate::ui::hud_editor::EditorOutcome::None`] when no editor is active.
-    pub fn pointer_move(&mut self, screen: &Screen, cursor: [f32; 2]) -> EditorOutcome {
-        self.cursor = cursor;
-        if let Some(editor) = &mut self.hud_editor {
-            editor.pointer_move(screen, cursor)
-        } else {
-            EditorOutcome::None
-        }
-    }
-    /// Update cursor state and begin an editor drag for an element under the pointer.
-    pub fn pointer_down(&mut self, screen: &Screen, cursor: [f32; 2]) {
-        self.cursor = cursor;
-        if let Some(editor) = &mut self.hud_editor {
-            editor.pointer_down(screen, cursor);
-        }
-    }
-    /// End an active HUD editor or menu slider pointer drag.
+    /// End a menu slider pointer drag.
     pub fn pointer_up(&mut self) {
         self.menu.pointer_up();
-        if let Some(editor) = &mut self.hud_editor {
-            editor.pointer_up();
-        }
     }
 
     /// Update a captured menu slider drag.
@@ -209,23 +172,14 @@ impl UiManager {
     pub fn key(&mut self, key: MenuKey) -> Option<UiAction> {
         self.menu.key(key)
     }
-    /// Route a key to the active HUD editor.
-    ///
-    /// Returns [`crate::ui::hud_editor::EditorOutcome::None`] when no editor is active.
-    pub fn editor_key(&mut self, key: EditorKey) -> EditorOutcome {
-        if let Some(editor) = &mut self.hud_editor {
-            editor.key(key)
-        } else {
-            EditorOutcome::None
-        }
-    }
-
-    /// Draw the open menu and active legacy editor onto a HUD canvas.
+    /// Draw the open menu above the existing HUD canvas.
     pub fn draw(&self, screen: &Screen, canvas: &mut Canvas) {
-        self.menu.draw(screen, Some(self.cursor), canvas);
-        if let Some(editor) = &self.hud_editor {
-            editor.draw(screen, canvas);
+        if self.menu.is_open() {
+            for rect in std::mem::take(&mut canvas.rects) {
+                canvas.draw_solid_rect(rect.x, rect.y, rect.w, rect.h, rect.color);
+            }
         }
+        self.menu.draw(screen, Some(self.cursor), canvas);
     }
 }
 

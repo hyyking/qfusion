@@ -58,9 +58,40 @@ impl Impl {
         exit_on_disconnect: bool,
         idle_timeout: Duration,
     ) -> ServerResult<()> {
+        self.run_with_limit(exit_on_disconnect, idle_timeout, None)
+    }
+
+    pub(crate) fn run_trace_limited(
+        &mut self,
+        exit_on_disconnect: bool,
+        idle_timeout: Duration,
+        trace_ticks: u64,
+    ) -> ServerResult<()> {
+        self.run_with_limit(exit_on_disconnect, idle_timeout, Some(trace_ticks))
+    }
+
+    fn run_with_limit(
+        &mut self,
+        exit_on_disconnect: bool,
+        idle_timeout: Duration,
+        trace_ticks: Option<u64>,
+    ) -> ServerResult<()> {
         let started = Instant::now();
-        let result = self.run_loop(started, exit_on_disconnect, idle_timeout);
-        self.core.inner.shutdown(MonoTime(started.elapsed()));
+        let result = (|| {
+            let trace_limit = if let Some(ticks) = trace_ticks {
+                self.core.tick(MonoTime::ZERO)?;
+                Some((ticks, self.core.game().published_tick()))
+            } else {
+                None
+            };
+            self.run_loop(started, exit_on_disconnect, idle_timeout, trace_limit)
+        })();
+        let shutdown_time = if trace_ticks.is_some() {
+            MonoTime::ZERO
+        } else {
+            MonoTime(started.elapsed())
+        };
+        self.core.inner.shutdown(shutdown_time);
         result
     }
 
@@ -69,9 +100,11 @@ impl Impl {
         started: Instant,
         exit_on_disconnect: bool,
         idle_timeout: Duration,
+        trace_limit: Option<(u64, u32)>,
     ) -> ServerResult<()> {
         let mut buffer = [0_u8; 65_536];
         let mut disconnect_drain_deadline = None;
+        let mut exit_drain_deadline = None;
         let mut retry_deadline = None;
         let mut pending_outbound = None;
         loop {
@@ -128,19 +161,38 @@ impl Impl {
             }
 
             let now = MonoTime(started.elapsed());
-            if exit_on_disconnect {
-                if self.core.ever_had_human() {
-                    if self.core.human_count() == 0 {
-                        let deadline = *disconnect_drain_deadline.get_or_insert_with(|| {
-                            MonoTime(now.0.saturating_add(UDP_DISCONNECT_DRAIN_GRACE))
-                        });
-                        if now.0 >= deadline.0 {
-                            return Ok(());
-                        }
-                    } else {
-                        disconnect_drain_deadline = None;
+            if exit_on_disconnect && self.core.ever_had_human() {
+                if self.core.human_count() == 0 {
+                    let deadline = *disconnect_drain_deadline.get_or_insert_with(|| {
+                        MonoTime(now.0.saturating_add(UDP_DISCONNECT_DRAIN_GRACE))
+                    });
+                    if now.0 >= deadline.0 {
+                        return Ok(());
                     }
-                } else if now.0 >= idle_timeout {
+                } else {
+                    disconnect_drain_deadline = None;
+                }
+            }
+
+            let idle_exit =
+                exit_on_disconnect && !self.core.ever_had_human() && now.0 >= idle_timeout;
+            let trace_exit = trace_limit.is_some_and(|(ticks, initial_tick)| {
+                u64::from(self.core.game().published_tick().wrapping_sub(initial_tick)) >= ticks
+            });
+            if trace_limit.is_none() && idle_exit {
+                return Ok(());
+            }
+            if trace_limit.is_some() && (idle_exit || trace_exit) {
+                let outbound_work_remains = pending_outbound.is_some()
+                    || retry_deadline.is_some()
+                    || outbound_budget_exhausted;
+                let deadline = *exit_drain_deadline.get_or_insert_with(|| {
+                    MonoTime(now.0.saturating_add(UDP_DISCONNECT_DRAIN_GRACE))
+                });
+                if !outbound_work_remains || now.0 >= deadline.0 {
+                    if trace_exit && let Some((trace_ticks, _)) = trace_limit {
+                        tracing::info!(trace_ticks, "trace tick limit reached");
+                    }
                     return Ok(());
                 }
             }
@@ -154,6 +206,7 @@ impl Impl {
                 [
                     self.core.poll_timeout(),
                     disconnect_drain_deadline,
+                    exit_drain_deadline,
                     retry_deadline,
                     idle_deadline,
                     pending_work_deadline,
