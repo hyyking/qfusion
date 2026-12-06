@@ -27,8 +27,6 @@ pub enum InputContext {
     Game,
     /// A menu owns keyboard navigation and character-key global shortcuts are limited.
     Menu,
-    /// The legacy HUD layout editor owns keyboard editing.
-    HudEditor,
     /// A console context reserved by the input-routing API.
     Console,
 }
@@ -46,15 +44,49 @@ pub enum TeamChoice {
     Spectator,
 }
 
-/// Identifiers for the loadout menu and its weapon submenus.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Identifiers for the generic options menu and its schema-defined submenus.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum LoadoutMenuId {
-    /// Top-level loadout menu.
+    /// Top-level options menu.
     Loadout,
-    /// Primary-weapon pair submenu.
-    Primary,
-    /// Secondary-weapon submenu.
-    Secondary,
+    /// Paged submenu for one server-defined option, identified by its owned schema id.
+    Option { id: String, page: usize },
+}
+
+/// Disconnected menu pages.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrontendPage {
+    Main,
+    Online,
+    LocalMode,
+    LocalMaps,
+    LocalRules,
+    Settings,
+    Quit,
+}
+
+/// Editable disconnected-menu fields.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrontendField {
+    Address,
+    Name,
+    Password,
+    ContentDirectory,
+}
+
+/// Actions owned by the disconnected menu.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FrontendCommand {
+    Open(FrontendPage),
+    Edit(FrontendField),
+    ChooseBomb,
+    ChooseFreeplay,
+    SelectMap(usize),
+    RescanMaps,
+    AdjustBots(i8),
+    ToggleDownloads,
+    StartLocal,
+    Connect,
 }
 
 /// An action to apply to the client, session, HUD, or window.
@@ -64,17 +96,23 @@ pub enum ClientCommand {
     ResumeGame,
     /// Request event-loop exit.
     Quit,
+    /// Disconnect the current session and return to the main menu.
+    Disconnect,
+    /// Navigate or submit a disconnected-menu action.
+    Frontend(FrontendCommand),
+    /// An unavailable action with an explanation displayed in the menu.
+    Unavailable(String),
     /// Open the lobby/in-game menu for the current session state.
     OpenPauseMenu,
     /// Return from a submenu or settings screen to the in-game menu.
     BackToPause,
     /// Open HUD settings.
     OpenHudSettings,
-    /// Open the legacy movable HUD layout editor.
-    OpenHudEditor,
+    /// Open sound settings.
+    OpenSoundSettings,
     /// Open the team-selection menu.
     OpenTeamMenu,
-    /// Open the identified loadout menu.
+    /// Open the identified schema-driven options page.
     OpenLoadoutMenu(LoadoutMenuId),
     /// Advance to the next available HUD preset.
     CycleHudPreset,
@@ -98,8 +136,12 @@ pub enum ClientCommand {
     ToggleFullscreen,
     /// Set and report mouse sensitivity to this positive value.
     AdjustSensitivity(f32),
+    /// Set mouse-look sensitivity to a positive finite value.
+    SetSensitivity(f32),
     /// Set the horizontal camera FOV in degrees.
     SetFov(f32),
+    /// Set the master sound gain between `0.0` and `1.0`.
+    SetMasterVolume(f32),
     /// Initialize or play the test menu sound.
     PlayTestSound,
     /// Start or stop movement recording.
@@ -108,16 +150,26 @@ pub enum ClientCommand {
     SetTeam(TeamChoice),
     /// Toggle ready state in modes that support lobby readiness.
     ToggleReady,
-    /// Change the loadout carrier preference.
-    SetCarrierPref(bool),
     /// Cycle the spectator chase target.
     SpectateCycleTarget,
     /// Toggle spectator view mode.
     SpectateToggleMode,
-    /// Select a primary weapon pair from static string identifiers.
-    SetPrimary([&'static str; 2]),
-    /// Select a secondary weapon from a static string identifier.
-    SetSecondary(&'static str),
+    /// Request a server-defined option update; the UI is refreshed only from authoritative values.
+    SetOption {
+        /// Server-declared option command.
+        command: String,
+        /// Arguments encoded for the server option command.
+        args: String,
+    },
+    /// Refresh an open options menu while waiting briefly for an authoritative status update.
+    RefreshOptionsMenu {
+        /// Option command whose authoritative value is being awaited.
+        command: String,
+        /// Requested value; this is never displayed optimistically.
+        args: String,
+        /// Remaining redraws before polling stops.
+        remaining: u8,
+    },
     /// Forward a free-form named command and argument string to the simulation.
     GameCommand {
         /// Game-command name.
@@ -177,5 +229,30 @@ mod tests {
             ]
         );
         assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn generic_option_action_owns_exact_command_and_arguments() {
+        let action = ClientCommand::SetOption {
+            command: "primary".to_owned(),
+            args: "lg eb".to_owned(),
+        };
+        assert_eq!(
+            action,
+            ClientCommand::SetOption {
+                command: "primary".to_owned(),
+                args: "lg eb".to_owned(),
+            }
+        );
+        assert_eq!(
+            LoadoutMenuId::Option {
+                id: "primary".to_owned(),
+                page: 0,
+            },
+            LoadoutMenuId::Option {
+                id: String::from("primary"),
+                page: 0,
+            }
+        );
     }
 }

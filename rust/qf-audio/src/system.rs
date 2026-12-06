@@ -219,7 +219,14 @@ impl<S: SoundSource> AudioSystem<S> {
     /// command. Queue rejection is counted on the [`MixerHandle`] and is available
     /// through [`Self::dropped_commands`] and [`Self::stats`].
     pub fn set_master_volume(&mut self, volume: f32) {
-        self.handle.send(Command::SetMasterVolume(volume));
+        self.try_set_master_volume(volume);
+    }
+
+    /// Attempt to queue a master-volume change, returning whether it was accepted.
+    ///
+    /// A rejected command is counted in the mixer statistics and may be retried by the caller.
+    pub fn try_set_master_volume(&mut self, volume: f32) -> bool {
+        self.handle.send(Command::SetMasterVolume(volume))
     }
 
     /// Sends a listener origin and yaw to the mixer.

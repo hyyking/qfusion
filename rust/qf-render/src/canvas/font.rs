@@ -178,6 +178,8 @@ struct FontKey {
 /// [`crate::canvas::font::FontSystem::upload`] after `take_dirty` becomes true.
 pub struct FontSystem {
     fonts: HashMap<String, Option<FontArc>>,
+    ui_font: Option<FontArc>,
+    ui_bold_font: Option<FontArc>,
     pixels: Vec<u8>,
     placements: HashMap<FontKey, AtlasGlyph>,
     x: usize,
@@ -201,6 +203,8 @@ impl FontSystem {
     pub fn new() -> Self {
         Self {
             fonts: HashMap::new(),
+            ui_font: None,
+            ui_bold_font: None,
             pixels: vec![0; ATLAS_SIZE * ATLAS_SIZE * 4],
             placements: HashMap::new(),
             x: 0,
@@ -238,8 +242,28 @@ impl FontSystem {
         self.font(assets, spec).is_some()
     }
 
+    /// Installs the client UI face independently of the current game-content VFS.
+    pub fn set_ui_font(&mut self, bytes: Vec<u8>, bold: Option<Vec<u8>>) -> Result<(), String> {
+        let font = FontArc::try_from_vec(bytes).map_err(|error| error.to_string())?;
+        let bold = match bold {
+            Some(bytes) => FontArc::try_from_vec(bytes).map_err(|error| error.to_string())?,
+            None => font.clone(),
+        };
+        self.ui_font = Some(font);
+        self.ui_bold_font = Some(bold);
+        self.placements
+            .retain(|key, _| key.path != UI_FONT_PATH && key.path != UI_BOLD_FONT_PATH);
+        Ok(())
+    }
+
     fn font(&mut self, assets: &AssetManager, spec: &FontSpec) -> Option<FontArc> {
         let path = font_path(&spec.family, spec.style);
+        if path == UI_FONT_PATH {
+            return self.ui_font.clone();
+        }
+        if path == UI_BOLD_FONT_PATH {
+            return self.ui_bold_font.clone();
+        }
         self.fonts
             .entry(path.to_string())
             .or_insert_with(|| {
@@ -499,6 +523,11 @@ fn wrap_text(font: &FontArc, size: f32, text: &str, max_width: Option<f32>) -> V
     }
     lines
 }
+/// Family name reserved for the client-owned menu font.
+pub const UI_FONT_FAMILY: &str = "@qfusion-internal-ui";
+const UI_FONT_PATH: &str = "@qfusion-ui";
+const UI_BOLD_FONT_PATH: &str = "@qfusion-ui-bold";
+
 /// Resolves an engine font family and style to an asset path.
 ///
 /// Matching is ASCII-case-insensitive and recognizes known Warsow family names.
@@ -507,6 +536,8 @@ fn wrap_text(font: &FontArc, size: f32, text: &str, max_width: Option<f32>) -> V
 pub fn font_path(family: &str, style: FontStyle) -> &'static str {
     let family = family.to_ascii_lowercase();
     match (family.as_str(), style) {
+        (UI_FONT_FAMILY, FontStyle::Bold | FontStyle::BoldItalic) => UI_BOLD_FONT_PATH,
+        (UI_FONT_FAMILY, _) => UI_FONT_PATH,
         ("con_fontsystemmono" | "droid sans mono", _) => "fonts/DroidSansMono.ttf",
         ("virtue", _) => "fonts/Virtue.ttf",
         ("hemi head" | "hemihead", _) => "fonts/hemihead-bd-it.otf",
@@ -579,6 +610,46 @@ mod tests {
                 .unwrap();
             assert!(!layout.glyphs.is_empty());
         }
+        system
+            .set_ui_font(
+                assets.read("fonts/DroidSans.ttf").unwrap(),
+                Some(assets.read("fonts/DroidSans-Bold.ttf").unwrap()),
+            )
+            .unwrap();
+        let empty_assets = AssetManager::new();
+        for style in [FontStyle::Normal, FontStyle::Bold] {
+            let spec = FontSpec {
+                family: UI_FONT_FAMILY.into(),
+                style,
+                size_px: 24.0,
+            };
+            assert!(system.font_available(&empty_assets, &spec));
+            assert!(
+                !system
+                    .layout(
+                        &empty_assets,
+                        &spec,
+                        HudAlign::default(),
+                        [0.0, 0.0],
+                        [1.0; 4],
+                        false,
+                        None,
+                        "Menu",
+                    )
+                    .unwrap()
+                    .glyphs
+                    .is_empty()
+            );
+        }
+        assert!(system.set_ui_font(vec![0], None).is_err());
+        assert!(system.font_available(
+            &empty_assets,
+            &FontSpec {
+                family: UI_FONT_FAMILY.into(),
+                style: FontStyle::Normal,
+                size_px: 24.0,
+            },
+        ));
         assert!(system.pixels().chunks_exact(4).any(|p| p[3] != 0));
     }
 }

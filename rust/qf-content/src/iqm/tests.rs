@@ -175,6 +175,28 @@ fn parses_synthetic_iqm_and_bakes_a_fixed_pose() {
 }
 
 #[test]
+fn animation_preserves_bind_quaternion_sign_for_qfusion() {
+    let mut bytes = synthetic_iqm([0.0; 3]);
+    let joint = u32::from_le_bytes(bytes[72..76].try_into().unwrap()) as usize;
+    let half_turn = std::f32::consts::FRAC_1_SQRT_2.to_le_bytes();
+    bytes[joint + 28..joint + 32].copy_from_slice(&half_turn);
+    bytes[joint + 32..joint + 36].copy_from_slice(&half_turn);
+    let model = std::sync::Arc::new(parse(&bytes).unwrap());
+    let static_pose = model.bake_frame(0).unwrap();
+    assert!(static_pose.surfaces[0].positions[1].y < -0.9999);
+    let rig = IqmAnimationRig::new(model).unwrap();
+    let frame = IqmFrameSample {
+        old_frame: 0,
+        frame: 0,
+        fraction: 1.0,
+    };
+    let baked = rig.bake(frame, frame, None, &[]).unwrap();
+    let position = baked.surfaces[0].positions[1];
+    assert!(position.x.abs() < 1e-4);
+    assert!(position.y > 0.9999);
+}
+
+#[test]
 fn baking_honors_pose_scale_for_vertices_and_normals() {
     let mut model = parse(&synthetic_iqm([0.0; 3])).unwrap();
     model.poses[0].channel_offset[7..].copy_from_slice(&[2.0, 3.0, 4.0]);

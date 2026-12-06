@@ -12,9 +12,10 @@ use qf_math::Vec3;
 
 use crate::combat::Inventory;
 use crate::combat::player::{START_HEALTH, Team};
+use crate::movement::pmove::PmoveStats;
 use crate::movement::walk::{WalkCommand, WalkPlayer};
 
-use super::components::{Alive, Damageable, Hitbox, Knockback, Slot};
+use super::components::{Alive, Damageable, Hitbox, Knockback, Slot, WeaponReaction};
 
 pub(super) use super::components::{Health, MaxHealth};
 
@@ -25,8 +26,7 @@ mod systems;
 mod tests;
 
 pub(super) use roster_state::{
-    add_roster_player, clear_hud, get_player, hud, movement_locked, player_count, publish_hud,
-    roster_entity, with_player_mut,
+    add_roster_player, get_player, movement_locked, player_count, roster_entity, with_player_mut,
 };
 pub(super) use systems::{step_noclip_players, step_walking_players, sync_player_hitboxes};
 
@@ -63,11 +63,8 @@ pub(super) struct PlayerStats(pub std::collections::BTreeMap<String, i64>);
 #[derive(Resource, Debug)]
 pub(super) struct MovementLock(pub bool);
 
-/// Per-tick published HUD values, by slot.
-#[derive(Resource, Debug, Default)]
-pub(super) struct HudState(
-    pub std::collections::BTreeMap<usize, std::collections::BTreeMap<String, crate::value::Value>>,
-);
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct UnlockedStats(pub Option<PmoveStats>);
 
 /// Slot -> entity, sparse and stable.
 #[derive(Resource, Debug, Default)]
@@ -80,12 +77,14 @@ pub(super) const SLOT_CAPACITY: usize = 64;
 pub(super) type SlotOrder = [Option<Entity>; SLOT_CAPACITY];
 
 pub(super) fn init_resources(world: &mut World) {
-    world.insert_resource(MovementLock(true));
-    world.insert_resource(HudState::default());
+    if !world.contains_resource::<MovementLock>() {
+        world.insert_resource(MovementLock(false));
+    }
     world.insert_resource(SlotIndex::default());
     for (slot, entity) in in_slot_order(world) {
         sync_slot_index(world, usize::from(slot), entity);
     }
+    set_movement_lock(world, true);
 }
 
 fn sync_slot_index(world: &mut World, slot: usize, entity: Entity) {
@@ -110,6 +109,29 @@ pub(super) fn default_walker() -> Walker {
 }
 
 pub(super) fn spawn(world: &mut World, slot: u8, player: WalkPlayer) {
+    spawn_with_teleport(world, slot, player, true);
+}
+
+pub(super) fn spawn_preserving_teleport(world: &mut World, slot: u8, player: WalkPlayer) {
+    spawn_with_teleport(world, slot, player, false);
+}
+
+pub(super) fn clear_weapon_reactions(world: &mut World, entity: Entity) {
+    if let Some(mut walker) = world.get_mut::<Walker>(entity) {
+        walker.0.state.stats.knockback = 0;
+        walker.0.state.stats.stun = 0;
+    }
+    if let Some(mut knockback) = world.get_mut::<Knockback>(entity) {
+        knockback.0 = Vec3::ZERO;
+    }
+    if let Some(mut reaction) = world.get_mut::<WeaponReaction>(entity) {
+        reaction.knockback_timer = None;
+        reaction.stun_actions.clear();
+    }
+}
+
+#[allow(clippy::collapsible_if)]
+fn spawn_with_teleport(world: &mut World, slot: u8, player: WalkPlayer, bump_teleport: bool) {
     assert!(
         usize::from(slot) < SLOT_CAPACITY,
         "player slot exceeds supported capacity"
@@ -117,6 +139,10 @@ pub(super) fn spawn(world: &mut World, slot: u8, player: WalkPlayer) {
     let origin = player.state.origin;
     let mins = player.state.mins;
     let maxs = player.state.maxs;
+    let incoming_stats = player.state.stats;
+    if !world.contains_resource::<MovementLock>() {
+        world.insert_resource(MovementLock(false));
+    }
     let existing = entity_of(world, slot);
     let entity = existing.unwrap_or_else(|| world.spawn_empty().id());
     {
@@ -127,6 +153,7 @@ pub(super) fn spawn(world: &mut World, slot: u8, player: WalkPlayer) {
             entity_mut.insert((
                 Cmd::default(),
                 Knockback::default(),
+                WeaponReaction::default(),
                 Noclip::default(),
                 LastTick::default(),
                 Inventory::default(),
@@ -145,6 +172,9 @@ pub(super) fn spawn(world: &mut World, slot: u8, player: WalkPlayer) {
             }
             if !entity_mut.contains::<Knockback>() {
                 entity_mut.insert(Knockback::default());
+            }
+            if !entity_mut.contains::<WeaponReaction>() {
+                entity_mut.insert(WeaponReaction::default());
             }
             if !entity_mut.contains::<Noclip>() {
                 entity_mut.insert(Noclip::default());
@@ -194,11 +224,33 @@ pub(super) fn spawn(world: &mut World, slot: u8, player: WalkPlayer) {
         }
     }
     sync_slot_index(world, usize::from(slot), entity);
+    super::replication::initialize_player(world, entity, slot);
+    if existing.is_some() && bump_teleport {
+        if let Some(mut seq) = world.get_mut::<super::replication::TeleportSeq>(entity) {
+            seq.0 = seq.0.wrapping_add(1);
+        }
+    }
+    if world
+        .get_resource::<MovementLock>()
+        .is_some_and(|lock| lock.0)
+    {
+        world
+            .entity_mut(entity)
+            .insert(UnlockedStats(Some(incoming_stats)));
+        if let Some(mut walker) = world.get_mut::<Walker>(entity) {
+            apply_locked_stats(&mut walker.0.state.stats);
+        }
+    } else if !world.entity(entity).contains::<UnlockedStats>() {
+        world.entity_mut(entity).insert(UnlockedStats::default());
+    }
     refresh_noclip_players(world);
 }
-
 pub(super) fn despawn(world: &mut World, slot: u8) -> bool {
-    let removed = entity_of(world, slot).is_some_and(|entity| world.despawn(entity));
+    let entity = entity_of(world, slot);
+    let removed = entity.is_some_and(|entity| {
+        super::replication::record_despawn(world, super::replication::NetKey::Player(slot));
+        world.despawn(entity)
+    });
     if removed
         && let Some(mut index) = world.get_resource_mut::<SlotIndex>()
         && let Some(entry) = index.0.get_mut(usize::from(slot))
@@ -211,6 +263,50 @@ pub(super) fn despawn(world: &mut World, slot: u8) -> bool {
     removed
 }
 
+#[allow(clippy::collapsible_if)]
+pub(super) fn set_movement_lock(world: &mut World, locked: bool) {
+    let current = world
+        .get_resource::<MovementLock>()
+        .is_some_and(|value| value.0);
+    if current == locked {
+        return;
+    }
+    if !world.contains_resource::<MovementLock>() {
+        world.insert_resource(MovementLock(locked));
+    } else {
+        world.resource_mut::<MovementLock>().0 = locked;
+    }
+    let entities: Vec<_> = slot_order(world).into_iter().flatten().collect();
+    for entity in entities {
+        if locked {
+            let stats = world
+                .get::<Walker>(entity)
+                .map(|walker| walker.0.state.stats);
+            if let Some(stats) = stats {
+                world.entity_mut(entity).insert(UnlockedStats(Some(stats)));
+                if let Some(mut walker) = world.get_mut::<Walker>(entity) {
+                    apply_locked_stats(&mut walker.0.state.stats);
+                }
+            }
+        } else {
+            let previous = world.get::<UnlockedStats>(entity).and_then(|stats| stats.0);
+            if let Some(stats) = previous {
+                if let Some(mut walker) = world.get_mut::<Walker>(entity) {
+                    walker.0.state.stats = stats;
+                }
+            }
+            world.entity_mut(entity).insert(UnlockedStats(None));
+        }
+    }
+}
+
+fn apply_locked_stats(stats: &mut PmoveStats) {
+    stats.features = 0;
+    stats.no_user_control = stats.no_user_control.max(1);
+    stats.max_speed = 0;
+    stats.jump_speed = 0;
+    stats.dash_speed = 0;
+}
 pub(super) fn refresh_noclip_players(world: &mut World) {
     let has_noclip = world.query::<&Noclip>().iter(world).any(|noclip| noclip.0);
     world.insert_resource(HasNoclipPlayers(has_noclip));

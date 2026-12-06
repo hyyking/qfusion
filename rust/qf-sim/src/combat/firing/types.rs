@@ -17,7 +17,7 @@ pub const PLAYER_MINS: Vec3 = PLAYER_STAND_MINS;
 pub const PLAYER_MAXS: Vec3 = PLAYER_STAND_MAXS;
 /// Legacy conversion factor used by knockback impulses.
 pub const KNOCKBACK_PUSH: f32 = 1000.0 / 200.0;
-/// Maximum knockback impulse applied per individual hit.
+/// Historical per-hit cap retained for compatibility; legacy knockback is uncapped.
 pub const MAX_KNOCKBACK: f32 = 200.0;
 /// Gravity acceleration applied to grenade projectiles, in game units/s^2.
 pub const GRENADE_GRAVITY: f32 = 800.0;
@@ -31,6 +31,48 @@ pub const PROJECTILE_PRESTEP: f32 = 72.0;
 pub const MAX_PROJECTILE_AGE_MS: u32 = 10_000;
 /// RNG substream purpose value used for fire/spread draws.
 pub const RNG_PURPOSE_FIRE: u32 = 0x1000;
+
+/// Server-controlled multipliers for all knockback and weapon-jump self knockback.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KnockbackScales {
+    global: f32,
+    self_knockback: f32,
+}
+
+impl KnockbackScales {
+    /// Creates scales from finite values. Non-positive scales suppress the corresponding push.
+    pub fn new(global: f32, self_knockback: f32) -> Result<Self, &'static str> {
+        if !global.is_finite() {
+            return Err("g_knockback_scale must be finite");
+        }
+        if !self_knockback.is_finite() {
+            return Err("g_self_knockback must be finite");
+        }
+        Ok(Self {
+            global,
+            self_knockback,
+        })
+    }
+
+    /// Multiplier applied to each integer knockback value.
+    pub fn global(self) -> f32 {
+        self.global
+    }
+
+    /// Multiplier applied to eligible self-inflicted weapon splash.
+    pub fn self_knockback(self) -> f32 {
+        self.self_knockback
+    }
+}
+
+impl Default for KnockbackScales {
+    fn default() -> Self {
+        Self {
+            global: 1.0,
+            self_knockback: 1.18,
+        }
+    }
+}
 
 /// One fixed simulation step's explicit firing input.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

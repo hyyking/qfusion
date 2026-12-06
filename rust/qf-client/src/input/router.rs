@@ -1,8 +1,8 @@
 //! Winit event translation from UI/game context into input state and commands.
 //!
 //! Keyboard routing differs by [`crate::command::InputContext`]: menu context allows only named
-//! global shortcuts, game context adds weapon/keybind and look controls, and editor/console
-//! contexts do not route gameplay character keys here.  Pointer and mouse-wheel functions update
+//! global shortcuts, game context adds weapon/keybind and look controls, and the console
+//! contexts do not route gameplay character keys here. Pointer and mouse-wheel functions update
 //! [`crate::input::state::InputState`] but do not perform window grabbing themselves.
 //!
 //! # Example
@@ -58,35 +58,27 @@ pub enum MenuNavKey {
     Up,
     /// Move selection to the next/lower item.
     Down,
+    /// Decrease the selected slider value.
+    Left,
+    /// Increase the selected slider value.
+    Right,
     /// Activate the selected item.
     Activate,
     /// Trigger the menu's back action.
     Back,
 }
 
-/// Logical legacy HUD editor navigation key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EditorNavKey {
-    /// Select the next HUD element.
-    Next,
-    /// Select the previous HUD element.
-    Previous,
-    /// Save the working layout.
-    Save,
-    /// Cancel and restore the original layout.
-    Cancel,
-}
-
 #[allow(clippy::too_many_arguments)]
 /// Route one keyboard event into held state and queued client commands.
 ///
-/// If `code` is present, its pressed/released state is recorded first.  In menu context, only
-/// F11, Alt+Enter, Shift+Escape, and F9 are routed; character keybinds and gameplay actions
+/// In game context, a physical key updates gameplay state before commands are routed. UI contexts
+/// retain only modifier keys for global shortcuts; gameplay keys never enter held state. In menu
+/// context, only F11, Alt+Enter, Shift+Escape, and F9 are routed; character keybinds and gameplay actions
 /// are not.  In game context, the method additionally routes Escape, sensitivity `+`/`-`,
 /// weapon digits/wheel-independent weapon keys, and configurable character commands.
 /// Repeated and released key events do not create one-shot commands.
 ///
-/// `HudEditor` and `Console` contexts receive no routes from this function.
+/// The `Console` context receives no routes from this function.
 pub fn route_keyboard_input(
     state: &mut InputState,
     keybinds: &Keybinds,
@@ -98,7 +90,25 @@ pub fn route_keyboard_input(
     queue: &mut CommandQueue,
 ) {
     if let Some(code) = code {
-        state.update_physical_key(code, element_state);
+        if context == InputContext::Game {
+            state.update_physical_key(code, element_state);
+        } else if matches!(
+            code,
+            KeyCode::ShiftLeft
+                | KeyCode::ShiftRight
+                | KeyCode::AltLeft
+                | KeyCode::AltRight
+                | KeyCode::ControlLeft
+                | KeyCode::ControlRight
+        ) {
+            if element_state == ElementState::Pressed {
+                state.pressed_keys.insert(code);
+            } else {
+                state.pressed_keys.remove(&code);
+            }
+        } else if element_state == ElementState::Released {
+            state.pressed_keys.remove(&code);
+        }
     }
     if context == InputContext::Menu {
         if element_state == ElementState::Pressed && !repeat {
@@ -180,7 +190,7 @@ pub fn translate_keyboard_input(
 ///
 /// Left fire is held only while the window is grabbed and no UI is active.  Pressing left
 /// while not grabbed is left to the host window to acquire grab.  Right mouse updates the
-/// special-action held state independently of grab/UI.
+/// special-action edge only while grabbed and outside UI.
 pub fn route_mouse_input(
     state: &mut InputState,
     button: MouseButton,
@@ -197,7 +207,9 @@ pub fn route_mouse_input(
             );
         }
         MouseButton::Right => {
-            state.right_mouse_down = element_state == ElementState::Pressed;
+            state.set_special_held(
+                element_state == ElementState::Pressed && state.mouse_grabbed && !ui_active,
+            );
         }
         _ => {}
     }
@@ -241,28 +253,17 @@ pub fn route_focused(state: &mut InputState, focused: bool, ui_active: bool) {
 /// Translate a menu logical key into a menu navigation key.
 ///
 /// Enter activates only when Alt is not held, and Escape goes back only when Shift is not
-/// held.  Arrow Up/Down and these modified Enter/Escape cases have no extra action.
+/// held. Arrow keys navigate rows or adjust a selected slider.
 pub fn menu_key_for(logical: &Key, shift: bool, alt: bool) -> Option<MenuNavKey> {
     match logical {
         Key::Named(NamedKey::ArrowUp) => Some(MenuNavKey::Up),
         Key::Named(NamedKey::ArrowDown) => Some(MenuNavKey::Down),
+        Key::Named(NamedKey::Tab) if shift => Some(MenuNavKey::Up),
+        Key::Named(NamedKey::Tab) => Some(MenuNavKey::Down),
+        Key::Named(NamedKey::ArrowLeft) => Some(MenuNavKey::Left),
+        Key::Named(NamedKey::ArrowRight) => Some(MenuNavKey::Right),
         Key::Named(NamedKey::Enter) if !alt => Some(MenuNavKey::Activate),
         Key::Named(NamedKey::Escape) if !shift => Some(MenuNavKey::Back),
-        _ => None,
-    }
-}
-
-/// Translate a HUD editor logical key into an editor navigation/edit operation.
-///
-/// Tab with Shift selects the previous element; Tab normally selects the next.  Enter saves
-/// and Escape cancels.  Other character editing keys are handled by the app-command adapter,
-/// not this function.
-pub fn editor_key_for(logical: &Key, shift: bool) -> Option<EditorNavKey> {
-    match logical {
-        Key::Named(NamedKey::Tab) if shift => Some(EditorNavKey::Previous),
-        Key::Named(NamedKey::Tab) => Some(EditorNavKey::Next),
-        Key::Named(NamedKey::Enter) => Some(EditorNavKey::Save),
-        Key::Named(NamedKey::Escape) => Some(EditorNavKey::Cancel),
         _ => None,
     }
 }
@@ -421,6 +422,27 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn menu_routes_horizontal_arrows_and_tab_navigation() {
+        assert_eq!(
+            menu_key_for(&Key::Named(NamedKey::ArrowLeft), false, false),
+            Some(MenuNavKey::Left)
+        );
+        assert_eq!(
+            menu_key_for(&Key::Named(NamedKey::ArrowRight), false, false),
+            Some(MenuNavKey::Right)
+        );
+        assert_eq!(
+            menu_key_for(&Key::Named(NamedKey::Tab), false, false),
+            Some(MenuNavKey::Down)
+        );
+        assert_eq!(
+            menu_key_for(&Key::Named(NamedKey::Tab), true, false),
+            Some(MenuNavKey::Up)
+        );
+    }
+
     #[test]
     fn mouse_wheel_mouse_and_focus_update_input() {
         let mut state = InputState::new([0.0; 3], 3.0, 100.0);
@@ -432,5 +454,57 @@ mod tests {
         assert_eq!(state.cursor, [12.0, 34.0]);
         route_focused(&mut state, false, false);
         assert!(!state.mouse_grabbed);
+    }
+
+    #[test]
+    fn menu_keys_and_right_click_never_latch_gameplay_input() {
+        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        let binds = Keybinds::default();
+        let mut queue = CommandQueue::default();
+        route_keyboard_input(
+            &mut state,
+            &binds,
+            InputContext::Menu,
+            Some(KeyCode::KeyW),
+            &Key::Character("w".into()),
+            ElementState::Pressed,
+            false,
+            &mut queue,
+        );
+        assert!(!state.pressed_keys.contains(&KeyCode::KeyW));
+        state.set_grab_state(true);
+        route_mouse_input(&mut state, MouseButton::Right, ElementState::Pressed, true);
+        assert!(!state.right_mouse_down);
+        assert!(!state.peek_special_edge());
+    }
+
+    #[test]
+    fn focus_menu_and_generation_changes_clear_all_gameplay_edges() {
+        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        state.set_grab_state(true);
+        state.update_physical_key(KeyCode::Space, ElementState::Pressed);
+        route_mouse_input(&mut state, MouseButton::Right, ElementState::Pressed, false);
+        route_mouse_input(&mut state, MouseButton::Left, ElementState::Pressed, false);
+        assert!(state.peek_action_edges().0);
+        assert!(state.peek_action_edges().1);
+        assert!(state.weapon_input.peek().fire);
+
+        route_focused(&mut state, false, false);
+        assert!(!state.pressed_keys.contains(&KeyCode::Space));
+        assert!(!state.right_mouse_down);
+        assert!(!state.weapon_input.peek().fire);
+        route_focused(&mut state, true, false);
+        assert!(!state.peek_action_edges().0);
+        assert!(!state.peek_action_edges().1);
+
+        state.update_physical_key(KeyCode::KeyW, ElementState::Pressed);
+        state.set_special_held(true);
+        state.weapon_input.set_fire(true);
+        state.on_generation_transition();
+        assert!(!state.pressed_keys.contains(&KeyCode::KeyW));
+        assert!(!state.right_mouse_down);
+        assert!(!state.weapon_input.peek().fire);
+        assert!(!state.peek_action_edges().0);
+        assert!(!state.peek_action_edges().1);
     }
 }

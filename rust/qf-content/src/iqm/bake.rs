@@ -3,7 +3,7 @@ use qf_math::Vec3;
 use super::*;
 use crate::skin::SkinMap;
 
-pub(crate) fn normalize_quaternion(mut rotate: [f32; 4]) -> Option<[f32; 4]> {
+pub(crate) fn normalize_quaternion_preserving_sign(mut rotate: [f32; 4]) -> Option<[f32; 4]> {
     if !rotate.iter().all(|value| value.is_finite()) {
         return None;
     }
@@ -14,17 +14,22 @@ pub(crate) fn normalize_quaternion(mut rotate: [f32; 4]) -> Option<[f32; 4]> {
     for value in &mut rotate {
         *value /= length;
     }
-    if rotate[3] > 0.0 {
-        for value in &mut rotate {
-            *value = -*value;
-        }
-    }
     length = rotate.iter().map(|value| value * value).sum::<f32>().sqrt();
     if !length.is_finite() || length <= 1e-8 {
         None
     } else {
         Some(rotate)
     }
+}
+
+pub(crate) fn normalize_quaternion(rotate: [f32; 4]) -> Option<[f32; 4]> {
+    let mut rotate = normalize_quaternion_preserving_sign(rotate)?;
+    if rotate[3] > 0.0 {
+        for value in &mut rotate {
+            *value = -*value;
+        }
+    }
+    Some(rotate)
 }
 
 #[derive(Clone, Copy)]

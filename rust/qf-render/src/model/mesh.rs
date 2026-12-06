@@ -69,6 +69,7 @@ pub(crate) struct Surface {
     pub(crate) texture_bg: wgpu::BindGroup,
     pub(crate) pipeline: usize,
     pub(crate) blended: bool,
+    pub(crate) iqm_mesh: Option<(usize, [f32; 4])>,
 }
 
 pub(crate) struct Model {
@@ -293,8 +294,24 @@ pub(crate) fn build_surfaces(
             texture_bg,
             pipeline,
             blended: look.blend.is_some(),
+            iqm_mesh: None,
         });
     }
+}
+
+pub(crate) fn iqm_vertices(surface: &IqmBakedSurface, color: [f32; 4]) -> Vec<ModelVertex> {
+    surface
+        .positions
+        .iter()
+        .zip(&surface.normals)
+        .zip(&surface.uvs)
+        .map(|((&position, &normal), &uv)| ModelVertex {
+            position: position.to_array(),
+            normal: normal.to_array(),
+            uv,
+            color,
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -309,6 +326,7 @@ pub(crate) fn build_iqm_surfaces(
     content: &Content,
     textures: &mut HashMap<String, wgpu::TextureView>,
     pipelines: &mut Vec<(PipelineKey, wgpu::RenderPipeline)>,
+    mesh_index: usize,
     surface: &IqmBakedSurface,
     out: &mut Vec<Surface>,
 ) {
@@ -350,18 +368,7 @@ pub(crate) fn build_iqm_surfaces(
                 },
             ],
         });
-        let verts: Vec<ModelVertex> = surface
-            .positions
-            .iter()
-            .zip(&surface.normals)
-            .zip(&surface.uvs)
-            .map(|((&position, &normal), &uv)| ModelVertex {
-                position: position.to_array(),
-                normal: normal.to_array(),
-                uv,
-                color: look.color,
-            })
-            .collect();
+        let verts = iqm_vertices(surface, look.color);
         let vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("IQM vertices"),
             contents: bytemuck::cast_slice(&verts),
@@ -387,6 +394,7 @@ pub(crate) fn build_iqm_surfaces(
             texture_bg,
             pipeline,
             blended: look.blend.is_some(),
+            iqm_mesh: Some((mesh_index, look.color)),
         });
     }
 }

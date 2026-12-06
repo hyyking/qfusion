@@ -1,6 +1,6 @@
 //! Model placement and instance-buffer helpers.
 
-use qf_math::{Mat4, Vec3};
+use qf_math::{Angles, Mat4, Vec3};
 
 use super::mesh::InstanceUniform;
 use super::{BOB_AMPLITUDE, BOB_HZ, DynamicProp, PlacedProp, Prop, SPIN_DEG_PER_SEC, point4};
@@ -65,4 +65,14 @@ pub(crate) fn prop_matrix(prop: &Prop, time: f32) -> Mat4 {
         (prop.yaw_degrees, 0.0)
     };
     Mat4::from_translation_rotation_z(prop.origin + Vec3::Z * bob, yaw.to_radians())
+}
+
+pub(crate) fn root_pitch_roll_matrix([pitch, roll]: [f32; 2]) -> Mat4 {
+    let [forward, left, up] = Angles::new(pitch, 0.0, roll).to_axis().rows;
+    Mat4::from_cols([
+        [forward.x, forward.y, forward.z, 0.0],
+        [left.x, left.y, left.z, 0.0],
+        [up.x, up.y, up.z, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
 }

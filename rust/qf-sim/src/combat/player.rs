@@ -34,8 +34,12 @@ pub enum DamageCause {
     Crush,
     /// Telefrag or equivalent occupant collision.
     Telefrag,
-    /// Falling, world hazards, or another non-player source.
+    /// An otherwise unclassified non-player or world source.
     World,
+    /// Falling damage emitted by predicted movement.
+    WorldFall,
+    /// Lava damage emitted by live player water-level effects.
+    WorldLava,
 }
 
 /// A complete description of damage to apply to one player.

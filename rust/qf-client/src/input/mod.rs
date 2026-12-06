@@ -5,7 +5,7 @@
 //! [`crate::input::weapon`] translates held fire and one-shot weapon selections/cycles into per-tick combat
 //! input.  The router, state, and weapon APIs are also re-exported here for convenience.
 
-/// Winit event routing and keyboard/menu/editor key translation.
+/// Winit event routing and keyboard/menu key translation.
 pub mod router;
 
 /// Consolidated client look and gameplay movement input state.

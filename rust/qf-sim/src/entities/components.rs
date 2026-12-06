@@ -21,7 +21,7 @@ pub(crate) struct AssetRegistry {
     pub references: Arc<[AssetReference]>,
 }
 
-#[derive(Component, Clone, Debug)]
+#[derive(Component, Clone, Debug, PartialEq)]
 pub(crate) struct EntityAssets {
     pub models: Vec<EntityModelReference>,
     pub has_origin: bool,
@@ -74,6 +74,24 @@ pub(crate) struct Damageable(pub bool);
 
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Knockback(pub Vec3);
+
+#[derive(Component, Clone, Debug, Default, PartialEq)]
+pub(crate) struct WeaponReaction {
+    pub knockback_timer: Option<i32>,
+    pub stun_actions: Vec<StunReaction>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StunReaction {
+    Accumulate(i32),
+    Clamp(i32),
+}
+
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct CombatPolicy {
+    pub team_based: bool,
+    pub knockback: crate::combat::KnockbackScales,
+}
 
 /// Optional presentation skin shared by all model-bearing entities.
 #[derive(Component, Clone, Debug, PartialEq, Eq)]
@@ -238,21 +256,6 @@ pub(super) struct SimRng {
 impl SimRng {
     pub fn stream(&self, tick: u64, purpose: u32) -> Rng {
         Rng::substream(self.seed, tick, purpose)
-    }
-}
-
-/// Statefully advancing RNG used by Rhai gametype rules. It lives in the ECS
-/// world, has no wall-clock dependency, and is hashed for replay checkpoints.
-#[derive(Resource)]
-pub(super) struct ScriptRng {
-    pub rng: Rng,
-}
-
-impl ScriptRng {
-    pub fn new(seed: u64) -> Self {
-        Self {
-            rng: Rng::new(seed),
-        }
     }
 }
 

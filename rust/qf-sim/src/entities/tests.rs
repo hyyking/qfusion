@@ -221,11 +221,52 @@ fn player_on_jump_pad_is_launched_deterministically() {
         triggered,
         vec![TriggerEvent::JumpPad {
             entity: 1,
+            actor: None,
+            origin: Vec3::new(0.0, 0.0, 24.0),
             velocity: expected
         }]
     );
     let (again, _, _) = run();
     assert_eq!(again, state);
+}
+
+#[test]
+fn registered_player_slot_is_attributed_without_changing_true_touch_origin() {
+    use crate::combat::player::Team;
+    use crate::movement::player::NoclipPlayer;
+    use crate::sim::{Sim, SimEvent};
+
+    let boxes = Boxes(vec![
+        (Vec3::ZERO, Vec3::ZERO),
+        (Vec3::new(-64.0, -64.0, -8.0), Vec3::new(64.0, 64.0, 8.0)),
+    ]);
+    let entities = [ent(&[
+        ("classname", "trigger_push"),
+        ("model", "*1"),
+        ("angle", "-1"),
+    ])];
+    let mut map = MapEntities::spawn(&entities, &boxes);
+    map.init_roster();
+    assert_eq!(map.add_roster_player(Team::Alpha), 0);
+    let origin = Vec3::new(0.0, 0.0, 24.0);
+    let mut sim = Sim::new(map, 17);
+    sim.add_player(
+        0,
+        WalkPlayer::from_noclip(&NoclipPlayer {
+            position: origin,
+            view_angles: qf_math::ViewAngles::ZERO,
+        }),
+    );
+    sim.tick(&EmptyWorld, &boxes).unwrap();
+
+    let attributed = sim
+        .drain_events()
+        .into_iter()
+        .find_map(|event| match event {
+            SimEvent::Trigger(TriggerEvent::JumpPad { actor, origin, .. }) => Some((actor, origin)),
+            _ => None,
+        });
+    assert_eq!(attributed, Some((Some(0), origin)));
 }
 
 #[test]
@@ -312,9 +353,17 @@ fn teleporter_moves_player_keeping_horizontal_speed_along_destination() {
     assert_eq!(state.pm_time, 1);
     // Delta angles make the next command's view equal the destination view.
     assert_eq!(state.delta_angles, [0, 16384, 0]);
+    let trigger_events = map.drain_events();
     assert!(matches!(
-        map.drain_events().as_slice(),
-        [TriggerEvent::Teleport { entity: 0, .. }]
+        trigger_events.as_slice(),
+        [TriggerEvent::Teleport {
+            entity: 0,
+            actor: None,
+            origin,
+            destination: Destination { origin: destination, .. },
+            ..
+        }] if *origin == Vec3::new(0.0, 0.0, 24.0)
+            && *destination == Vec3::new(1000.0, 2000.0, 3000.0)
     ));
 }
 
@@ -492,7 +541,7 @@ fn unsupported_classnames_are_counted() {
 }
 
 #[test]
-fn ecs_pickups_heal_give_ammo_and_respawn_but_bomb_hides_items() {
+fn ecs_pickups_heal_give_ammo_and_respawn_but_filter_can_hide_items() {
     use crate::combat::WeaponId;
     use crate::combat::pickups::PickupEvent;
     use crate::combat::player::Team;
@@ -504,9 +553,18 @@ fn ecs_pickups_heal_give_ammo_and_respawn_but_bomb_hides_items() {
         ent(&[("classname", "ammo_machinegun"), ("origin", "0 0 0")]),
     ];
     let boxes = Boxes(Vec::new());
-    let bomb_map = MapEntities::spawn_for_gametype(&entities, &boxes, &Gametype::bomb());
-    assert_eq!(bomb_map.entity_visibility(), vec![(0, false), (1, false)]);
-    assert_eq!(bomb_map.trigger_count(), 0);
+    let no_pickups = MapSpawnFilter {
+        mode_tag: "arena".into(),
+        team_based: true,
+        max_players_in_team: 5,
+        spawn_pickups: false,
+    };
+    let filtered_map = MapEntities::spawn_with_filter(&entities, &boxes, &no_pickups);
+    assert_eq!(
+        filtered_map.entity_visibility(),
+        vec![(0, false), (1, false)]
+    );
+    assert_eq!(filtered_map.trigger_count(), 0);
 
     let mut map = MapEntities::spawn(&entities, &boxes);
     map.init_roster();
@@ -944,26 +1002,40 @@ fn target_teleporter_and_killbox_act_on_player_and_occupants() {
 }
 
 #[test]
-fn gametype_filters_follow_g_can_spawn_entity() {
+fn generic_filters_preserve_mode_team_capacity_and_free_for_all_semantics() {
     let boxes = room();
     let entities = [
         ent(&[("classname", "worldspawn"), ("notteam", "1")]),
         ent(&[("classname", "target_relay"), ("notteam", "1")]),
         ent(&[("classname", "target_relay"), ("notfree", "1")]),
-        ent(&[("classname", "target_relay"), ("gametype", "bomb, ctf")]),
-        ent(&[("classname", "target_relay"), ("not_gametype", "BOMB")]),
+        ent(&[("classname", "target_relay"), ("gametype", "arena, ctf")]),
+        ent(&[("classname", "target_relay"), ("not_gametype", "ARENA")]),
         ent(&[("classname", "target_print"), ("message", "hello")]),
     ];
-    let count = |gametype: &Gametype| {
-        let map = MapEntities::spawn_for_gametype(&entities, &boxes, gametype);
-        map.triggers_of("target_relay")
+    let spawned_relays = |filter: &MapSpawnFilter| {
+        MapEntities::spawn_with_filter(&entities, &boxes, filter).triggers_of("target_relay")
     };
-    assert_eq!(count(&Gametype::bomb()), vec![2, 3]);
-    assert_eq!(count(&Gametype::free_for_all()), vec![1, 4]);
-    assert_eq!(count(&Gametype::freeplay()), vec![2, 4]);
-    let mut duel = Gametype::bomb();
-    duel.max_players_in_team = 1;
-    assert_eq!(count(&duel), vec![1, 3]);
+    let team_mode = MapSpawnFilter {
+        mode_tag: "arena".into(),
+        team_based: true,
+        max_players_in_team: 5,
+        spawn_pickups: false,
+    };
+    let free_for_all = MapSpawnFilter::free_for_all();
+    let other_team = MapSpawnFilter {
+        mode_tag: "custom".into(),
+        team_based: true,
+        max_players_in_team: 0,
+        spawn_pickups: true,
+    };
+    let duel = MapSpawnFilter {
+        max_players_in_team: 1,
+        ..team_mode.clone()
+    };
+    assert_eq!(spawned_relays(&team_mode), vec![2, 3]);
+    assert_eq!(spawned_relays(&free_for_all), vec![1, 4]);
+    assert_eq!(spawned_relays(&other_team), vec![2, 4]);
+    assert_eq!(spawned_relays(&duel), vec![1, 3]);
 
     let mut map = MapEntities::spawn(&entities, &boxes);
     assert!(map.activate(5, 0));
@@ -1042,4 +1114,27 @@ fn event_stream_is_deterministic() {
     let first = run();
     assert!(!first.is_empty());
     assert_eq!(first, run());
+}
+
+#[test]
+fn generic_spawn_filter_handles_worldspawn_mode_lists_and_pickup_switch() {
+    let entities = [
+        ent(&[("classname", "worldspawn"), ("notteam", "1")]),
+        ent(&[("classname", "target_relay"), ("notteam", "1")]),
+        ent(&[("classname", "target_relay"), ("notfree", "1")]),
+        ent(&[("classname", "target_relay"), ("gametype", "ARENA, ctf")]),
+        ent(&[("classname", "target_relay"), ("not_gametype", "arena")]),
+        ent(&[("classname", "item_health_small"), ("origin", "0 0 0")]),
+    ];
+    let boxes = room();
+    let mut filter = MapSpawnFilter::new("aReNa", true, false);
+    filter.max_players_in_team = 5;
+    let map = MapEntities::spawn_with_filter(&entities, &boxes, &filter);
+    assert!(map.triggers_of("worldspawn").contains(&0));
+    assert_eq!(map.triggers_of("target_relay"), vec![2, 3]);
+    assert_eq!(map.entity_visibility(), vec![(5, false)]);
+    assert_eq!(
+        map.collect_replication_baseline().lump_visibility,
+        vec![(5, false)]
+    );
 }

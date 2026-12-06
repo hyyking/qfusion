@@ -2190,8 +2190,8 @@ dependencies = [
  "profiling",
  "qf-audio",
  "qf-content",
- "qf-game",
  "qf-math",
+ "qf-protocol",
  "qf-render",
  "qf-sim",
  "serde",
@@ -2217,22 +2217,18 @@ dependencies = [
 ]
 
 [[package]]
-name = "qf-game"
-version = "0.1.0"
-dependencies = [
- "profiling",
- "qf-content",
- "qf-math",
- "qf-sim",
- "rhai",
- "tracing",
-]
-
-[[package]]
 name = "qf-math"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+]
+
+[[package]]
+name = "qf-protocol"
+version = "0.1.0"
+dependencies = [
+ "qf-math",
+ "qf-sim",
 ]
 
 [[package]]
@@ -2250,6 +2246,23 @@ dependencies = [
  "serde",
  "tracing",
  "wgpu",
+]
+
+[[package]]
+name = "qf-server"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "getrandom 0.3.4",
+ "profiling",
+ "qf-content",
+ "qf-math",
+ "qf-protocol",
+ "qf-sim",
+ "rhai",
+ "tracing",
+ "tracing-chrome",
+ "tracing-subscriber",
 ]
 
 [[package]]

@@ -12,8 +12,8 @@
 //! normals, UV pairs, and joints use the arrays and channel layout exposed on
 //! [`IqmVertex`](crate::iqm::IqmVertex), [`IqmJoint`](crate::iqm::IqmJoint), and [`IqmPose`](crate::iqm::IqmPose).  Translation channels contain three
 //! values, rotation channels contain four quaternion components in `x, y, z, w` order,
-//! and scale channels contain three values.  Parsed quaternions are normalized and
-//! canonicalized to a non-positive scalar component.
+//! and scale channels contain three values. Parsed bind quaternions are normalized
+//! while retaining their source sign for Qfusion-compatible bind reconstruction.
 //!
 //! [`IqmModel::bake_frame`](crate::iqm::IqmModel::bake_frame) evaluates one zero-based frame by combining base-joint
 //! transforms, pose channels, and blend weights.  Frame channels are stored as `u16`
@@ -23,10 +23,12 @@
 //! animation configuration text.  `IqmAnimation::framerate` is frames per second, but baking
 //! APIs accept frame indices rather than elapsed time or animation names.
 //!
-//! This is a bounded, static subset rather than a runtime animation graph: it has no
-//! interpolation API, GPU skinning API, or comment/adjoining-format traversal.  The parser
-//! rejects malformed counts and offsets, non-finite floats, invalid parents, unsupported
-//! required vertex formats, and files outside the documented size and table limits.
+//! [`IqmAnimationRig`] decodes and caches skeletal frames for per-instance dual-quaternion
+//! interpolation, upper-body blending, bone rotations, and CPU skinning. It follows
+//! Qfusion's scale-free skeletal transforms; the static baker retains IQM scale. The
+//! module does not own playback clocks or GPU resources. The parser rejects malformed
+//! counts and offsets, non-finite floats, invalid parents, unsupported required vertex
+//! formats, and files outside the documented size and table limits.
 //!
 //! # Examples
 //!
@@ -49,12 +51,14 @@
 //! assert_eq!(parse(&[]) , Err(IqmError::Truncated("header")));
 //! ```
 
+mod animate;
 mod bake;
 mod parse;
 mod parse_impl;
 mod types;
 
-pub(crate) use bake::normalize_quaternion;
+pub use animate::{IqmAnimationRig, IqmBoneRotation, IqmFrameSample};
+pub(crate) use bake::{normalize_quaternion, normalize_quaternion_preserving_sign};
 pub use parse::{parse, standing_frame_from_config};
 pub use types::{
     BakedIqmModel, IqmAnimation, IqmBakedSurface, IqmBounds, IqmError, IqmJoint, IqmMesh, IqmModel,

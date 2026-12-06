@@ -119,7 +119,7 @@ pub struct WeaponDef {
     pub splash_radius: f32,
     /// Minimum splash damage when falloff alone would produce less damage.
     pub splash_min_damage: f32,
-    /// Minimum splash knockback when falloff alone would produce less knockback.
+    /// Minimum knockback used by splash and electrobolt falloff.
     pub splash_min_knockback: f32,
     /// Projectile speed in game units per second; zero identifies instant weapons.
     pub speed: f32,

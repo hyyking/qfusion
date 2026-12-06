@@ -133,7 +133,7 @@ pub struct IqmJoint {
     pub translate: [f32; 3],
     /// Base local rotation as normalized `[x, y, z, w]` quaternion components.
     ///
-    /// Parsed quaternions are canonicalized so their scalar `w` component is not positive.
+    /// Parsed quaternions are normalized while retaining their original sign.
     pub rotate: [f32; 4],
     /// Base local scale as `[x, y, z]`.
     pub scale: [f32; 3],
@@ -252,8 +252,8 @@ pub struct IqmBounds {
 /// Bounded, static representation of an IQM version 2 model.
 ///
 /// The representation separates global geometry tables from mesh ranges and frame/pose
-/// tables.  It provides no playback clock or interpolation state; callers select frame
-/// indexes and use [`IqmModel::bake_frame`](crate::iqm::IqmModel::bake_frame) or [`IqmModel::bake_standing_pose`](crate::iqm::IqmModel::bake_standing_pose) for CPU output.
+/// tables. It provides no playback clock; callers can bake a fixed frame or construct
+/// an [`IqmAnimationRig`](crate::iqm::IqmAnimationRig) for interpolated CPU poses.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IqmModel {
     /// Model name field exposed by the in-memory representation.

@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::helpers::{prop_instance_uniform, prop_matrix};
+use crate::model::helpers::{prop_instance_uniform, prop_matrix, root_pitch_roll_matrix};
 
 #[test]
 fn static_props_do_not_move() {
@@ -64,6 +64,88 @@ fn dynamic_player_props_sort_by_stable_id() {
 }
 
 #[test]
+fn animation_skeletal_root_pitch_uses_entity_angle_convention() {
+    let forward = root_pitch_roll_matrix([90.0, 0.0]).transform_point(Vec3::X);
+    assert!(forward.z < -0.999);
+    assert!(forward.x.abs() < 1e-5);
+}
+
+#[test]
+fn animation_instances_share_model_but_keep_independent_buffers() {
+    let directory = std::env::var_os("QF_BASEWSW")
+        .or_else(|| std::env::var_os("WARSOW_BASEWSW"))
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Program Files (x86)\Warsow 2.1\basewsw"));
+    let archive = directory.join("data0_21pure.pk3");
+    if !archive.is_file() {
+        eprintln!("skipped: {} not found", archive.display());
+        return;
+    }
+    let context = match crate::context::GpuContext::new_headless() {
+        Ok(context) => context,
+        Err(error) => {
+            eprintln!("skipped: no wgpu adapter available: {error}");
+            return;
+        }
+    };
+    let mut assets = qf_content::assets::AssetManager::new();
+    assets.mount_pk3(&archive).unwrap();
+    let mut renderer = ModelRenderer::new(
+        &context.device,
+        &context.queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+        &assets,
+        Vec::new(),
+    );
+    let player = |slot, frame| {
+        let mut prop = DynamicProp::player(
+            slot,
+            qf_content::assets::paths::models::DEFAULT_PLAYER_MODEL.to_owned(),
+            Some(qf_content::assets::paths::models::DEFAULT_PLAYER_SKIN.to_owned()),
+            Vec3::ZERO,
+            0.0,
+            true,
+            GridLight::default(),
+        );
+        let sample = IqmFrameSample {
+            old_frame: frame,
+            frame,
+            fraction: 1.0,
+        };
+        prop.skeletal_pose = Some(SkeletalPose {
+            lower: sample,
+            upper: sample,
+            upper_root: None,
+            rotations: Vec::new(),
+            root_pitch_roll: [0.0; 2],
+        });
+        prop
+    };
+    let players = [player(1, 0), player(2, 20)];
+    renderer.set_dynamic_props(&context.device, &context.queue, &assets, &players);
+    assert_eq!(renderer.skeletal_rigs.len(), 1);
+    assert_eq!(renderer.skeletal_buffers.len(), 2);
+    assert_eq!(
+        renderer.skeletal_buffers[&1].model,
+        renderer.skeletal_buffers[&2].model
+    );
+    assert!(!renderer.skeletal_buffers[&1].vertices.is_empty());
+    assert_ne!(
+        renderer.skeletal_buffers[&1].vertices[0],
+        renderer.skeletal_buffers[&2].vertices[0]
+    );
+    let first_buffer = renderer.skeletal_buffers[&1].vertices[0].clone();
+    renderer.set_dynamic_props(&context.device, &context.queue, &assets, &players[..1]);
+    assert!(renderer.skeletal_buffers.contains_key(&1));
+    assert_eq!(renderer.skeletal_buffers[&1].vertices[0], first_buffer);
+    assert!(!renderer.skeletal_buffers.contains_key(&2));
+    context
+        .device
+        .poll(wgpu::PollType::wait_indefinitely())
+        .unwrap();
+}
+
+#[test]
 fn dynamic_prop_matrix_and_attachment_placement() {
     let dynamic = DynamicProp {
         stable_id: 7,
@@ -73,6 +155,7 @@ fn dynamic_prop_matrix_and_attachment_placement() {
         origin: Vec3::new(10.0, 20.0, 30.0),
         yaw_degrees: 90.0,
         animated: false,
+        skeletal_pose: None,
         visible: true,
         light: GridLight::default(),
     };
@@ -82,6 +165,7 @@ fn dynamic_prop_matrix_and_attachment_placement() {
         model: None,
         prop,
         local,
+        skeletal_id: None,
     };
     assert_eq!(placed.prop.attach_to_tag, dynamic.attach_to_tag);
     assert_eq!(placed.prop.origin, dynamic.origin);
@@ -107,6 +191,7 @@ fn entity_visibility_changes_update_all_matching_props() {
             light: GridLight::default(),
         },
         local: Mat4::IDENTITY,
+        skeletal_id: None,
     };
     let props = [prop(2), prop(7), prop(2)];
     let mut visible = vec![true; props.len()];

@@ -31,16 +31,67 @@ impl PmoveWorld for Wall {
     }
 }
 
+struct PartialWall {
+    half_width: f32,
+    traces: Cell<usize>,
+}
+
+impl PmoveWorld for PartialWall {
+    fn trace(&self, start: Vec3, _: Vec3, _: Vec3, end: Vec3, _: u32) -> PmTrace {
+        self.traces.set(self.traces.get() + 1);
+        if (start.x < 0.0 && end.x >= 0.0) || (start.x > 0.0 && end.x <= 0.0) {
+            let fraction = -start.x / (end.x - start.x);
+            if start.lerp(end, fraction).y.abs() <= self.half_width {
+                let mut trace = PmTrace::miss(end);
+                trace.fraction = fraction;
+                trace.end_position = start.lerp(end, fraction);
+                trace.plane_normal = if start.x < 0.0 { -Vec3::X } else { Vec3::X };
+                return trace;
+            }
+        }
+        PmTrace::miss(end)
+    }
+
+    fn point_contents(&self, _: Vec3) -> u32 {
+        0
+    }
+}
+
+struct SurfaceWall;
+
+impl PmoveWorld for SurfaceWall {
+    fn trace(&self, start: Vec3, _: Vec3, _: Vec3, end: Vec3, _: u32) -> PmTrace {
+        let wall = Bounds::new(Vec3::new(0.0, -15.0, -1000.0), Vec3::new(2.0, 15.0, 1000.0));
+        let mut trace = PmTrace::miss(end);
+        if wall.contains(start) {
+            trace.fraction = 0.0;
+            trace.start_solid = true;
+        } else if let Some(fraction) = wall.intersect_segment(start, end)
+            && fraction < 1.0
+        {
+            trace.fraction = fraction;
+            trace.end_position = start.lerp(end, fraction);
+        }
+        trace
+    }
+
+    fn point_contents(&self, _: Vec3) -> u32 {
+        0
+    }
+}
+
 #[derive(Default)]
 struct RecordingWorld {
     mins: Cell<Vec3>,
     maxs: Cell<Vec3>,
+    start: Cell<Vec3>,
 }
 
 impl PmoveWorld for RecordingWorld {
-    fn trace(&self, _: Vec3, mins: Vec3, maxs: Vec3, end: Vec3, _: u32) -> PmTrace {
+    fn trace(&self, start: Vec3, mins: Vec3, maxs: Vec3, end: Vec3, _: u32) -> PmTrace {
         self.mins.set(mins);
         self.maxs.set(maxs);
+        self.start.set(start);
         PmTrace::miss(end)
     }
 
@@ -198,8 +249,10 @@ fn projectile_timeout_and_direct_hits_detonate() {
         velocity: Vec3::ZERO,
         age_ms: 1242,
     };
+    let (timeout, impact) = step_projectile_with_impact(&mut timed, &[], &Wall, 8);
+    assert!(!impact);
     assert!(matches!(
-        step_projectile(&mut timed, &[], &Wall, 8),
+        timeout,
         ProjectileStepOutcome::Detonate { victim: None, .. }
     ));
 
@@ -219,8 +272,10 @@ fn projectile_timeout_and_direct_hits_detonate() {
             Vec3::splat(0.5),
         ),
     };
+    let (collision, impact) = step_projectile_with_impact(&mut direct, &[hit], &Wall, 8);
+    assert!(impact);
     assert!(matches!(
-        step_projectile(&mut direct, &[hit], &Wall, 8),
+        collision,
         ProjectileStepOutcome::Detonate {
             victim: Some(CombatTarget::Player(7)),
             ..
@@ -242,17 +297,284 @@ fn splash_preserves_distance_falloff_los_self_ratio_and_knockback() {
     )
     .unwrap();
     assert!(effect.damage > 0.0 && effect.damage < RocketLauncher.def().damage);
-    assert_eq!(effect.knockback, 35.0);
+    assert!((effect.knockback - 42.387).abs() < 0.001);
+    let expected_stun = 1.0 + (RocketLauncher.def().stun - 1.0) * (10.0_f32 / 84.0).sqrt();
+    assert!((effect.stun - expected_stun).abs() < 0.01);
+    assert!((effect.damage - 37.602_62).abs() < 0.001);
     assert!(effect.push_direction.x > 0.0);
     assert_eq!(
         knockback_delta(Vec3::ZERO, Vec3::X, 1000.0),
-        Vec3::X * 1000.0
+        Vec3::X * 5000.0
     );
 
     let player_origin = Vec3::new(25.0, 0.0, 0.0);
     assert_eq!(
         eval_radius_damage_player(Vec3::ZERO, player_origin, 100.0, 80.0, true, &Wall),
         Some(60.0)
+    );
+}
+
+#[test]
+fn legacy_splash_damage_and_stun_use_capsule_falloff_and_minima() {
+    let bounds = Bounds::at(Vec3::ZERO, PLAYER_MINS, PLAYER_MAXS);
+    for (center, expected_damage, expected_stun) in [
+        (Vec3::ZERO, 90.0, 1250.0),
+        (Vec3::new(58.0, 0.0, 0.0), 66.568_54, 884.176_4),
+        (Vec3::new(100.0, 0.0, 0.0), 10.0, 1.0),
+        (Vec3::new(117.0, 0.0, 0.0), 10.0, 1.0),
+    ] {
+        let effect = eval_splash_target(
+            bounds,
+            &Wall,
+            RocketLauncher,
+            0,
+            center,
+            CombatTarget::Player(1),
+            None,
+        )
+        .unwrap();
+        assert!(
+            (effect.damage - expected_damage).abs() < 0.001,
+            "{center:?}"
+        );
+        assert!((effect.stun - expected_stun).abs() < 0.001, "{center:?}");
+    }
+
+    assert_eq!(
+        eval_splash_target(
+            bounds,
+            &Wall,
+            RocketLauncher,
+            0,
+            Vec3::new(117.01, 0.0, 0.0),
+            CombatTarget::Player(1),
+            None,
+        ),
+        None
+    );
+
+    let effect = |target| {
+        eval_splash_target(
+            bounds,
+            &Wall,
+            Plasmagun,
+            0,
+            Vec3::new(30.0, 0.0, 0.0),
+            CombatTarget::Player(target),
+            None,
+        )
+        .unwrap()
+    };
+    assert!((effect(0).damage - effect(1).damage * 0.5).abs() < 0.001);
+}
+
+#[test]
+fn splash_visibility_checks_offsets_and_propagates_around_obstacles() {
+    let bounds = Bounds::at(Vec3::new(35.0, 0.0, 0.0), PLAYER_MINS, PLAYER_MAXS);
+    let evaluate = |world: &PartialWall| {
+        eval_splash_target(
+            bounds,
+            world,
+            RocketLauncher,
+            0,
+            Vec3::new(-35.0, 0.0, 0.0),
+            CombatTarget::Player(1),
+            None,
+        )
+    };
+
+    let side_visible = PartialWall {
+        half_width: 5.0,
+        traces: Cell::new(0),
+    };
+    assert!(evaluate(&side_visible).is_some());
+    assert!(side_visible.traces.get() <= 5);
+
+    let around_corner = PartialWall {
+        half_width: 15.0,
+        traces: Cell::new(0),
+    };
+    assert!(evaluate(&around_corner).is_some());
+    assert!(around_corner.traces.get() > 5);
+
+    let targets: Vec<_> = [
+        Vec3::new(35.0, 0.0, 0.0),
+        Vec3::new(35.0, 2.0, 0.0),
+        Vec3::new(-70.0, 0.0, 0.0),
+        Vec3::new(200.0, 0.0, 0.0),
+    ]
+    .into_iter()
+    .map(|origin| SplashTarget {
+        bounds: Bounds::at(origin, PLAYER_MINS, PLAYER_MAXS),
+        origin,
+    })
+    .collect();
+    assert_eq!(
+        splash_visibility(
+            &around_corner,
+            Vec3::new(-35.0, 0.0, 0.0),
+            None,
+            100.0,
+            &targets,
+        ),
+        [true, true, true, false]
+    );
+
+    let sealed = PartialWall {
+        half_width: 1000.0,
+        traces: Cell::new(0),
+    };
+    assert_eq!(evaluate(&sealed), None);
+}
+
+#[test]
+fn splash_visibility_offsets_impact_rays_and_propagates_from_surface() {
+    let target = SplashTarget {
+        bounds: Bounds::at(Vec3::new(70.0, 0.0, 0.0), PLAYER_MINS, PLAYER_MAXS),
+        origin: Vec3::new(70.0, 0.0, 0.0),
+    };
+    let recording = RecordingWorld::default();
+    assert_eq!(
+        splash_visibility(&recording, Vec3::ZERO, Some(-Vec3::X), 100.0, &[target]),
+        [true]
+    );
+    assert_eq!(recording.start.get(), -Vec3::X * 9.0);
+    assert_eq!(
+        splash_visibility(&SurfaceWall, Vec3::ZERO, Some(-Vec3::X), 100.0, &[target]),
+        [true]
+    );
+}
+
+#[test]
+fn legacy_splash_knockback_matches_enemy_and_self_impulses() {
+    let bounds = Bounds::at(Vec3::ZERO, PLAYER_MINS, PLAYER_MAXS);
+    let center = Vec3::new(58.0, 0.0, 0.0);
+    let enemy = eval_splash_target(
+        bounds,
+        &Wall,
+        RocketLauncher,
+        0,
+        center,
+        CombatTarget::Player(1),
+        None,
+    )
+    .unwrap();
+    let owner = eval_splash_target(
+        bounds,
+        &Wall,
+        RocketLauncher,
+        0,
+        center,
+        CombatTarget::Player(0),
+        None,
+    )
+    .unwrap();
+
+    assert!((enemy.knockback - 51.25).abs() < 0.001);
+    assert!((owner.knockback - 60.475).abs() < 0.001);
+    assert!((enemy.push_direction - Vec3::new(-0.895_659, 0.0, 0.444_741)).length() < 0.0001);
+    assert!(
+        (knockback_delta(Vec3::ZERO, enemy.push_direction, enemy.knockback)
+            - Vec3::new(-228.393, 0.0, 113.409))
+        .length()
+            < 0.01
+    );
+    assert!(
+        (knockback_delta(Vec3::ZERO, owner.push_direction, owner.knockback)
+            - Vec3::new(-268.698, 0.0, 133.422))
+        .length()
+            < 0.01
+    );
+}
+
+#[test]
+fn legacy_splash_knockback_uses_crouched_bounds_and_capsule_edges() {
+    let crouched = Bounds::at(Vec3::ZERO, PLAYER_CROUCH_MINS, PLAYER_CROUCH_MAXS);
+    let effect = eval_splash_target(
+        crouched,
+        &Wall,
+        RocketLauncher,
+        0,
+        Vec3::new(58.0, 0.0, 0.0),
+        CombatTarget::Player(1),
+        None,
+    )
+    .unwrap();
+    assert!((effect.knockback - 51.25).abs() < 0.001);
+    assert!((effect.push_direction - Vec3::new(-58.0, 0.0, 9.0).normalized()).length() < 0.0001);
+
+    let standing = Bounds::at(Vec3::ZERO, PLAYER_MINS, PLAYER_MAXS);
+    for center in [Vec3::new(100.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 28.8)] {
+        let effect = eval_splash_target(
+            standing,
+            &Wall,
+            RocketLauncher,
+            0,
+            center,
+            CombatTarget::Player(1),
+            None,
+        )
+        .unwrap();
+        assert_eq!(effect.push_direction, Vec3::ZERO);
+        assert_eq!(
+            knockback_delta(Vec3::ZERO, effect.push_direction, effect.knockback),
+            Vec3::ZERO
+        );
+    }
+
+    let instagun = eval_splash_target(
+        standing,
+        &Wall,
+        Instagun,
+        0,
+        Vec3::new(79.0, 0.0, 0.0),
+        CombatTarget::Player(0),
+        None,
+    )
+    .unwrap();
+    assert!((instagun.knockback - 1.022_949_2).abs() < 0.0001);
+}
+
+#[test]
+fn legacy_splash_knockback_self_boost_applies_only_to_weapon_jump_projectiles() {
+    let bounds = Bounds::at(Vec3::ZERO, PLAYER_MINS, PLAYER_MAXS);
+    for (weapon, expected_scale) in [
+        (Gunblade, 1.18),
+        (GrenadeLauncher, 1.18),
+        (RocketLauncher, 1.18),
+        (Plasmagun, 1.18),
+        (Shockwave, 1.0),
+        (Instagun, 1.0),
+    ] {
+        let effect = |target| {
+            eval_splash_target(
+                bounds,
+                &Wall,
+                weapon,
+                0,
+                Vec3::new(20.0, 0.0, 0.0),
+                CombatTarget::Player(target),
+                None,
+            )
+            .unwrap()
+        };
+        assert!(
+            (effect(0).knockback - effect(1).knockback * expected_scale).abs() < 0.001,
+            "{weapon:?}"
+        );
+    }
+}
+
+#[test]
+fn legacy_knockback_uses_integer_units_without_a_cap() {
+    assert_eq!(
+        knockback_delta(Vec3::ZERO, Vec3::X * 4.0, 51.99),
+        Vec3::X * 255.0
+    );
+    assert_eq!(knockback_delta(Vec3::ZERO, Vec3::X, 0.99), Vec3::ZERO);
+    assert_eq!(
+        knockback_delta(Vec3::ZERO, Vec3::X, 250.0),
+        Vec3::X * 1250.0
     );
 }
 
@@ -336,11 +658,11 @@ fn splash_can_skip_the_direct_victim_and_respects_los() {
 }
 
 #[test]
-fn knockback_cap_is_applied_per_accumulated_hit() {
+fn knockback_accumulates_without_a_per_hit_cap() {
     let first = knockback_delta(Vec3::ZERO, Vec3::X, 250.0);
     let second = knockback_delta(first, Vec3::X, 250.0);
-    assert_eq!(first, Vec3::X * 1000.0);
-    assert_eq!(second, Vec3::X * 2000.0);
+    assert_eq!(first, Vec3::X * 1250.0);
+    assert_eq!(second, Vec3::X * 2500.0);
 }
 
 #[test]
