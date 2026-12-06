@@ -44,7 +44,7 @@ impl Impl {
             && let Some(ServerSlot::Human(peer)) = self.slots.get_mut(index)
             && let Some(active) = peer.active_mut()
         {
-            acknowledge_snapshots(active, latest, bits, &self.frames);
+            acknowledge_snapshots(active, latest, bits, &self.game);
         }
         let mut remaining_reliable = Vec::with_capacity(reliable.len());
         for message in reliable {

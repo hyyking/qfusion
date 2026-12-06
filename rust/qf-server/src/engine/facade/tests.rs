@@ -1,11 +1,11 @@
 use super::{
-    BotSnapshotProjection, PlayerProjection, SimEvent, missing_walk_command, sanitize_decision,
-    sanitize_walk,
+    BotSnapshotProjection, PlayerProjection, SampledActions, missing_walk_command,
+    sanitize_decision, sanitize_walk,
 };
 use crate::bot::{BotContext, BotDecision, BotProgram, RhaiBotHost};
-use crate::gametype::{HudValues, RhaiGametypeHost, ScriptValue};
+use crate::gametype::{GametypeContext, GametypeProgram, HudValues, RhaiGametypeHost, ScriptValue};
 use crate::test_world::EmptyWorld;
-use crate::{ServerConfig, ServerMatch, ServerResult};
+use crate::{MatchCommand, ServerConfig, ServerMatch, ServerResult};
 use qf_content::bsp::entities::Entity;
 use qf_math::{Angles, Vec3, ViewAngles};
 use qf_protocol::{NetGameEvent, ServerFlags, SlotId};
@@ -19,6 +19,41 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
+
+fn pending_damage(request: qf_sim::combat::DamageRequest) -> super::PendingDamage {
+    super::PendingDamage {
+        request,
+        life_revision: None,
+    }
+}
+
+fn damage_contract_match(source: &str, players: u8) -> ServerMatch {
+    let world = Arc::new(EmptyWorld);
+    let mut game = ServerMatch::with_world(
+        ServerConfig {
+            seed: 11,
+            max_clients: players,
+            flags: ServerFlags {
+                pure: false,
+                cheats: false,
+                instagib: false,
+            },
+        },
+        world.clone(),
+        world,
+        &[],
+        &[],
+        Box::new(RhaiGametypeHost::compile(source).unwrap()),
+    )
+    .unwrap();
+    for slot in 0..players {
+        game.add_human(SlotId::new(slot).unwrap(), format!("p{slot}"), Team::Alpha)
+            .unwrap();
+    }
+    game.tick(&[]).unwrap();
+    game.drain_events();
+    game
+}
 
 #[derive(Default)]
 struct VisibilityWorld {
@@ -131,6 +166,132 @@ fn spatial_privacy_match(world: Arc<VisibilityWorld>) -> ServerMatch {
         .unwrap();
     game.tick(&[]).unwrap();
     game
+}
+
+#[test]
+fn committed_recipient_policy_survives_live_changes_and_hold_expiry() {
+    #[derive(Default)]
+    struct CompleteWall(std::sync::atomic::AtomicBool);
+    impl PmoveWorld for CompleteWall {
+        fn trace(&self, start: Vec3, mins: Vec3, maxs: Vec3, end: Vec3, _: u32) -> PmTrace {
+            let mut trace = PmTrace::miss(end);
+            if self.0.load(Ordering::Relaxed)
+                && mins == Vec3::ZERO
+                && maxs == Vec3::ZERO
+                && ((start.x < 400.0 && end.x > 400.0) || (end.x < 400.0 && start.x > 400.0))
+            {
+                trace.fraction = (400.0 - start.x) / (end.x - start.x);
+                trace.end_position = start.lerp(end, trace.fraction);
+                trace.contents = qf_sim::movement::pmove::CONTENTS_SOLID;
+            }
+            trace
+        }
+        fn point_contents(&self, _: Vec3) -> u32 {
+            0
+        }
+    }
+    impl BrushModels for CompleteWall {
+        fn model_bounds(&self, _: usize) -> Option<(Vec3, Vec3)> {
+            None
+        }
+        fn box_touches_model(&self, _: usize, _: Vec3, _: Vec3, _: Vec3) -> bool {
+            false
+        }
+    }
+
+    let script = r#"
+        fn spawn_filter() { #{ mode_tag: "frozen-visibility", team_based: true, spawn_pickups: false, max_players_in_team: 0 } }
+        fn init(g) { }
+        fn tick(g) { }
+        fn on_player_joined(g, id) {
+            if id == 0 { g.spawn_at(id, [0.0, 0.0, 80.0], 0.0); }
+            else { g.spawn_at(id, [800.0, 0.0, 80.0], 180.0); }
+        }
+    "#;
+    let world = Arc::new(CompleteWall::default());
+    let mut game = ServerMatch::with_world(
+        ServerConfig {
+            seed: 1,
+            max_clients: 2,
+            flags: ServerFlags {
+                pure: false,
+                cheats: false,
+                instagib: false,
+            },
+        },
+        world.clone(),
+        world.clone(),
+        &[],
+        &[],
+        Box::new(RhaiGametypeHost::compile(script).unwrap()),
+    )
+    .unwrap();
+    let viewer = SlotId::new(0).unwrap();
+    let target = SlotId::new(1).unwrap();
+    game.add_human(viewer, "viewer".into(), Team::Alpha)
+        .unwrap();
+    game.add_human(target, "target".into(), Team::Beta).unwrap();
+    let base = game.step(&[]).unwrap();
+    assert!(Arc::ptr_eq(&base, &game.latest_publication().unwrap()));
+    let original = base
+        .snapshot_for_recipient(None, viewer)
+        .unwrap()
+        .roster
+        .find(target)
+        .unwrap()
+        .to_owned();
+    assert!(original.pose.is_some());
+
+    world.0.store(true, Ordering::Relaxed);
+    assert!(Arc::ptr_eq(&base, &game.latest_publication().unwrap()));
+    let projections = game.inner.live_player_projections();
+    let (wire, lookahead) = game
+        .inner
+        .wire_visibility_matrix(&projections, game.inner.sim.map().mover_poses());
+    assert!(
+        !wire[1] && !lookahead[1],
+        "viewer={:?} target={:?} wire={} lookahead={}",
+        projections[&0].pmove.origin,
+        projections[&1].pmove.origin,
+        wire[1],
+        lookahead[1]
+    );
+    let mut held = game.step(&[]).unwrap();
+    for _ in 0..31 {
+        held = game.step(&[]).unwrap();
+    }
+    assert!(
+        held.snapshot_for_recipient(None, viewer)
+            .unwrap()
+            .roster
+            .find(target)
+            .unwrap()
+            .to_owned()
+            .pose
+            .is_some()
+    );
+    let current = game.step(&[]).unwrap();
+    assert!(Arc::ptr_eq(&current, &game.latest_publication().unwrap()));
+    let recipient = current.snapshot_for_recipient(Some(&base), viewer).unwrap();
+    assert!(
+        recipient
+            .roster
+            .find(target)
+            .unwrap()
+            .to_owned()
+            .pose
+            .is_none()
+    );
+    assert_eq!(
+        recipient
+            .base
+            .unwrap()
+            .roster
+            .find(target)
+            .unwrap()
+            .to_owned(),
+        original
+    );
 }
 
 fn spatial_test_players(game: &ServerMatch) -> BTreeMap<u8, PlayerProjection> {
@@ -251,7 +412,15 @@ fn loop_test_entity(properties: &[(&str, &str)]) -> Entity {
 }
 
 fn loop_test_match(world: Arc<VisibilityWorld>, entities: &[Entity]) -> ServerMatch {
-    let game_type = RhaiGametypeHost::compile(LOOP_TEST_SCRIPT).unwrap();
+    loop_test_match_with_script(world, entities, LOOP_TEST_SCRIPT)
+}
+
+fn loop_test_match_with_script(
+    world: Arc<VisibilityWorld>,
+    entities: &[Entity],
+    script: &str,
+) -> ServerMatch {
+    let game_type = RhaiGametypeHost::compile(script).unwrap();
     ServerMatch::with_world(
         ServerConfig {
             seed: 0xD_77,
@@ -269,6 +438,317 @@ fn loop_test_match(world: Arc<VisibilityWorld>, entities: &[Entity]) -> ServerMa
         Box::new(game_type),
     )
     .unwrap()
+}
+
+struct LegacyHudProbe {
+    hud_calls: Arc<AtomicUsize>,
+    batches: Arc<(AtomicUsize, AtomicUsize)>,
+}
+
+impl GametypeProgram for LegacyHudProbe {
+    fn spawn_filter(&mut self) -> ServerResult<qf_sim::entities::MapSpawnFilter> {
+        Ok(qf_sim::entities::MapSpawnFilter {
+            mode_tag: "legacy-hud-probe".into(),
+            team_based: false,
+            spawn_pickups: false,
+            max_players_in_team: 0,
+            map_category: None,
+            teammate_stun: None,
+        })
+    }
+
+    fn init(&mut self, _g: &mut GametypeContext<'_>) -> ServerResult<()> {
+        Ok(())
+    }
+    fn tick(&mut self, _g: &mut GametypeContext<'_>) -> ServerResult<()> {
+        Ok(())
+    }
+
+    fn hud(&mut self, _g: &mut GametypeContext<'_>, _slot: u8) -> ServerResult<HudValues> {
+        self.hud_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(BTreeMap::from([("can_shoot".into(), Value::Bool(true))]))
+    }
+
+    fn begin_read_batch(&mut self) {
+        self.batches.0.fetch_add(1, Ordering::Relaxed);
+    }
+    fn end_read_batch(&mut self) {
+        self.batches.1.fetch_add(1, Ordering::Relaxed);
+    }
+    fn state_hash(&self) -> u64 {
+        0
+    }
+}
+
+#[test]
+fn legacy_hud_is_sampled_once_and_read_batch_extension_hooks_remain_active() {
+    let hud_calls = Arc::new(AtomicUsize::new(0));
+    let batches = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+    let world = Arc::new(VisibilityWorld::default());
+    let mut game = ServerMatch::with_world(
+        ServerConfig {
+            seed: 1,
+            max_clients: 4,
+            flags: ServerFlags {
+                pure: false,
+                cheats: false,
+                instagib: false,
+            },
+        },
+        world.clone(),
+        world,
+        &[],
+        &[],
+        Box::new(LegacyHudProbe {
+            hud_calls: hud_calls.clone(),
+            batches: batches.clone(),
+        }),
+    )
+    .unwrap();
+    let before = batches.0.load(Ordering::Relaxed);
+    game.add_human(SlotId::new(0).unwrap(), "legacy".into(), Team::Alpha)
+        .unwrap();
+    game.tick(&[]).unwrap();
+    assert_eq!(hud_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(batches.0.load(Ordering::Relaxed), before + 1);
+    assert_eq!(batches.1.load(Ordering::Relaxed), before + 1);
+    game.tick(&[]).unwrap();
+    assert_eq!(hud_calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn explicit_round_reset_ignores_hud_and_preserves_loop_order_and_visibility() {
+    let script = r#"
+        fn spawn_filter() { #{ mode_tag: "reset-test", team_based: false, spawn_pickups: false, max_players_in_team: 0 } }
+        fn init(g) { this.epoch = 0; this.round = 0; }
+        fn tick(g) { }
+        fn on_player_joined(g, id) {
+            if id == 1 { g.spawn_at(id, [800.0, 0.0, 24.0], 0.0); }
+            else { g.spawn_at(id, [0.0, 0.0, 24.0], 0.0); }
+        }
+        fn action_permissions(g, id) { #{ can_shoot: false, can_ready: false, ready: false } }
+        fn round_reset_epoch(g) { this.epoch }
+        fn on_command(g, id, name, args) {
+            if name == "fake_hud" { this.round += 1; g.emit("announcement", #{text: "hud"}); return true; }
+            if name == "reset" { this.epoch += 1; g.emit("announcement", #{text: "reset"}); return true; }
+            false
+        }
+        fn hud(g, id) { #{ gametype: "bomb", match_state: "playing", round_state: "pre", round: this.round, bomb: "idle" } }
+    "#;
+    let world = Arc::new(VisibilityWorld::default());
+    let mut game = loop_test_match_with_script(world.clone(), &[], script);
+    game.add_human(SlotId::new(0).unwrap(), "hidden".into(), Team::Alpha)
+        .unwrap();
+    game.add_human(SlotId::new(1).unwrap(), "visible".into(), Team::Beta)
+        .unwrap();
+    game.add_bot(
+        SlotId::new(2).unwrap(),
+        "hidden-bot".into(),
+        Box::new(RhaiBotHost::compile("fn init_bot(b) {} fn tick_bot(b) {}").unwrap()),
+    )
+    .unwrap();
+    game.add_human(SlotId::new(3).unwrap(), "spectator".into(), Team::Spectator)
+        .unwrap();
+    game.tick(&[]).unwrap();
+    game.drain_events();
+    world.blocked.store(true, Ordering::Relaxed);
+
+    let start = world_loop_start(Vec3::new(800.0, 0.0, 24.0));
+    for (slot, visible) in [(0, false), (1, true), (2, false), (3, true)] {
+        let output = game
+            .inner
+            .filter_events_for_recipient(SlotId::new(slot).unwrap(), std::slice::from_ref(&start));
+        assert_eq!(loop_start_count(&output, 77), usize::from(visible));
+    }
+
+    let command = |name: &str| MatchCommand {
+        slot: SlotId::new(0).unwrap(),
+        name: name.into(),
+        args: String::new(),
+    };
+    game.command(command("fake_hud")).unwrap();
+    game.tick(&[]).unwrap();
+    let fake_events = game.drain_events();
+    assert_eq!(loop_stop_count(&fake_events, 77), 0);
+    assert!(game.inner.active_world_loops.borrow().contains_key(&77));
+
+    game.command(command("reset")).unwrap();
+    game.tick(&[]).unwrap();
+    let mut reset_events = game.drain_events();
+    assert!(matches!(
+        reset_events.first(),
+        Some(NetGameEvent::Sound(qf_sim::sound::SoundEvent::LoopStop {
+            key: 77
+        }))
+    ));
+    assert!(reset_events.iter().any(|event| matches!(
+        event,
+        NetGameEvent::Announcement { text } if text == "reset"
+    )));
+    assert!(game.inner.active_world_loops.borrow().is_empty());
+    assert!(game.inner.authorized_active_loops.borrow().is_empty());
+
+    reset_events.push(start);
+    for (slot, visible) in [(0, false), (1, true), (2, false), (3, true)] {
+        let output = game
+            .inner
+            .filter_events_for_recipient(SlotId::new(slot).unwrap(), &reset_events);
+        assert_eq!(loop_stop_count(&output, 77), 1);
+        assert_eq!(loop_start_count(&output, 77), usize::from(visible));
+        if visible {
+            let stop = output
+                .iter()
+                .position(|event| loop_stop_count(std::slice::from_ref(event), 77) == 1)
+                .unwrap();
+            let start = output
+                .iter()
+                .position(|event| loop_start_count(std::slice::from_ref(event), 77) == 1)
+                .unwrap();
+            assert!(stop < start);
+        }
+    }
+}
+
+#[test]
+fn explicit_round_reset_works_without_recipients_and_legacy_bomb_hud_still_resets() {
+    let explicit = r#"
+        fn spawn_filter() { #{ mode_tag: "empty-reset", team_based: false, spawn_pickups: false, max_players_in_team: 0 } }
+        fn init(g) { this.epoch = 0; }
+        fn tick(g) { if g.now() == 8 { this.epoch += 1; } }
+        fn round_reset_epoch(g) { this.epoch }
+    "#;
+    let world = Arc::new(VisibilityWorld::default());
+    let mut game = loop_test_match_with_script(world.clone(), &[], explicit);
+    game.inner
+        .update_active_world_loop(&world_loop_start(Vec3::ZERO));
+    game.tick(&[]).unwrap();
+    assert!(game.inner.active_world_loops.borrow().contains_key(&77));
+    game.tick(&[]).unwrap();
+    assert!(game.inner.active_world_loops.borrow().is_empty());
+    assert_eq!(loop_stop_count(&game.drain_events(), 77), 1);
+
+    let legacy = r#"
+        fn spawn_filter() { #{ mode_tag: "legacy-reset", team_based: false, spawn_pickups: false, max_players_in_team: 0 } }
+        fn init(g) { this.round = 0; }
+        fn tick(g) { }
+        fn on_command(g, id, name, args) { this.round += 1; true }
+        fn hud(g, id) { #{ gametype: "bomb", match_state: "playing", round_state: "pre", round: this.round, bomb: "idle" } }
+    "#;
+    for script in [
+        legacy.to_owned(),
+        format!(
+            "{legacy}\nfn action_permissions(g, id) {{ #{{ can_shoot: false, can_ready: false, ready: false }} }}"
+        ),
+    ] {
+        let mut game = loop_test_match_with_script(world.clone(), &[], &script);
+        game.add_human(SlotId::new(0).unwrap(), "legacy".into(), Team::Alpha)
+            .unwrap();
+        game.tick(&[]).unwrap();
+        game.drain_events();
+        game.inner
+            .update_active_world_loop(&world_loop_start(Vec3::ZERO));
+        game.command(MatchCommand {
+            slot: SlotId::new(0).unwrap(),
+            name: "advance".into(),
+            args: String::new(),
+        })
+        .unwrap();
+        game.tick(&[]).unwrap();
+        assert_eq!(loop_stop_count(&game.drain_events(), 77), 1);
+    }
+}
+
+#[test]
+fn rejected_team_attempt_does_not_hide_a_successful_mode_fallback() {
+    let script = r#"
+        fn spawn_filter() { #{ mode_tag: "fallback", team_based: true, spawn_pickups: false, max_players_in_team: 1 } }
+        fn init(g) { }
+        fn tick(g) { }
+        fn on_command(g, id, name, args) {
+            if name == "fallback" { g.try_set_team(id, 0); return g.try_set_team(id, 1); }
+            if name == "force" { g.set_team(id, 0); return true; }
+            false
+        }
+    "#;
+    let mut game = loop_test_match_with_script(Arc::new(VisibilityWorld::default()), &[], script);
+    for (slot, team) in [(0, Team::Alpha), (1, Team::Spectator), (2, Team::Spectator)] {
+        game.add_human(SlotId::new(slot).unwrap(), format!("human-{slot}"), team)
+            .unwrap();
+    }
+    game.tick(&[]).unwrap();
+    game.drain_events();
+    let command = |slot, name: &str| MatchCommand {
+        slot: SlotId::new(slot).unwrap(),
+        name: name.into(),
+        args: String::new(),
+    };
+    assert!(game.inner.apply_command(command(1, "fallback")).unwrap());
+    assert_eq!(game.inner.live_roster_player(1).unwrap().team, Team::Beta);
+    assert!(!game.inner.apply_command(command(2, "force")).unwrap());
+    assert_eq!(
+        game.inner.live_roster_player(2).unwrap().team,
+        Team::Spectator
+    );
+    assert_eq!(
+        game.drain_events()
+            .iter()
+            .filter(|event| matches!(event, NetGameEvent::Announcement { text } if text == "Team Alpha is FULL"))
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn typed_ready_permission_guards_commands_but_allows_unready() {
+    let script = r#"
+        fn spawn_filter() { #{ mode_tag: "ready-permission", team_based: true, spawn_pickups: false, max_players_in_team: 0 } }
+        fn init(g) { this.allow = false; this.ready = false; }
+        fn tick(g) { }
+        fn action_permissions(g, id) { #{ can_shoot: false, can_ready: this.allow, ready: this.ready } }
+        fn hud(g, id) { #{ match_state: "warmup", ready: false } }
+        fn on_command(g, id, name, args) {
+            if name == "enable" { this.allow = true; return true; }
+            if name == "disable" { this.allow = false; return true; }
+            if name == "ready" { this.ready = true; return true; }
+            if name == "toggleready" { this.ready = !this.ready; return true; }
+            false
+        }
+    "#;
+    let mut game = loop_test_match_with_script(Arc::new(VisibilityWorld::default()), &[], script);
+    game.add_human(SlotId::new(0).unwrap(), "human".into(), Team::Alpha)
+        .unwrap();
+    game.add_human(SlotId::new(1).unwrap(), "spectator".into(), Team::Spectator)
+        .unwrap();
+    game.add_bot(
+        SlotId::new(2).unwrap(),
+        "bot".into(),
+        Box::new(RhaiBotHost::compile("fn init_bot(b) {} fn tick_bot(b) {}").unwrap()),
+    )
+    .unwrap();
+    game.tick(&[]).unwrap();
+    let command = |slot, name: &str| MatchCommand {
+        slot: SlotId::new(slot).unwrap(),
+        name: name.into(),
+        args: String::new(),
+    };
+    assert!(!game.inner.apply_command(command(0, "ready")).unwrap());
+    assert!(!game.inner.apply_command(command(2, "ready")).unwrap());
+    assert!(game.inner.apply_command(command(0, "enable")).unwrap());
+    assert!(!game.inner.apply_command(command(1, "ready")).unwrap());
+    assert!(game.inner.apply_command(command(0, "ready")).unwrap());
+    assert!(game.inner.apply_command(command(0, "disable")).unwrap());
+    assert!(game.inner.apply_command(command(0, "toggleready")).unwrap());
+    game.tick(&[]).unwrap();
+    let local = game
+        .frame(None)
+        .unwrap()
+        .locals
+        .into_iter()
+        .find(|(slot, _)| slot.as_u8() == 0)
+        .unwrap()
+        .1;
+    assert!(!local.is_ready);
+    assert!(!local.can_ready);
 }
 
 #[derive(Clone)]
@@ -769,7 +1249,7 @@ fn bot_receives_visibility_resync_without_a_new_loop_event() {
 fn bomb_round_reset_clears_active_and_recipient_loop_state() {
     let world = Arc::new(VisibilityWorld::default());
     let game = spatial_privacy_match(world);
-    let mut previous = game.inner.history.back().unwrap().clone();
+    let mut previous = game.inner.history.back().unwrap().as_ref().clone();
     let mut current = previous.clone();
     previous.hud = vec![(
         SlotId::new(0).unwrap(),
@@ -874,7 +1354,7 @@ fn projectile_publication_uses_live_state_after_same_tick_rerun() {
     assert_eq!(live.len(), 1);
     assert_ne!(live[0].origin, committed[0].origin);
 
-    let frame = game.inner.freeze_metadata(None, None, None).unwrap();
+    let frame = game.inner.freeze_metadata(None, None, None).unwrap().frame;
     assert_eq!(frame.replication.projectiles, committed);
     assert_eq!(frame.projectile_views[0].1, live);
 }
@@ -899,6 +1379,7 @@ fn projectile_snapshots_require_strict_los_for_humans_and_bots() {
         let snapshot = game.inner.make_bot_snapshot(BotSnapshotProjection {
             slot: 2,
             owner: &players[&2],
+            actions: SampledActions::default(),
             inventory: game.inner.sim.inventory(2).expect("bot inventory"),
             players: &players,
             hud: &hud,
@@ -1151,12 +1632,13 @@ fn armor_damage_animation_emits_positive_pain_marker() {
     game.tick(&[]).unwrap();
     let expected_origin = game.inner.sim.map().get_player(0).unwrap().origin;
     game.inner
-        .pending_sim_events
-        .push(SimEvent::Damage(qf_sim::combat::DamageRequest {
+        .pending_damage
+        .push(pending_damage(qf_sim::combat::DamageRequest {
             victim: 0,
             attacker: None,
             amount: 30.0,
             cause: qf_sim::combat::DamageCause::Weapon,
+            weapon: None,
         }));
     game.tick(&[]).unwrap();
     let events = game.drain_events();
@@ -1222,24 +1704,27 @@ fn damage_feedback_uses_applied_outcome_and_is_recipient_targeted() {
     game.tick(&[]).unwrap();
     let origin_zero = game.inner.sim.map().get_player(0).unwrap().origin;
     let origin_one = game.inner.sim.map().get_player(1).unwrap().origin;
-    game.inner.pending_sim_events.extend([
-        SimEvent::Damage(qf_sim::combat::DamageRequest {
+    game.inner.pending_damage.extend([
+        pending_damage(qf_sim::combat::DamageRequest {
             victim: 1,
             attacker: Some(0),
             amount: 20.0,
             cause: qf_sim::combat::DamageCause::Weapon,
+            weapon: None,
         }),
-        SimEvent::Damage(qf_sim::combat::DamageRequest {
+        pending_damage(qf_sim::combat::DamageRequest {
             victim: 0,
             attacker: Some(2),
             amount: 12.0,
             cause: qf_sim::combat::DamageCause::Blast,
+            weapon: None,
         }),
-        SimEvent::Damage(qf_sim::combat::DamageRequest {
+        pending_damage(qf_sim::combat::DamageRequest {
             victim: 1,
             attacker: None,
             amount: 6.0,
             cause: qf_sim::combat::DamageCause::World,
+            weapon: None,
         }),
     ]);
     game.tick(&[]).unwrap();
@@ -1328,12 +1813,13 @@ fn damage_feedback_uses_applied_outcome_and_is_recipient_targeted() {
     })
     .unwrap();
     game.inner
-        .pending_sim_events
-        .push(SimEvent::Damage(qf_sim::combat::DamageRequest {
+        .pending_damage
+        .push(pending_damage(qf_sim::combat::DamageRequest {
             victim: 1,
             attacker: Some(0),
             amount: 99.0,
             cause: qf_sim::combat::DamageCause::Weapon,
+            weapon: None,
         }));
     game.tick(&[]).unwrap();
     assert!(!game.drain_events().iter().any(|event| matches!(
@@ -1343,6 +1829,408 @@ fn damage_feedback_uses_applied_outcome_and_is_recipient_targeted() {
             | qf_protocol::NetGameEvent::Pain { .. }
     )));
 }
+
+#[test]
+fn split_damage_batch_keeps_first_weapon_for_ambiguous_equal_hits() {
+    use qf_sim::sim::SimEvent;
+
+    let source = r#"
+        fn spawn_filter() { #{mode_tag: "duplicate-hits", team_based: false, spawn_pickups: false, max_players_in_team: 0} }
+        fn init(g) { }
+        fn tick(g) { }
+        fn on_player_joined(g, id) {
+            g.spawn_at(id, [id * 100.0, 0.0, 24.0], 0.0);
+            g.set_health(id, 100.0);
+            g.set_armor(id, 0.0);
+        }
+        fn on_damage(g, victim, attacker, amount, cause) { g.apply_damage(victim, amount); }
+        fn hud(g, id) { #{can_shoot: false} }
+    "#;
+    let mut game = damage_contract_match(source, 2);
+    let request = qf_sim::combat::DamageRequest {
+        victim: 1,
+        attacker: Some(0),
+        amount: 60.0,
+        cause: qf_sim::combat::DamageCause::Weapon,
+        weapon: Some(WeaponId::Electrobolt),
+    };
+    let weapon = |weapon| {
+        SimEvent::Weapon(WeaponEvent::Damage {
+            victim: 1,
+            attacker: 0,
+            weapon,
+            amount: 60.0,
+        })
+    };
+    let produced = vec![
+        weapon(WeaponId::Electrobolt),
+        SimEvent::Damage(request),
+        weapon(WeaponId::RocketLauncher),
+        SimEvent::Damage(request),
+    ];
+    game.inner.pending_damage =
+        super::pending_damage_from_events(&produced, &game.inner.slot_revisions);
+    drop(produced);
+    assert_eq!(game.inner.pending_damage.len(), 2);
+    game.tick(&[]).unwrap();
+    let events = game.drain_events();
+    let feedback: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NetGameEvent::VictimDamage { applied_damage, .. } => Some(*applied_damage),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(feedback, vec![60.0, 40.0]);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        NetGameEvent::KillFeed { victim, weapon: WeaponId::Electrobolt, .. }
+            if victim.as_u8() == 1
+    )));
+}
+
+#[test]
+fn pending_damage_uses_fact_weapon_and_application_time_fallback_in_order() {
+    let source = r#"
+        fn spawn_filter() { #{mode_tag: "damage-contract", team_based: false, spawn_pickups: false, max_players_in_team: 0} }
+        fn init(g) { }
+        fn tick(g) { }
+        fn on_player_joined(g, id) {
+            g.spawn_at(id, [id * 100.0, 0.0, 24.0], 0.0);
+            g.set_health(id, 100.0);
+            g.set_armor(id, 0.0);
+            if id == 0 { g.give_weapon(id, "eb", 10); }
+        }
+        fn on_command(g, id, name, args) {
+            if name == "swap" {
+                g.clear_weapons(id);
+                g.give_weapon(id, "rl", 10);
+                return true;
+            }
+            false
+        }
+        fn on_damage(g, victim, attacker, amount, cause) {
+            g.apply_damage(victim, amount);
+            if victim == 2 {
+                g.clear_weapons(attacker);
+                g.give_weapon(attacker, "mg", 100);
+            }
+        }
+        fn hud(g, id) { #{can_shoot: false} }
+    "#;
+    let mut game = damage_contract_match(source, 5);
+    let request = |victim, attacker, weapon| {
+        pending_damage(qf_sim::combat::DamageRequest {
+            victim,
+            attacker,
+            amount: 150.0,
+            cause: qf_sim::combat::DamageCause::Weapon,
+            weapon,
+        })
+    };
+    game.inner.pending_damage.extend([
+        request(1, Some(0), Some(WeaponId::Electrobolt)),
+        request(2, Some(0), None),
+        request(3, Some(0), None),
+        request(4, None, None),
+    ]);
+
+    game.command(super::super::MatchCommand {
+        slot: SlotId::new(0).unwrap(),
+        name: "swap".into(),
+        args: String::new(),
+    })
+    .unwrap();
+    game.tick(&[]).unwrap();
+    let events = game.drain_events();
+    let kills: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NetGameEvent::KillFeed {
+                victim,
+                attacker,
+                weapon,
+            } => Some((victim.as_u8(), attacker.map(|slot| slot.as_u8()), *weapon)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        kills,
+        vec![
+            (1, Some(0), WeaponId::Electrobolt),
+            (2, Some(0), WeaponId::RocketLauncher),
+            (3, Some(0), WeaponId::Machinegun),
+            (4, None, WeaponId::Gunblade),
+        ]
+    );
+    let feedback: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NetGameEvent::VictimDamage {
+                victim,
+                applied_damage,
+            } => Some((victim.as_u8(), *applied_damage)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        feedback,
+        vec![(1, 100.0), (2, 100.0), (3, 100.0), (4, 100.0)]
+    );
+}
+
+#[test]
+fn weapon_combo_award_is_emitted_for_an_rl_to_eb_kill_and_only_to_the_attacker() {
+    let source = r#"
+        fn spawn_filter() { #{mode_tag: "combo-award", team_based: false, spawn_pickups: false, max_players_in_team: 0} }
+        fn init(g) { }
+        fn tick(g) { }
+        fn on_player_joined(g, id) {
+            g.spawn_at(id, [id * 100.0, 0.0, 24.0], 0.0);
+            g.set_health(id, 100.0);
+            g.set_armor(id, 0.0);
+        }
+        fn on_damage(g, victim, attacker, amount, cause) { g.apply_damage(victim, amount); }
+        fn hud(g, id) { #{can_shoot: false} }
+    "#;
+    let mut game = damage_contract_match(source, 2);
+    let request = |weapon, amount| {
+        pending_damage(qf_sim::combat::DamageRequest {
+            victim: 1,
+            attacker: Some(0),
+            amount,
+            cause: qf_sim::combat::DamageCause::Weapon,
+            weapon: Some(weapon),
+        })
+    };
+    game.inner.pending_damage.extend([
+        request(WeaponId::RocketLauncher, 20.0),
+        request(WeaponId::Electrobolt, 100.0),
+    ]);
+
+    game.tick(&[]).unwrap();
+    let events = game.drain_events();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        NetGameEvent::Award {
+            player,
+            classification: qf_protocol::WeaponComboAward::RocketToElectrobolt,
+        } if player.as_u8() == 0
+    )));
+
+    let attacker_events = game
+        .inner
+        .filter_events_for_recipient(SlotId::new(0).unwrap(), &events);
+    assert!(attacker_events.iter().any(|event| matches!(
+        event,
+        NetGameEvent::Award {
+            classification: qf_protocol::WeaponComboAward::RocketToElectrobolt,
+            ..
+        }
+    )));
+    let victim_events = game
+        .inner
+        .filter_events_for_recipient(SlotId::new(1).unwrap(), &events);
+    assert!(
+        !victim_events
+            .iter()
+            .any(|event| matches!(event, NetGameEvent::Award { .. }))
+    );
+}
+
+#[test]
+fn deferred_world_damage_rejects_stale_lives_and_requires_revision() {
+    let source = r#"
+        fn spawn_filter() { #{mode_tag: "life-contract", team_based: false, spawn_pickups: false, max_players_in_team: 0} }
+        fn init(g) { }
+        fn tick(g) { }
+        fn on_player_joined(g, id) {
+            g.spawn_at(id, [0.0, 0.0, 24.0], 0.0);
+            g.set_health(id, 100.0);
+            g.set_armor(id, 0.0);
+        }
+        fn on_damage(g, victim, attacker, amount, cause) { g.apply_damage(victim, amount); }
+        fn hud(g, id) { #{can_shoot: false} }
+    "#;
+    let mut game = damage_contract_match(source, 1);
+    for cause in [
+        qf_sim::combat::DamageCause::WorldFall,
+        qf_sim::combat::DamageCause::WorldLava,
+    ] {
+        game.inner.pending_damage.push(super::PendingDamage {
+            request: qf_sim::combat::DamageRequest {
+                victim: 0,
+                attacker: None,
+                amount: 10.0,
+                cause,
+                weapon: None,
+            },
+            life_revision: Some(game.inner.slot_revisions[0]),
+        });
+        game.inner.bump_slot_revision(0);
+        game.inner.apply_pending_damage().unwrap();
+        assert_eq!(game.inner.sim.player_health_armor(0), Some((100.0, 0.0)));
+        assert!(game.inner.events.is_empty());
+    }
+
+    for (cause, amount) in [
+        (qf_sim::combat::DamageCause::WorldFall, 10.0),
+        (qf_sim::combat::DamageCause::WorldLava, 20.0),
+    ] {
+        game.inner.pending_damage.push(super::PendingDamage {
+            request: qf_sim::combat::DamageRequest {
+                victim: 0,
+                attacker: None,
+                amount,
+                cause,
+                weapon: None,
+            },
+            life_revision: Some(game.inner.slot_revisions[0]),
+        });
+    }
+    game.inner.apply_pending_damage().unwrap();
+    assert_eq!(game.inner.sim.player_health_armor(0), Some((70.0, 0.0)));
+    let feedback: Vec<_> = game
+        .drain_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            NetGameEvent::VictimDamage { applied_damage, .. } => Some(applied_damage),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(feedback, vec![10.0, 20.0]);
+
+    game.inner
+        .pending_damage
+        .push(pending_damage(qf_sim::combat::DamageRequest {
+            victim: 0,
+            attacker: None,
+            amount: 1.0,
+            cause: qf_sim::combat::DamageCause::WorldLava,
+            weapon: None,
+        }));
+    assert!(
+        game.inner
+            .apply_pending_damage()
+            .unwrap_err()
+            .to_string()
+            .contains("world damage is missing its victim revision")
+    );
+}
+
+#[test]
+fn deferred_damage_keeps_nested_callback_order() {
+    let source = r#"
+        fn spawn_filter() { #{mode_tag: "nested-damage", team_based: false, spawn_pickups: false, max_players_in_team: 0} }
+        fn init(g) { }
+        fn tick(g) { }
+        fn on_player_joined(g, id) {
+            g.spawn_at(id, [id * 100.0, 0.0, 24.0], 0.0);
+            g.set_health(id, 100.0);
+            g.set_armor(id, 0.0);
+        }
+        fn on_damage(g, victim, attacker, amount, cause) {
+            g.apply_damage(victim, amount);
+            g.emit("announcement", #{text: "damage:" + victim.to_string()});
+            if victim == 1 { this.on_damage(g, 0, attacker, amount, cause); }
+        }
+        fn hud(g, id) { #{can_shoot: false} }
+    "#;
+    let mut game = damage_contract_match(source, 2);
+    game.inner
+        .pending_damage
+        .push(pending_damage(qf_sim::combat::DamageRequest {
+            victim: 1,
+            attacker: Some(0),
+            amount: 10.0,
+            cause: qf_sim::combat::DamageCause::Weapon,
+            weapon: Some(WeaponId::Lasergun),
+        }));
+    game.tick(&[]).unwrap();
+    assert_eq!(game.inner.sim.player_health_armor(1), Some((90.0, 0.0)));
+    assert_eq!(game.inner.sim.player_health_armor(0), Some((90.0, 0.0)));
+    let announcements: Vec<_> = game
+        .drain_events()
+        .into_iter()
+        .filter_map(|event| match event {
+            NetGameEvent::Announcement { text } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(announcements, ["damage:1", "damage:0"]);
+}
+
+#[test]
+fn pending_weapon_and_internal_bot_damage_are_independently_hashed_not_wire_encoded() {
+    let source = r#"
+        fn spawn_filter() { #{mode_tag: "hash-contract", team_based: false, spawn_pickups: false, max_players_in_team: 0} }
+        fn init(g) { }
+        fn tick(g) { }
+    "#;
+    let mut game = damage_contract_match(source, 1);
+    game.inner.pending_bot_events.clear();
+    game.inner
+        .pending_damage
+        .push(pending_damage(qf_sim::combat::DamageRequest {
+            victim: 0,
+            attacker: Some(1),
+            amount: 10.0,
+            cause: qf_sim::combat::DamageCause::Weapon,
+            weapon: None,
+        }));
+    let fallback_hash = game.state_hash();
+    game.inner.pending_damage[0].request.weapon = Some(WeaponId::Electrobolt);
+    let attributed_hash = game.state_hash();
+    assert_ne!(fallback_hash, attributed_hash);
+    game.inner.pending_damage[0].request.weapon = Some(WeaponId::RocketLauncher);
+    assert_ne!(attributed_hash, game.state_hash());
+
+    let internal = NetGameEvent::Weapon(WeaponEvent::Damage {
+        victim: 0,
+        attacker: 1,
+        weapon: WeaponId::Lasergun,
+        amount: 10.0,
+    });
+    let without_bot_event = game.state_hash();
+    game.inner.pending_bot_events.push(internal.clone());
+    let with_bot_event = game.state_hash();
+    assert_ne!(without_bot_event, with_bot_event);
+    assert_eq!(with_bot_event, game.state_hash());
+    if let NetGameEvent::Weapon(WeaponEvent::Damage { amount, .. }) =
+        &mut game.inner.pending_bot_events[0]
+    {
+        *amount = 11.0;
+    }
+    assert_ne!(with_bot_event, game.state_hash());
+    assert_eq!(game.inner.pending_damage.len(), 1);
+
+    let message = qf_protocol::S2CReliable::Events {
+        server_tick: 1,
+        events: vec![internal.clone()],
+    };
+    assert!(qf_protocol::messages::reliable::encode_s2c(&message, &mut [0; 1024]).is_err());
+    game.inner.events.push(internal);
+    assert!(game.drain_network_events().is_none());
+    assert_eq!(game.inner.pending_bot_events.len(), 1);
+}
+
+#[test]
+fn weapon_combo_history_is_part_of_the_match_state_hash() {
+    let source = r#"
+        fn spawn_filter() { #{mode_tag: "combo-hash", team_based: false, spawn_pickups: false, max_players_in_team: 0} }
+        fn init(g) { }
+        fn tick(g) { }
+    "#;
+    let mut game = damage_contract_match(source, 2);
+    let initial_hash = game.state_hash();
+    game.inner
+        .weapon_combos
+        .record_hit(0, 1, WeaponId::RocketLauncher, 8, false);
+    assert_ne!(initial_hash, game.state_hash());
+    game.inner.weapon_combos.forget_player(0);
+    assert_eq!(initial_hash, game.state_hash());
+}
+
 #[test]
 fn roster_hold_tick_age_handles_wrapping_and_the_32_tick_boundary() {
     assert!(super::visibility_hold_is_recent(0, u32::MAX));
@@ -1381,13 +2269,16 @@ fn state_hash_distinguishes_stale_world_damage() {
     game.add_human(SlotId::new(0).unwrap(), "player".into(), Team::Alpha)
         .unwrap();
     game.tick(&[]).unwrap();
-    game.inner.pending_sim_events = vec![SimEvent::Damage(qf_sim::combat::DamageRequest {
-        victim: 0,
-        attacker: None,
-        amount: 1.0,
-        cause: qf_sim::combat::DamageCause::WorldLava,
-    })];
-    game.inner.pending_sim_event_revisions = vec![Some(game.inner.slot_revisions[0])];
+    game.inner.pending_damage = vec![super::PendingDamage {
+        request: qf_sim::combat::DamageRequest {
+            victim: 0,
+            attacker: None,
+            amount: 1.0,
+            cause: qf_sim::combat::DamageCause::WorldLava,
+            weapon: None,
+        },
+        life_revision: Some(game.inner.slot_revisions[0]),
+    }];
 
     let current = game.state_hash();
     game.inner.bump_slot_revision(0);

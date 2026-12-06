@@ -23,6 +23,7 @@ use qf_server::{
     gametype::{BOMB_SCRIPT, FREEPLAY_SCRIPT, RhaiGametypeHost},
     http_content::{ContentIndex, HttpContentServer},
     net::{ActiveSessions, NetConfig, ServerCore, UdpServer},
+    settings::MatchSettings,
 };
 use tracing_subscriber::{EnvFilter, prelude::*};
 
@@ -70,11 +71,14 @@ struct Args {
     #[arg(long)]
     instagib: bool,
     /// Legacy g_knockback_scale applied to all weapon impulses.
-    #[arg(long = "g-knockback-scale", default_value_t = KnockbackScales::default().global(), allow_negative_numbers = true)]
-    knockback_scale: f32,
+    #[arg(long = "g-knockback-scale", allow_negative_numbers = true)]
+    knockback_scale: Option<f32>,
     /// Legacy g_self_knockback applied to eligible self-inflicted splash.
-    #[arg(long = "g-self-knockback", default_value_t = KnockbackScales::default().self_knockback(), allow_negative_numbers = true)]
-    self_knockback: f32,
+    #[arg(long = "g-self-knockback", allow_negative_numbers = true)]
+    self_knockback: Option<f32>,
+    /// Set a declared match-start cvar, e.g. --cvar g_bomb_roundtime=45.
+    #[arg(long = "cvar", value_name = "KEY=VALUE")]
+    cvars: Vec<String>,
     #[arg(long)]
     http_bind: Option<SocketAddr>,
     #[arg(long)]
@@ -104,6 +108,7 @@ fn run() -> Result<(), String> {
     let args = Args::parse();
     validate_args(&args)?;
     let knockback = knockback_scales(&args)?;
+    let settings = match_settings(&args, knockback)?;
     let bot_count = args.bots.unwrap_or(if args.enemy { 1 } else { 0 });
     let max_clients = effective_max_clients(args.max_clients, bot_count)?;
     let _trace_guard = init_tracing(args.trace.as_deref())?;
@@ -207,7 +212,7 @@ fn run() -> Result<(), String> {
     getrandom::fill(&mut seed_bytes)
         .map_err(|error| format!("random seed unavailable: {error}"))?;
     let seed = u64::from_ne_bytes(seed_bytes);
-    let mut game = ServerMatch::from_bsp_with_knockback(
+    let mut game = ServerMatch::from_bsp_with_settings(
         ServerConfig {
             seed,
             max_clients,
@@ -219,7 +224,7 @@ fn run() -> Result<(), String> {
         },
         bsp,
         gametype,
-        knockback,
+        settings,
     )
     .map_err(|error| format!("cannot initialize game: {error}"))?;
 
@@ -294,11 +299,7 @@ fn run() -> Result<(), String> {
     let server_data = S2CReliable::ServerData {
         spawn_count,
         gametype: gametype_wire,
-        flags: ServerFlags {
-            pure,
-            cheats: args.cheats,
-            instagib: args.instagib,
-        },
+        flags: game.flags(),
         map_name: map_name.clone(),
         map_entry,
         map_sha256,
@@ -559,7 +560,36 @@ fn validate_args(args: &Args) -> Result<(), String> {
 }
 
 fn knockback_scales(args: &Args) -> Result<KnockbackScales, String> {
-    KnockbackScales::new(args.knockback_scale, args.self_knockback).map_err(str::to_owned)
+    let defaults = KnockbackScales::default();
+    KnockbackScales::new(
+        args.knockback_scale.unwrap_or(defaults.global()),
+        args.self_knockback.unwrap_or(defaults.self_knockback()),
+    )
+    .map_err(str::to_owned)
+}
+
+fn match_settings(args: &Args, knockback: KnockbackScales) -> Result<MatchSettings, String> {
+    let mut settings = MatchSettings::with_knockback(knockback);
+    if args.instagib {
+        settings.set("g_instagib", "1").map_err(|e| e.to_string())?;
+    }
+    if let Some(value) = args.knockback_scale {
+        settings
+            .set("g_knockback_scale", format!("{value:?}"))
+            .map_err(|e| e.to_string())?;
+    }
+    if let Some(value) = args.self_knockback {
+        settings
+            .set("g_self_knockback", format!("{value:?}"))
+            .map_err(|e| e.to_string())?;
+    }
+    for pair in &args.cvars {
+        let (key, value) = pair
+            .split_once('=')
+            .ok_or_else(|| format!("--cvar requires KEY=VALUE, got `{pair}`"))?;
+        settings.set(key, value).map_err(|e| e.to_string())?;
+    }
+    Ok(settings)
 }
 
 fn validate_pure_map(pure: bool, map_is_pk3: bool) -> Result<(), String> {

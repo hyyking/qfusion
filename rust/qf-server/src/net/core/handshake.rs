@@ -284,7 +284,7 @@ impl Impl {
                 ack: 0,
                 ack_bits: 0,
                 session_token,
-                tick: self.frames.back().map_or(0, |frame| frame.server_tick),
+                tick: self.current_frame.server_tick,
             },
             &message,
             &mut bytes,

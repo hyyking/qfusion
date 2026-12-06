@@ -94,6 +94,8 @@ fn ecs_pickups_heal_give_ammo_and_respawn_but_filter_can_hide_items() {
         team_based: true,
         max_players_in_team: 5,
         spawn_pickups: false,
+        map_category: None,
+        teammate_stun: None,
     };
     let filtered_map = MapEntities::spawn_with_filter(&entities, &boxes, &no_pickups);
     assert_eq!(

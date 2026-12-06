@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use qf_math::{Vec3, ViewAngles};
 use qf_protocol::{NetGameEvent, ServerFlags, SlotId};
-use qf_server::gametype::RhaiGametypeHost;
+use qf_server::gametype::{BOMB_SCRIPT, FREEPLAY_SCRIPT, RhaiGametypeHost};
 use qf_server::{GameModels, GameWorld, ServerConfig, ServerMatch};
 use qf_sim::{
     combat::Team,
@@ -132,6 +132,14 @@ fn tick_direct(
 }
 
 fn damage_match(world: DamageWorld, script: &str) -> ServerMatch {
+    damage_match_with_entities(world, script, &simple_map())
+}
+
+fn damage_match_with_entities(
+    world: DamageWorld,
+    script: &str,
+    entities: &[qf_content::bsp::entities::Entity],
+) -> ServerMatch {
     let models = world_models(false);
     let gametype = RhaiGametypeHost::compile(script).unwrap();
     let world: Arc<dyn GameWorld> = Arc::new(world);
@@ -149,7 +157,7 @@ fn damage_match(world: DamageWorld, script: &str) -> ServerMatch {
         config,
         world,
         brush_models,
-        &simple_map(),
+        entities,
         &models,
         Box::new(gametype),
     )
@@ -433,6 +441,115 @@ fn server_fall_damage_routes_through_gametype_and_feedback() {
         event,
         NetGameEvent::VictimDamage { victim, .. } if victim.as_u8() == 0
     )));
+}
+
+#[test]
+fn bomb_fall_damage_applies_during_countdown() {
+    let entities = common::bomb_map(
+        &[Vec3::new(0.0, 0.0, 500.0)],
+        &[Vec3::new(1000.0, 0.0, 500.0)],
+        Vec3::new(200.0, 0.0, 24.0),
+        false,
+    );
+    let mut h = Harness::new(damage_match_with_entities(
+        DamageWorld {
+            lava_max_z: 0.0,
+            no_damage_floor: false,
+        },
+        BOMB_SCRIPT,
+        &entities,
+    ));
+    h.add_human(0, "fall", Team::Alpha);
+    h.start_match();
+    h.tick();
+    h.run_until(300, |h| {
+        h.events.iter().any(|event| {
+            matches!(
+                event,
+                NetGameEvent::Pmove { kind, .. }
+                    if kind.event == PmEvent::Fall && kind.parameter > 0
+            )
+        })
+    });
+    h.tick();
+
+    let player = h.local(0);
+    assert!(player.health < 100 || player.armor < 100);
+}
+
+#[test]
+fn freeplay_fall_damage_routes_through_builtin_gametype() {
+    let mut entities = simple_map();
+    for entity in &mut entities {
+        if entity
+            .properties
+            .iter()
+            .any(|(key, value)| key == "classname" && value == "info_player_deathmatch")
+        {
+            let (_, origin) = entity
+                .properties
+                .iter_mut()
+                .find(|(key, _)| key == "origin")
+                .expect("deathmatch spawn origin");
+            *origin = "0 0 500".into();
+        }
+    }
+
+    let mut h = Harness::new(damage_match_with_entities(
+        DamageWorld {
+            lava_max_z: 0.0,
+            no_damage_floor: false,
+        },
+        FREEPLAY_SCRIPT,
+        &entities,
+    ));
+    h.add_human(0, "fall", Team::Alpha);
+    h.tick();
+    h.run_until(300, |h| {
+        h.events.iter().any(|event| {
+            matches!(
+                event,
+                NetGameEvent::Pmove { kind, .. }
+                    if kind.event == PmEvent::Fall && kind.parameter > 0
+            )
+        })
+    });
+    h.tick();
+
+    let player = h.local(0);
+    assert!(player.health < 100 || player.armor < 100);
+}
+
+#[test]
+fn respawn_before_next_tick_rejects_stale_fall_damage() {
+    let script = world_damage_script(500.0, 100.0);
+    let mut h = Harness::new(damage_match(
+        DamageWorld {
+            lava_max_z: 0.0,
+            no_damage_floor: false,
+        },
+        &script,
+    ));
+    h.add_human(0, "fall", Team::Alpha);
+    h.run_until(300, |h| {
+        h.events.iter().any(|event| {
+            matches!(
+                event,
+                NetGameEvent::Pmove { kind, .. }
+                    if kind.event == PmEvent::Fall && kind.parameter > 0
+            )
+        })
+    });
+    assert_eq!(h.local(0).health, 100);
+    let before_respawn = h.events.len();
+    h.command(0, "respawn", "");
+    h.tick();
+    assert_eq!(h.local(0).health, 100);
+    assert!(
+        !h.events[before_respawn..]
+            .iter()
+            .any(|event| matches!(event, NetGameEvent::VictimDamage { .. }))
+    );
 }
 
 #[test]

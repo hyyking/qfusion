@@ -227,6 +227,14 @@ fn stock_practice_bot_waits_for_human_then_navigates_and_engages() {
         !h.roster(0).ready,
         "bots cannot ready without an active human"
     );
+    assert!(
+        observations
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|sample| !sample.can_ready),
+        "bot readiness permission reflects the missing active human"
+    );
 
     assert!(h.command(1, "join", "beta"));
     h.tick();

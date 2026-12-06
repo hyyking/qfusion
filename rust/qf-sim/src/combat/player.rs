@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use qf_math::{Angles, Vec3};
 
-use super::inventory::Inventory;
+use super::{inventory::Inventory, weapons::WeaponId};
 
 /// Armor absorbs this fraction of incoming damage and degrades by the same amount
 /// (`ARMOR_PROTECTION`/`ARMOR_DEGRADATION` in gs_public.h).
@@ -53,6 +53,10 @@ pub struct DamageRequest {
     pub amount: f32,
     /// The kind of source that generated the damage.
     pub cause: DamageCause,
+    /// First weapon damage fact in this tick matching victim, attacker and amount bits.
+    ///
+    /// `None` leaves weapon attribution to the consumer at application time.
+    pub weapon: Option<WeaponId>,
 }
 
 /// Result of the pure armor and health calculation.

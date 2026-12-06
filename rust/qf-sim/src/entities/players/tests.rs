@@ -13,9 +13,9 @@ use super::super::components::{Alive, Damageable, Hitbox, Slot, WeaponReaction};
 use super::super::replication::TeleportSeq;
 use super::collision::{PLAYER_ENTITY_BASE, PlayerBody, PlayerWorld, trace_player_body};
 use super::{
-    Cmd, Fault, HasNoclipPlayers, Health, LastTick, MovementLock, Noclip, PlayerStats,
-    SLOT_CAPACITY, SlotIndex, TeamC, Walker, add_roster_player, default_walker, entity_of,
-    roster_entity, set_movement_lock, spawn, spawn_preserving_teleport, step_noclip_players,
+    Cmd, Fault, Health, LastTick, MovementLock, Noclip, PlayerStats, SLOT_CAPACITY, SlotIndex,
+    TeamC, Walker, add_roster_player, default_walker, entity_of, roster_entity, set_movement_lock,
+    spawn, spawn_preserving_teleport, step_noclip_players,
 };
 
 struct EmptyWorld;
@@ -112,13 +112,13 @@ fn noclip_stream_preserves_index_membership_and_change_detection() {
         ..Default::default()
     });
     for entity in [unindexed, mismatched, replacement, first] {
-        world.entity_mut(entity).insert((command, Noclip(true)));
+        world.entity_mut(entity).insert((command, Noclip));
     }
     world.entity_mut(mismatched).insert(Slot(8));
     world.entity_mut(walking).insert(command);
-    world.entity_mut(idle).insert(Noclip(true));
+    world.entity_mut(idle).insert(Noclip);
     world.entity_mut(invalid).insert((
-        Noclip(true),
+        Noclip,
         Cmd(WalkCommand {
             forward: f32::NAN,
             ..Default::default()
@@ -295,6 +295,5 @@ fn roster_overrides_survive_walk_state_replacement() {
     assert_eq!(world.get::<Alive>(entity), Some(&Alive(false)));
     assert_eq!(world.get::<Damageable>(entity), Some(&Damageable(false)));
     assert_eq!(world.get::<Health>(entity), Some(&Health(0.0)));
-    assert_eq!(world.get::<Noclip>(entity), Some(&Noclip(true)));
-    assert!(world.resource::<HasNoclipPlayers>().0);
+    assert_eq!(world.get::<Noclip>(entity), Some(&Noclip));
 }

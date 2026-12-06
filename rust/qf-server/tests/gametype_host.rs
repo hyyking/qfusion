@@ -5,7 +5,7 @@ use qf_content::bsp::entities::Entity;
 use qf_math::Vec3;
 use qf_protocol::GametypeHudWire;
 use qf_server::ServerResult;
-use qf_server::bot::{BotContext, BotDecision, BotProgram};
+use qf_server::bot::{BotContext, BotDecision, BotProgram, RhaiBotHost};
 use qf_server::gametype::{BOMB_SCRIPT, FREEPLAY_SCRIPT, RhaiGametypeHost, ScriptValue};
 use qf_sim::combat::{PlayerInput, Team, WeaponId};
 use qf_sim::movement::pmove::{PMFEAT_DASH, PMFEAT_JUMP, PMFEAT_WALLJUMP};
@@ -279,7 +279,28 @@ fn spawn_filter() { #{ mode_tag: "alternating", team_based: true, spawn_pickups:
 fn init(g) { this.phase = 0; g.set_movement_locked(false); }
 fn tick(g) { this.phase += 1; }
 fn on_player_joined(g, id) { g.give_weapon(id, "mg", 100); g.select_weapon(id, "mg"); }
-fn hud(g, id) { #{ gametype: "freeplay", match_state: "playing", can_shoot: this.phase % 2 == 1 } }
+fn action_permissions(g, id) {
+    #{ can_shoot: this.phase % 2 == 1, can_ready: false, ready: false }
+}
+fn hud(g, id) { #{ gametype: "freeplay", match_state: "playing", can_shoot: this.phase % 2 == 0 } }
+"#;
+
+const MISLEADING_HUD_SCRIPT: &str = r#"
+fn spawn_filter() { #{ mode_tag: "misleading-hud", team_based: true, spawn_pickups: false, max_players_in_team: 0 } }
+fn init(g) { }
+fn tick(g) { }
+fn on_player_joined(g, id) {
+    g.spawn_at(id, [id * 120.0, 0.0, 24.0], 0.0);
+    g.give_weapon(id, "mg", 100);
+    g.select_weapon(id, "mg");
+    if id == 2 { g.set_noclip(id, true); }
+}
+fn action_permissions(g, id) {
+    #{ can_shoot: id != 1, can_ready: id == 0, ready: id == 1 }
+}
+fn hud(g, id) {
+    #{ gametype: "freeplay", match_state: "playing", can_shoot: id == 1, ready: id != 1 }
+}
 "#;
 
 const ORDER_INDEPENDENT_HUD_SCRIPT: &str = r#"
@@ -367,6 +388,49 @@ impl BotProgram for FireProbeBot {
     }
 }
 
+struct ActionProbeBot {
+    observations: Arc<Mutex<Vec<(bool, bool, bool, bool, bool, bool)>>>,
+}
+
+impl ActionProbeBot {
+    fn observe(&self, b: &mut BotContext<'_>) -> ServerResult<()> {
+        let boolean = |value| matches!(value, ScriptValue::Bool(true));
+        let can_shoot = boolean(b.call("can_shoot", &[])?);
+        let can_ready = boolean(b.call("can_ready", &[])?);
+        let ready = boolean(b.call("is_ready", &[])?);
+        let ScriptValue::Map(hud) = b.call("hud", &[])? else {
+            panic!("expected bot HUD");
+        };
+        let field = |key| matches!(hud.get(key), Some(ScriptValue::Bool(true)));
+        self.observations.lock().unwrap().push((
+            can_shoot,
+            can_ready,
+            ready,
+            field("can_shoot"),
+            field("can_ready"),
+            field("ready"),
+        ));
+        Ok(())
+    }
+}
+
+impl BotProgram for ActionProbeBot {
+    fn init_bot(&mut self, b: &mut BotContext<'_>) -> ServerResult<()> {
+        self.observe(b)
+    }
+
+    fn tick_bot(&mut self, b: &mut BotContext<'_>) -> ServerResult<BotDecision> {
+        self.observe(b)?;
+        let mut decision = BotDecision::neutral();
+        decision.weapon.fire = true;
+        Ok(decision)
+    }
+
+    fn state_hash(&self) -> u64 {
+        0
+    }
+}
+
 fn fired_count(h: &Harness, slot: u8) -> usize {
     h.events
         .iter()
@@ -420,6 +484,138 @@ fn gametype_hud_can_shoot_gates_human_and_bot_fire_and_matches_wire_snapshot() {
         assert_eq!(fired_count(&h, slot), 0);
     }
     assert!(observations.lock().unwrap().contains(&false));
+}
+
+#[test]
+fn typed_actions_override_fake_hud_for_humans_bots_and_native_guards() {
+    let models = world_models(false);
+    let map = simple_map();
+    let observations = Arc::new(Mutex::new(Vec::new()));
+    let mut h = Harness::new(test_match(
+        MISLEADING_HUD_SCRIPT,
+        &map,
+        &models,
+        common::SyntheticWorld::default(),
+        0xA110,
+    ));
+    h.add_human(0, "allowed", Team::Alpha);
+    h.add_bot(
+        1,
+        "denied",
+        Box::new(ActionProbeBot {
+            observations: observations.clone(),
+        }),
+    );
+    h.add_human(2, "noclip", Team::Alpha);
+    h.add_human(3, "spectator", Team::Spectator);
+    h.tick();
+
+    for _ in 0..100 {
+        h.tick_with(&[(
+            0,
+            walk(0.0, 0.0),
+            PlayerInput {
+                fire: true,
+                ..PlayerInput::default()
+            },
+        )]);
+    }
+    assert!(fired_count(&h, 0) > 0);
+    assert_eq!(fired_count(&h, 1), 0);
+    for (slot, allowed) in [(0, true), (1, false), (2, false), (3, false)] {
+        assert_eq!(h.local(slot).can_shoot, allowed);
+        assert!(matches!(
+            h.hud(slot),
+            GametypeHudWire::Freeplay { can_shoot } if can_shoot == allowed
+        ));
+    }
+    assert!(h.local(0).can_ready);
+    assert!(!h.local(0).is_ready);
+    assert!(!h.local(1).can_ready);
+    assert!(h.local(1).is_ready);
+    assert!(!h.local(3).can_ready);
+    let samples = observations.lock().unwrap();
+    assert!(
+        samples.len() > 1,
+        "the bot must observe and attempt to fire"
+    );
+    assert!(
+        samples
+            .iter()
+            .all(|sample| { *sample == (false, false, true, false, false, true) })
+    );
+}
+
+#[test]
+fn custom_typed_rules_can_allow_bot_only_readiness_without_hud_phase_inference() {
+    let script = r#"
+        fn spawn_filter() { #{ mode_tag: "custom-ready", team_based: true, spawn_pickups: false, max_players_in_team: 0 } }
+        fn init(g) { this.ready = false; }
+        fn tick(g) { }
+        fn action_permissions(g, id) { #{ can_shoot: false, can_ready: true, ready: this.ready } }
+        fn hud(g, id) { #{ gametype: "freeplay", match_state: "playing", ready: false } }
+        fn on_command(g, id, name, args) {
+            if name == "ready" { this.ready = true; return true; }
+            false
+        }
+    "#;
+    let bot = r#"
+        fn init_bot(b) { }
+        fn tick_bot(b) { if b.can_ready() && !b.is_ready() { b.command("ready", ""); } }
+    "#;
+    let mut h = Harness::new(test_match(
+        script,
+        &simple_map(),
+        &world_models(false),
+        common::SyntheticWorld::default(),
+        0xB070,
+    ));
+    h.add_bot(
+        0,
+        "custom-bot",
+        Box::new(RhaiBotHost::compile(bot).unwrap()),
+    );
+    h.ticks(4);
+    assert!(h.local(0).can_ready);
+    assert!(h.local(0).is_ready);
+    assert!(h.roster(0).ready);
+}
+
+#[test]
+fn roster_hook_observes_team_changes_from_tick_and_start_match() {
+    let script = r#"
+        fn spawn_filter() { #{ mode_tag: "roster-events", team_based: false, spawn_pickups: false, max_players_in_team: 0 } }
+        fn init(g) { }
+        fn tick(g) { if g.now() == 8 { g.set_team(0, 2); } }
+        fn start_match(g) { g.set_team(0, 0); }
+        fn on_command(g, id, name, args) { name == "unrelated" }
+        fn on_roster_changed(g) {
+            if g.is_spectator(0) { g.emit("announcement", #{ text: "spectating" }); }
+            else { g.emit("announcement", #{ text: "playing" }); }
+        }
+    "#;
+    let mut h = Harness::new(test_match(
+        script,
+        &simple_map(),
+        &world_models(false),
+        common::SyntheticWorld::default(),
+        0xA057,
+    ));
+    h.add_human(0, "human", Team::Alpha);
+    h.tick();
+    h.tick();
+    assert_eq!(h.roster(0).team, Team::Spectator);
+    h.command(0, "unrelated", "");
+    h.tick();
+    h.game.start_match().unwrap();
+    h.tick();
+    assert_eq!(h.roster(0).team, Team::Alpha);
+    let changes: Vec<_> = h
+        .events
+        .iter()
+        .filter_map(common::announcement_text)
+        .collect();
+    assert_eq!(changes, ["playing", "spectating", "playing"]);
 }
 
 #[test]
@@ -583,6 +779,78 @@ fn movement_lock_uses_reversible_per_slot_stats_without_teleporting() {
     assert_eq!(late_restored.pmove.stats.max_speed, 320);
     assert!(late_restored.pmove.stats.jump_speed > 0);
     assert!(late_restored.pmove.stats.dash_speed > 0);
+}
+
+#[test]
+fn weapon_damage_is_decided_next_tick_and_feedback_is_actual_damage() {
+    let script = r#"
+        fn spawn_filter() { #{mode_tag: "deferred-hit", team_based: false, spawn_pickups: false, max_players_in_team: 0} }
+        fn init(g) { }
+        fn tick(g) { }
+        fn on_player_joined(g, id) {
+            g.spawn_at(id, [id * 128.0, 0.0, 24.0], 0.0);
+            g.set_health(id, 100.0);
+            g.set_armor(id, 0.0);
+            if id == 0 { g.give_weapon(id, "eb", 10); }
+        }
+        fn on_damage(g, victim, attacker, amount, cause) {
+            g.apply_damage(victim, amount / 2.0);
+        }
+        fn hud(g, id) { #{gametype: "freeplay", can_shoot: true} }
+    "#;
+    let models = world_models(false);
+    let mut h = Harness::new(test_match(
+        script,
+        &simple_map(),
+        &models,
+        common::SyntheticWorld::default(),
+        0xD_A6E,
+    ));
+    h.add_human(0, "shooter", Team::Alpha);
+    h.add_human(1, "target", Team::Beta);
+    h.tick();
+    h.ticks(20);
+    let before_hit = h.events.len();
+    h.tick_with(&[(
+        0,
+        walk(0.0, 0.0),
+        PlayerInput {
+            fire: true,
+            ..PlayerInput::default()
+        },
+    )]);
+    let requested = h.events[before_hit..]
+        .iter()
+        .find_map(|event| match event {
+            qf_protocol::NetGameEvent::Weapon(qf_sim::combat::WeaponEvent::Damage {
+                victim: 1,
+                attacker: 0,
+                amount,
+                ..
+            }) => Some(*amount),
+            _ => None,
+        })
+        .expect("weapon hit");
+    assert_eq!(h.local(1).health, 100);
+    assert!(!h.events[before_hit..].iter().any(|event| matches!(
+        event,
+        qf_protocol::NetGameEvent::VictimDamage { .. }
+            | qf_protocol::NetGameEvent::HitConfirm { .. }
+    )));
+
+    let before_decision = h.events.len();
+    h.tick();
+    assert_eq!(h.local(1).health as f32, 100.0 - requested / 2.0);
+    assert!(h.events[before_decision..].iter().any(|event| matches!(
+        event,
+        qf_protocol::NetGameEvent::VictimDamage { victim, applied_damage }
+            if victim.as_u8() == 1 && *applied_damage == requested / 2.0
+    )));
+    assert!(h.events[before_decision..].iter().any(|event| matches!(
+        event,
+        qf_protocol::NetGameEvent::HitConfirm { attacker, victim, applied_damage }
+            if attacker.as_u8() == 0 && victim.as_u8() == 1 && *applied_damage == requested / 2.0
+    )));
 }
 
 #[test]

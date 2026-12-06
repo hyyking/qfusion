@@ -14,20 +14,20 @@ use super::players::{Armor, PlayerStats};
 #[derive(Resource, Default)]
 pub(super) struct HasActivePickups(pub bool);
 
+type PickupData = (
+    Entity,
+    &'static LumpIndex,
+    &'static Placement,
+    &'static mut PickupItem,
+    &'static mut EntityVisible,
+);
+type PickupQuery<'w, 's> = Query<'w, 's, PickupData, Without<Slot>>;
+
 pub(super) fn respawn_pickups(
     level: Res<Level>,
     mut outbox: ResMut<Outbox>,
     mut scratch: Local<Vec<(usize, Entity)>>,
-    mut pickups: Query<
-        (
-            Entity,
-            &LumpIndex,
-            &Placement,
-            &mut PickupItem,
-            &mut EntityVisible,
-        ),
-        Without<Slot>,
-    >,
+    mut pickups: PickupQuery,
 ) {
     if pickups.is_empty() {
         return;
@@ -35,8 +35,13 @@ pub(super) fn respawn_pickups(
     profiling::scope!("qf-sim::schedule::pickups_respawn");
     let now_ms = u64::try_from(level.time_ms.max(0)).unwrap_or(0);
     scratch.clear();
-    for (entity, lump, _, pickup, _) in &pickups {
+    for (entity, lump, _, mut pickup, _) in &mut pickups {
+        // The previous pass borrowed every non-disabled state mutably, even when
+        // it was not due. Preserve those Bevy change ticks without changing data.
         if pickup.state != PickupState::Disabled {
+            pickup.set_changed();
+        }
+        if matches!(pickup.state, PickupState::RespawnAt(at) if at <= now_ms) {
             scratch.push((lump.0, entity));
         }
     }
@@ -72,16 +77,7 @@ pub(super) fn touch_pickups(
         ),
         With<PlayerStats>,
     >,
-    mut pickups: Query<
-        (
-            Entity,
-            &LumpIndex,
-            &Placement,
-            &mut PickupItem,
-            &mut EntityVisible,
-        ),
-        Without<Slot>,
-    >,
+    mut pickups: PickupQuery,
 ) {
     if players.is_empty() || pickups.is_empty() {
         return;
@@ -97,8 +93,13 @@ pub(super) fn touch_pickups(
     player_scratch.sort_unstable_by_key(|&(slot, entity)| (slot, entity));
 
     pickup_scratch.clear();
-    for (entity, lump, _, pickup, _) in &pickups {
-        if pickup.state != PickupState::Disabled {
+    for (entity, lump, _, mut pickup, _) in &mut pickups {
+        // Match the former per-player mutable borrow's change tick, while
+        // delaying all item-state mutation until after the bounds check.
+        if !player_scratch.is_empty() && pickup.state != PickupState::Disabled {
+            pickup.set_changed();
+        }
+        if pickup.state == PickupState::Available {
             pickup_scratch.push((lump.0, entity));
         }
     }
@@ -113,6 +114,14 @@ pub(super) fn touch_pickups(
         let player_bounds = player_touch_bounds(hitbox.origin);
 
         for &(lump, pickup_entity) in pickup_scratch.iter() {
+            let Ok((_, _, placement, pickup, _)) = pickups.get(pickup_entity) else {
+                continue;
+            };
+            if pickup.state != PickupState::Available
+                || !player_bounds.intersects(&item_bounds(placement.origin))
+            {
+                continue;
+            }
             let Ok((_, _, placement, mut pickup, mut visible)) = pickups.get_mut(pickup_entity)
             else {
                 continue;
@@ -121,9 +130,6 @@ pub(super) fn touch_pickups(
             let Some(available) = available(item, &mut pickup.state) else {
                 continue;
             };
-            if !player_bounds.intersects(&item_bounds(placement.origin)) {
-                continue;
-            }
 
             let mut receiver = ItemReceiverMut::new(&mut health.0, &mut armor.0, &mut inventory);
             if let Some(event) =

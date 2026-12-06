@@ -4,16 +4,12 @@ impl Impl {
     pub(super) fn freeze_metadata(
         &mut self,
         prestep_huds: Option<&BTreeMap<u8, HudValues>>,
-        fire_permissions: Option<&BTreeMap<u8, bool>>,
+        actions: Option<&BTreeMap<u8, SampledActions>>,
         verified_carrier_slot: Option<u8>,
-    ) -> ServerResult<MetadataFrame> {
+    ) -> ServerResult<FrozenMetadata> {
         profiling::scope!("qf-server::match::publish_metadata");
         if prestep_huds.is_some() {
-            return self.freeze_metadata_in_batch(
-                prestep_huds,
-                fire_permissions,
-                verified_carrier_slot,
-            );
+            return self.freeze_metadata_in_batch(prestep_huds, actions, verified_carrier_slot);
         }
         self.gametype.begin_read_batch();
         let result = self.freeze_metadata_in_batch(None, None, None);
@@ -24,24 +20,23 @@ impl Impl {
     pub(super) fn freeze_metadata_in_batch(
         &mut self,
         prestep_huds: Option<&BTreeMap<u8, HudValues>>,
-        fire_permissions: Option<&BTreeMap<u8, bool>>,
+        actions: Option<&BTreeMap<u8, SampledActions>>,
         verified_carrier_slot: Option<u8>,
-    ) -> ServerResult<MetadataFrame> {
+    ) -> ServerResult<FrozenMetadata> {
         let slot_ids = self.slots.keys().copied().collect::<Vec<_>>();
         let missing_hud_slots = slot_ids
             .iter()
             .copied()
-            .filter(|slot| prestep_huds.is_none_or(|huds| !huds.contains_key(slot)))
+            .filter(|slot| {
+                prestep_huds.is_none_or(|huds| !huds.contains_key(slot))
+                    || actions.is_none_or(|actions| !actions.contains_key(slot))
+            })
             .collect::<Vec<_>>();
         let mut queried_huds = BTreeMap::new();
+        let mut queried_actions = BTreeMap::new();
         for slot in missing_hud_slots {
-            let values = self.with_gametype_access_for(
-                Some(slot),
-                None,
-                true,
-                false,
-                |program, context| program.hud(context, slot),
-            )?;
+            let (action, values) = self.sample_player_actions(slot)?;
+            queried_actions.insert(slot, action);
             queried_huds.insert(slot, values);
         }
         let projections = self.live_player_projections();
@@ -49,7 +44,6 @@ impl Impl {
         let movers = self.sim.map().mover_poses().to_vec();
         let strict_player_los = self.strict_player_los_matrix(&projections, &movers);
         let (wire_visibility, wire_lookahead) = self.wire_visibility_matrix(&projections, &movers);
-        let mut next_visibility_holds = self.visibility_holds.clone();
         let verified_carrier_slot = if prestep_huds.is_some() {
             verified_carrier_slot
         } else {
@@ -79,17 +73,14 @@ impl Impl {
                 .cloned()
                 .or_else(|| queried_huds.remove(&slot))
                 .unwrap_or_default();
-            let can_shoot = fire_permissions
-                .and_then(|permissions| permissions.get(&slot).copied())
-                .unwrap_or_else(|| {
-                    hud_bool(&hud_values, "can_shoot")
-                        && authoritative_can_shoot(
-                            projection.team,
-                            projection.alive,
-                            projection.noclip,
-                        )
-                });
-            hud_values.insert("can_shoot".into(), Value::Bool(can_shoot));
+            let sampled = actions
+                .and_then(|actions| actions.get(&slot))
+                .or_else(|| queried_actions.get(&slot))
+                .copied()
+                .unwrap_or_default();
+            let effective = sampled.effective;
+            let can_shoot = effective.can_shoot;
+            sampled.apply_hud(&mut hud_values);
             let mut objectives = if is_bot {
                 self.with_gametype_access_for(Some(slot), None, true, false, |program, context| {
                     program.public_objectives(context, slot)
@@ -108,12 +99,8 @@ impl Impl {
                 &mut hud_values,
                 &mut objectives,
             );
-            let ready = hud_bool(&hud_values, "ready");
-            let can_ready = !projection.team.is_spectator()
-                && matches!(
-                    hud_string(&hud_values, "match_state"),
-                    "warmup" | "countdown"
-                );
+            let ready = effective.ready;
+            let can_ready = effective.can_ready;
             let slot_id =
                 SlotId::new(slot).map_err(|_| ServerError::new("invalid published slot"))?;
             let health = wire_stat(projection.health);
@@ -134,7 +121,7 @@ impl Impl {
                     armor,
                     can_shoot,
                     movement_locked: !projection.team.is_spectator()
-                        && (self.movement_locked || !projection.alive),
+                        && (self.movement_restriction.is_some() || !projection.alive),
                     is_ready: ready,
                     can_ready,
                     teleport_seq: self.sim.player_teleport_seq(slot).unwrap_or(0),
@@ -178,6 +165,7 @@ impl Impl {
                 let snapshot = self.make_bot_snapshot(BotSnapshotProjection {
                     slot,
                     owner: projection,
+                    actions: sampled,
                     inventory,
                     players: &projections,
                     hud: &hud_values,
@@ -188,33 +176,48 @@ impl Impl {
                 bot_snapshots.insert(slot, snapshot);
             }
         }
-        let roster_views = Arc::new(self.project_roster_views(RosterProjectionContext {
+        let projectile_views =
+            Arc::new(self.project_projectile_views(&slot_ids, &projections, &projectiles, &movers));
+        let identities = projections
+            .iter()
+            .filter_map(|(&slot, projection)| {
+                self.visibility_identity(slot, projection)
+                    .map(|identity| (slot, identity))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let roster_disclosures = Self::project_roster_views(RosterProjectionContext {
             slots: &slot_ids,
             roster: &roster,
             players: &projections,
+            identities: &identities,
+            team_based: self.filter.team_based,
             strict_player_los: &strict_player_los,
             wire_visibility: &wire_visibility,
             wire_lookahead: &wire_lookahead,
-            holds: &mut next_visibility_holds,
+            holds: &mut self.visibility_holds,
             tick: replication.server_tick,
-        }));
-        let projectile_views =
-            Arc::new(self.project_projectile_views(&slot_ids, &projections, &projectiles, &movers));
-        let frame = MetadataFrame {
-            tick: replication.server_tick,
-            replication: Arc::new(replication),
+        });
+        let frame = Publication {
+            server_tick: replication.server_tick,
+            replication,
             locals,
             roster,
-            roster_views,
+            roster_disclosures,
             hud,
-            bots: bot_snapshots,
             projectile_views,
         };
-        self.visibility_holds = next_visibility_holds;
-        Ok(frame)
+        Ok(FrozenMetadata {
+            frame,
+            bots: bot_snapshots,
+        })
     }
 
-    pub(super) fn bot_init_snapshot(&self, slot: u8, can_shoot: bool) -> ServerResult<BotSnapshot> {
+    pub(super) fn bot_init_snapshot(
+        &self,
+        slot: u8,
+        sampled: SampledActions,
+    ) -> ServerResult<BotSnapshot> {
+        let actions = sampled.effective;
         let mut values = BTreeMap::new();
         let map = self.sim.map();
         let current = map.try_roster_player_read(slot)?;
@@ -257,7 +260,7 @@ impl Impl {
                 ScriptValue::Float(f64::from(player.health)),
             );
             values.insert("armor".into(), ScriptValue::Float(f64::from(player.armor)));
-            values.insert("can_shoot".into(), ScriptValue::Bool(can_shoot));
+            values.insert("can_shoot".into(), ScriptValue::Bool(actions.can_shoot));
             values.insert(
                 "inventory".into(),
                 ScriptValue::Array(
@@ -283,21 +286,26 @@ impl Impl {
                 i64::try_from(self.sim.map().tick().saturating_mul(8)).unwrap_or(i64::MAX),
             ),
         );
-        values.insert("is_ready".into(), ScriptValue::Bool(false));
-        values.insert("can_ready".into(), ScriptValue::Bool(false));
+        values.insert(
+            "is_ready".into(),
+            ScriptValue::Bool(sampled.explicit && actions.ready),
+        );
+        values.insert(
+            "can_ready".into(),
+            ScriptValue::Bool(sampled.explicit && actions.can_ready),
+        );
         values.insert("team_counts".into(), ScriptValue::Map(team_counts));
+        let mut hud = BTreeMap::from([("can_shoot".into(), ScriptValue::Bool(actions.can_shoot))]);
+        if sampled.explicit {
+            hud.insert("can_ready".into(), ScriptValue::Bool(actions.can_ready));
+            hud.insert("ready".into(), ScriptValue::Bool(actions.ready));
+        }
         for (key, value) in [
             ("teammates", ScriptValue::Array(Vec::new())),
             ("visible_enemies", ScriptValue::Array(Vec::new())),
             ("visible_pickups", ScriptValue::Array(Vec::new())),
             ("visible_projectiles", ScriptValue::Array(Vec::new())),
-            (
-                "hud",
-                ScriptValue::Map(BTreeMap::from([(
-                    "can_shoot".into(),
-                    ScriptValue::Bool(can_shoot),
-                )])),
-            ),
+            ("hud", ScriptValue::Map(hud)),
             ("objectives", ScriptValue::Array(Vec::new())),
         ] {
             values.insert(key.into(), value);
@@ -311,6 +319,7 @@ impl Impl {
         let BotSnapshotProjection {
             slot,
             owner,
+            actions,
             inventory,
             players,
             hud,
@@ -322,15 +331,15 @@ impl Impl {
         let team = owner.team;
         let visible_slots = self
             .sim
-            .players_in_los_radius(
+            .map()
+            .iter_players_in_los_radius(
                 self.world.as_ref(),
                 self.models.as_ref(),
                 owner.eye_position(),
                 1_000_000_000.0,
                 None,
             )
-            .into_iter()
-            .collect::<std::collections::BTreeSet<_>>();
+            .fold(0_u64, |slots, id| slots | (1_u64 << id));
         let observed_player = |id: u8, value: &PlayerProjection| {
             let mut fields = BTreeMap::new();
             fields.insert("id".into(), ScriptValue::Int(i64::from(id)));
@@ -354,7 +363,7 @@ impl Impl {
                     && !player.noclip
                     && !player.team.is_spectator()
                     && !self.are_teammates(player.team, team);
-                enemy && visible_slots.contains(&id)
+                enemy && id < qf_protocol::types::MAX_SLOTS && visible_slots & (1_u64 << id) != 0
             })
             .map(|(&id, player)| observed_player(id, player))
             .collect::<Vec<_>>();
@@ -392,19 +401,11 @@ impl Impl {
         let objectives = objectives.iter().map(objective_script).collect();
         let visible_pickups = self
             .catalog
-            .entries()
+            .pickup_landmarks()
             .iter()
-            .filter_map(|entry| {
-                let classname = entry.classname()?;
-                if !(classname.starts_with("item_")
-                    || classname.starts_with("weapon_")
-                    || classname.starts_with("ammo_"))
-                {
-                    return None;
-                }
-                let origin = entry
-                    .origin
-                    .or_else(|| entry.world_bounds.map(|bounds| bounds.center()))?;
+            .filter_map(|landmark| {
+                let classname = landmark.classname.as_str();
+                let origin = landmark.origin;
                 if !self.trace_los(owner.eye_position(), origin, movers) {
                     return None;
                 }
@@ -450,21 +451,17 @@ impl Impl {
         );
         values.insert("health".into(), ScriptValue::Float(f64::from(owner.health)));
         values.insert("armor".into(), ScriptValue::Float(f64::from(owner.armor)));
-        values.insert(
-            "can_shoot".into(),
-            ScriptValue::Bool(
-                hud_bool(hud, "can_shoot")
-                    && authoritative_can_shoot(owner.team, owner.alive, owner.noclip),
-            ),
-        );
-        values.insert("is_ready".into(), ScriptValue::Bool(hud_bool(hud, "ready")));
-        values.insert(
-            "can_ready".into(),
-            ScriptValue::Bool(
-                !team.is_spectator()
-                    && matches!(hud_string(hud, "match_state"), "warmup" | "countdown"),
-            ),
-        );
+        let can_shoot = if actions.explicit {
+            actions.effective.can_shoot
+        } else {
+            // The legacy frozen observation rechecks the post-step owner.
+            hud_bool(hud, "can_shoot")
+                && authoritative_can_shoot(owner.team, owner.alive, owner.noclip)
+        };
+        let (ready, can_ready) = actions.bot_readiness(team, hud);
+        values.insert("can_shoot".into(), ScriptValue::Bool(can_shoot));
+        values.insert("is_ready".into(), ScriptValue::Bool(ready));
+        values.insert("can_ready".into(), ScriptValue::Bool(can_ready));
         values.insert("inventory".into(), ScriptValue::Array(inventory));
         values.insert(
             "now".into(),
@@ -644,10 +641,11 @@ impl Impl {
                 .objective_sites
                 .iter()
                 .any(|(_, origin)| marker_matches(*origin));
-            let static_capture_indicator = self.catalog.entries().iter().any(|entry| {
-                entry.classname() == Some("misc_capture_area_indicator")
-                    && entry.origin.is_some_and(marker_matches)
-            });
+            let static_capture_indicator = self
+                .catalog
+                .capture_indicator_origins()
+                .iter()
+                .any(|origin| marker_matches(*origin));
             let dynamic_model = dynamic_models
                 .iter()
                 .any(|model| marker_matches(model.origin));
@@ -670,3 +668,6 @@ impl Impl {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod bot_commit_tests;

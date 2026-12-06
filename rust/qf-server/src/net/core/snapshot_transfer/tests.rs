@@ -1,4 +1,5 @@
 use super::*;
+use crate::engine::RosterDisclosure;
 use crate::gametype::{GametypeContext, GametypeProgram};
 use crate::test_world::EmptyWorld;
 use qf_content::assets::EntityModelReference;
@@ -11,6 +12,8 @@ use qf_sim::{
     entities::{DynamicModelView, MapSpawnFilter},
 };
 use std::num::NonZeroU32;
+
+mod disclosure_tests;
 
 struct EmptyGametype;
 
@@ -124,26 +127,19 @@ fn core_with_peers(count: u8) -> (Impl, Vec<(SocketAddr, SessionToken)>, SpawnCo
     (core, peers, spawn_count)
 }
 
-fn preceding_frame(frame: &PublishedFrame) -> PublishedFrame {
-    let server_tick = frame.server_tick.wrapping_sub(1);
-    let mut replication = frame.replication.clone();
-    replication.server_tick = server_tick;
-    PublishedFrame {
-        server_tick,
-        replication,
-        locals: frame.locals.clone(),
-        roster: frame.roster.clone(),
-        roster_views: Arc::clone(&frame.roster_views),
-        hud: frame.hud.clone(),
-        projectile_views: Arc::clone(&frame.projectile_views),
-    }
+fn preceding_frame(frame: &Publication) -> Publication {
+    let mut previous = frame.clone();
+    previous.server_tick = previous.server_tick.wrapping_sub(1);
+    let server_tick = previous.server_tick;
+    previous.test_fields_mut().replication.server_tick = server_tick;
+    previous
 }
 
 #[test]
 fn new_recipient_uses_only_its_views_when_the_base_predates_it() {
     let (mut core, _, spawn_count) = core_with_peers(2);
     let lump_count = core.lump_count;
-    let frame = Arc::get_mut(core.frames.back_mut().unwrap()).unwrap();
+    let frame = Arc::make_mut(&mut core.current_frame);
     let first = SlotId::new(0).unwrap();
     let joined = SlotId::new(1).unwrap();
     let projectile = Projectile {
@@ -156,37 +152,51 @@ fn new_recipient_uses_only_its_views_when_the_base_predates_it() {
     };
     let mut hidden = projectile.clone();
     hidden.id = 22;
-    frame.replication.projectiles = vec![projectile.clone(), hidden.clone()];
-    frame.projectile_views = Arc::new(vec![
-        (first, vec![projectile.clone(), hidden]),
-        (joined, vec![projectile.clone()]),
-    ]);
-    frame.hud = vec![
-        (first, GametypeHudWire::Freeplay { can_shoot: false }),
-        (joined, GametypeHudWire::Freeplay { can_shoot: false }),
-    ];
-    assert_eq!(frame.locals[1].0, joined);
-    assert_eq!(frame.roster_views[1].0, joined);
-    assert_eq!(frame.roster_views[1].1[0].slot, first);
-    let local = frame.locals[1].1.clone();
-    assert!(matches!(&local.inventory, InventoryWire::Present(_)));
-    frame.locals[0].1.inventory = local.inventory.clone();
-    assert!(frame.roster[0].pose.is_some());
-    Arc::make_mut(&mut frame.roster_views)[1].1[0].pose = None;
-    let roster = &frame.roster_views[1].1;
+    let local = {
+        let fields = frame.test_fields_mut();
+        fields.replication.projectiles = vec![projectile.clone(), hidden.clone()];
+        *fields.projectile_views = Arc::new(vec![
+            (first, vec![projectile.clone(), hidden]),
+            (joined, vec![projectile.clone()]),
+        ]);
+        *fields.hud = vec![
+            (first, GametypeHudWire::Freeplay { can_shoot: false }),
+            (joined, GametypeHudWire::Freeplay { can_shoot: false }),
+        ];
+        assert_eq!(fields.locals[1].0, joined);
+        assert_eq!(fields.roster_disclosures[1].0, joined);
+        assert_eq!(fields.roster[0].slot, first);
+        let local = fields.locals[1].1.clone();
+        assert!(matches!(&local.inventory, InventoryWire::Present(_)));
+        fields.locals[0].1.inventory = local.inventory.clone();
+        assert!(fields.roster[0].pose.is_some());
+        fields.roster_disclosures[1].1[0] = RosterDisclosure::new(false, false, true);
+        local
+    };
+    let roster = frame
+        .snapshot_for_recipient(None, joined)
+        .unwrap()
+        .roster
+        .iter()
+        .map(|entry| entry.to_owned())
+        .collect::<Vec<_>>();
 
     let mut base = preceding_frame(frame);
-    base.locals.truncate(1);
-    base.hud.truncate(1);
-    Arc::make_mut(&mut base.roster_views).truncate(1);
-    Arc::make_mut(&mut base.projectile_views).truncate(1);
+    let fields = base.test_fields_mut();
+    fields.locals.truncate(1);
+    fields.hud.truncate(1);
+    fields.roster_disclosures.truncate(1);
+    Arc::make_mut(fields.projectile_views).truncate(1);
 
     let recipient = frame.snapshot_for_recipient(Some(&base), joined).unwrap();
-    assert!(std::ptr::eq(recipient.local_player, &frame.locals[1].1));
-    assert!(std::ptr::eq(recipient.roster.as_ptr(), roster.as_ptr()));
+    assert!(std::ptr::eq(
+        recipient.local_player,
+        &frame.test_fields().locals[1].1
+    ));
+    assert_eq!(recipient.roster.iter().next().unwrap().slot(), first);
     assert!(std::ptr::eq(
         recipient.projectiles.as_ptr(),
-        frame.projectile_views[1].1.as_ptr()
+        frame.test_fields().projectile_views[1].1.as_ptr()
     ));
     let base_view = recipient.base.unwrap();
     assert!(base_view.local_player.is_none() && base_view.hud.is_none());
@@ -201,7 +211,7 @@ fn new_recipient_uses_only_its_views_when_the_base_predates_it() {
         snapshot::build_snapshot(recipient, spawn_count, 0, changes.clone(), false).unwrap();
     assert_eq!(packet.base_tick, Some(base.server_tick));
     assert_eq!(packet.local_player, local);
-    assert_eq!(packet.roster_upserts, *roster);
+    assert_eq!(packet.roster_upserts, roster);
     assert!(packet.roster_removed.is_empty());
     assert_eq!(packet.projectiles_upserted, vec![projectile]);
     assert!(packet.projectiles_removed.is_empty());
@@ -210,9 +220,11 @@ fn new_recipient_uses_only_its_views_when_the_base_predates_it() {
         Some(GametypeHudWire::Freeplay { can_shoot: false })
     );
 
-    base.roster_views = Arc::clone(&frame.roster_views);
-    base.projectile_views = Arc::clone(&frame.projectile_views);
-    base.hud = vec![
+    let source = frame.test_fields();
+    let fields = base.test_fields_mut();
+    *fields.roster_disclosures = source.roster_disclosures.clone();
+    *fields.projectile_views = Arc::clone(source.projectile_views);
+    *fields.hud = vec![
         (joined, GametypeHudWire::Freeplay { can_shoot: true }),
         (joined, GametypeHudWire::Freeplay { can_shoot: false }),
     ];
@@ -230,28 +242,28 @@ fn new_recipient_uses_only_its_views_when_the_base_predates_it() {
 fn current_recipient_requires_views_but_not_hud() {
     let (mut core, _, spawn_count) = core_with_peers(1);
     let lump_count = core.lump_count;
-    let frame = Arc::get_mut(core.frames.back_mut().unwrap()).unwrap();
+    let frame = Arc::make_mut(&mut core.current_frame);
     let slot = SlotId::new(0).unwrap();
-    frame.hud.clear();
+    frame.test_fields_mut().hud.clear();
     let recipient = frame.snapshot_for_recipient(None, slot).unwrap();
     let changes = snapshot::replication_changes(frame.snapshot_world(), None, lump_count).unwrap();
     let packet = snapshot::build_snapshot(recipient, spawn_count, 0, changes, false).unwrap();
     assert!(packet.gametype_hud.is_none());
 
-    let error = |frame: &PublishedFrame| {
+    let error = |frame: &Publication| {
         frame
             .snapshot_for_recipient(None, slot)
             .err()
             .unwrap()
             .to_string()
     };
-    let locals = std::mem::take(&mut frame.locals);
+    let locals = std::mem::take(frame.test_fields_mut().locals);
     assert_eq!(error(frame), "published frame has no local player for peer");
-    frame.locals = locals;
-    let roster_views = std::mem::take(&mut frame.roster_views);
+    *frame.test_fields_mut().locals = locals;
+    let roster_views = std::mem::take(frame.test_fields_mut().roster_disclosures);
     assert_eq!(error(frame), "published frame has no recipient roster view");
-    frame.roster_views = roster_views;
-    frame.projectile_views = Arc::new(Vec::new());
+    *frame.test_fields_mut().roster_disclosures = roster_views;
+    *frame.test_fields_mut().projectile_views = Arc::new(Vec::new());
     assert_eq!(
         error(frame),
         "published frame has no recipient projectile view"
@@ -260,8 +272,8 @@ fn current_recipient_requires_views_but_not_hud() {
 
 fn fill_maximum_baseline(core: &mut Impl, spawn_count: SpawnCount) -> qf_protocol::SnapshotPacket {
     let lump_count = core.lump_count;
-    let frame = Arc::get_mut(core.frames.back_mut().unwrap()).unwrap();
-    frame.replication.dynamic_models = (0..16)
+    let frame = Arc::make_mut(&mut core.current_frame);
+    frame.test_fields_mut().replication.dynamic_models = (0..16)
         .map(|id| DynamicModelView {
             id,
             origin: Vec3::ZERO,
@@ -274,7 +286,7 @@ fn fill_maximum_baseline(core: &mut Impl, spawn_count: SpawnCount) -> qf_protoco
             skin: None,
         })
         .collect();
-    let baseline = |frame: &PublishedFrame| {
+    let baseline = |frame: &Publication| {
         let replication =
             snapshot::replication_changes(frame.snapshot_world(), None, lump_count).unwrap();
         snapshot::build_snapshot(
@@ -291,7 +303,7 @@ fn fill_maximum_baseline(core: &mut Impl, spawn_count: SpawnCount) -> qf_protoco
     let mut bytes = vec![0; MAX_SNAPSHOT_BYTES];
     let initial = encode_snapshot(&baseline(frame), &mut bytes).unwrap();
     let mut remaining = MAX_SNAPSHOT_BYTES - initial;
-    for model in &mut frame.replication.dynamic_models {
+    for model in &mut frame.test_fields_mut().replication.dynamic_models {
         let length = remaining.min(4096);
         model.models[0].model = "m".repeat(length);
         remaining -= length;
@@ -309,9 +321,9 @@ fn fill_maximum_baseline(core: &mut Impl, spawn_count: SpawnCount) -> qf_protoco
 fn over_limit_delta_rebuilds_a_full_snapshot_for_the_same_recipient() {
     let (mut core, peers, spawn_count) = core_with_peers(1);
     let expected = fill_maximum_baseline(&mut core, spawn_count);
-    let current = Arc::clone(core.frames.back().unwrap());
+    let current = Arc::clone(&core.current_frame);
     let mut previous = preceding_frame(current.as_ref());
-    previous.replication.dynamic_models = (16..144)
+    previous.test_fields_mut().replication.dynamic_models = (16..144)
         .map(|id| DynamicModelView {
             id,
             origin: Vec3::ZERO,
@@ -341,7 +353,6 @@ fn over_limit_delta_rebuilds_a_full_snapshot_for_the_same_recipient() {
         Err(ProtocolError::BufferFull)
     ));
 
-    core.frames.push_front(Arc::clone(&previous));
     let active = core.peer_mut(peers[0].0).unwrap().active_mut().unwrap();
     active.confirmed_base_tick = Some(previous.server_tick);
     active.pinned_base = Some(previous);
@@ -450,8 +461,9 @@ fn exact_maximum_snapshot_transfers_and_one_extra_byte_disconnects() {
 
     let (mut oversized, peers, spawn_count) = core_with_peers(1);
     fill_maximum_baseline(&mut oversized, spawn_count);
-    let frame = Arc::get_mut(oversized.frames.back_mut().unwrap()).unwrap();
+    let frame = Arc::make_mut(&mut oversized.current_frame);
     frame
+        .test_fields_mut()
         .replication
         .dynamic_models
         .iter_mut()
@@ -492,18 +504,11 @@ fn oversized_delta_uses_reliable_transfer_against_the_acknowledged_base() {
     core.handle_datagram(MonoTime::ZERO, addr, &datagram[..length])
         .unwrap();
 
-    let old = core.frames.back().unwrap();
-    let mut frame = PublishedFrame {
-        server_tick: baseline.server_tick.wrapping_add(1),
-        replication: old.replication.clone(),
-        locals: old.locals.clone(),
-        roster: old.roster.clone(),
-        roster_views: Arc::clone(&old.roster_views),
-        hud: old.hud.clone(),
-        projectile_views: Arc::clone(&old.projectile_views),
-    };
-    frame.replication.server_tick = frame.server_tick;
-    frame.replication.dynamic_models = (0..2)
+    let mut frame = core.current_frame.as_ref().clone();
+    frame.server_tick = baseline.server_tick.wrapping_add(1);
+    let server_tick = frame.server_tick;
+    frame.test_fields_mut().replication.server_tick = server_tick;
+    frame.test_fields_mut().replication.dynamic_models = (0..2)
         .map(|id| DynamicModelView {
             id,
             origin: Vec3::ZERO,
@@ -516,7 +521,7 @@ fn oversized_delta_uses_reliable_transfer_against_the_acknowledged_base() {
             skin: None,
         })
         .collect();
-    core.frames.push_back(Arc::new(frame));
+    core.current_frame = Arc::new(frame);
     if let Some(active) = core.peer_mut(addr).and_then(PeerSession::active_mut) {
         assert_eq!(active.confirmed_base_tick, Some(baseline.server_tick));
         active.snapshot_due = true;
@@ -648,8 +653,8 @@ fn oversized_recipient_is_disconnected_without_stopping_other_peers() {
     let (first_addr, first_token) = peers[0];
     let (second_addr, second_token) = peers[1];
 
-    let frame = Arc::get_mut(core.frames.back_mut().unwrap()).unwrap();
-    frame.replication.dynamic_models = (0..8)
+    let frame = Arc::make_mut(&mut core.current_frame);
+    frame.test_fields_mut().replication.dynamic_models = (0..8)
         .map(|id| DynamicModelView {
             id,
             origin: Vec3::ZERO,
@@ -672,7 +677,8 @@ fn oversized_recipient_is_disconnected_without_stopping_other_peers() {
             age_ms: 0,
         })
         .collect();
-    frame.projectile_views = Arc::new(vec![(first, projectiles), (second, Vec::new())]);
+    *frame.test_fields_mut().projectile_views =
+        Arc::new(vec![(first, projectiles), (second, Vec::new())]);
 
     let disconnected = core.poll_transmit(MonoTime::ZERO).unwrap().unwrap();
     assert_eq!(disconnected.addr, first_addr);

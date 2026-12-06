@@ -156,7 +156,7 @@ pub enum WeaponEvent {
         /// Player slot hit directly, if this impact has one.
         victim: Option<usize>,
     },
-    /// Positive or negative damage amount applied to a victim by an attacker.
+    /// Damage requested for a victim by an attacker, before match rules are applied.
     Damage {
         /// Player slot receiving damage.
         victim: usize,

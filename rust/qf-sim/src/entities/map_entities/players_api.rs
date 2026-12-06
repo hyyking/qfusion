@@ -40,6 +40,30 @@ impl MapEntities {
         schedule::warmup(&mut self.world);
     }
 
+    /// Applies or removes a reversible match restriction without changing pose.
+    ///
+    /// This is distinct from the simulation-wide hard movement lock. Reapplying
+    /// the same restriction is a no-op; a changed restriction keeps the original
+    /// saved stats. Removing it preserves the live knockback and stun timers.
+    pub fn set_player_movement_restriction(
+        &mut self,
+        slot: u8,
+        restriction: Option<players::MovementRestriction>,
+    ) {
+        players::set_restriction(&mut self.world, slot, restriction);
+    }
+
+    /// Saved unrestricted stats in registered slot order, for deterministic match hashing.
+    pub fn iter_player_movement_backups(
+        &self,
+    ) -> impl Iterator<Item = (u8, crate::movement::pmove::PmoveStats)> + '_ {
+        players::registered_players(&self.world).filter_map(|(slot, entity)| {
+            self.world
+                .get::<players::RestrictedMovement>(entity)
+                .map(|restriction| (slot, restriction.saved))
+        })
+    }
+
     /// Removes the player of `slot`; returns whether there was one.
     pub fn remove_player(&mut self, slot: u8) -> bool {
         players::despawn(&mut self.world, slot)
@@ -134,10 +158,7 @@ impl MapEntities {
                 }
                 return;
             }
-            let noclip = self
-                .world
-                .get::<players::Noclip>(entity)
-                .is_some_and(|value| value.0);
+            let noclip = self.world.get::<players::Noclip>(entity).is_some();
             let spectator = self
                 .world
                 .get::<players::TeamC>(entity)
@@ -159,12 +180,7 @@ impl MapEntities {
     /// Switches the player of `slot` between `pmove` walking and collision-free flight.
     pub fn set_noclip(&mut self, slot: u8, noclip: bool) {
         if let Some(entity) = players::entity_of(&mut self.world, slot) {
-            if self
-                .world
-                .get::<players::Noclip>(entity)
-                .is_some_and(|value| value.0)
-                == noclip
-            {
+            if self.world.get::<players::Noclip>(entity).is_some() == noclip {
                 if noclip
                     && let Some(mut laser) = self
                         .world
@@ -179,11 +195,13 @@ impl MapEntities {
                 .world
                 .get::<players::TeamC>(entity)
                 .is_some_and(|team| team.0.is_spectator());
-            self.world.entity_mut(entity).insert((
-                players::Noclip(noclip),
-                Damageable(alive && !noclip && !spectator),
-            ));
-            players::refresh_noclip_players(&mut self.world);
+            let mut player = self.world.entity_mut(entity);
+            if noclip {
+                player.insert(players::Noclip);
+            } else {
+                player.remove::<players::Noclip>();
+            }
+            player.insert(Damageable(alive && !noclip && !spectator));
             if noclip
                 && let Some(mut laser) = self
                     .world
@@ -243,8 +261,7 @@ impl MapEntities {
     /// Reports whether `slot` is configured for noclip free flight.
     pub fn noclip(&self, slot: u8) -> bool {
         players::roster_entity(&self.world, usize::from(slot))
-            .and_then(|entity| self.world.get::<players::Noclip>(entity))
-            .is_some_and(|n| n.0)
+            .is_some_and(|entity| self.world.get::<players::Noclip>(entity).is_some())
     }
 
     /// Removes and returns weapon events accumulated since the prior call.
@@ -448,10 +465,7 @@ impl MapEntities {
         players::registered_players(&self.world).filter_map(move |(slot, entity)| {
             let spatial = spatial.as_ref()?;
             if !self.world.get::<Alive>(entity).is_some_and(|alive| alive.0)
-                || self
-                    .world
-                    .get::<players::Noclip>(entity)
-                    .is_some_and(|noclip| noclip.0)
+                || self.world.get::<players::Noclip>(entity).is_some()
             {
                 return None;
             }
@@ -570,10 +584,7 @@ impl MapEntities {
         let result = players::with_player_mut(&mut self.world, slot, f);
         if let Some(entity) = entity {
             let alive = self.world.get::<Alive>(entity).is_some_and(|value| value.0);
-            let noclip = self
-                .world
-                .get::<players::Noclip>(entity)
-                .is_some_and(|value| value.0);
+            let noclip = self.world.get::<players::Noclip>(entity).is_some();
             let eligible = self
                 .world
                 .get::<weapons::WeaponCmd>(entity)

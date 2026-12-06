@@ -93,6 +93,8 @@ fn generic_filters_preserve_mode_team_capacity_and_free_for_all_semantics() {
         team_based: true,
         max_players_in_team: 5,
         spawn_pickups: false,
+        map_category: None,
+        teammate_stun: None,
     };
     let free_for_all = MapSpawnFilter::free_for_all();
     let other_team = MapSpawnFilter {
@@ -100,6 +102,8 @@ fn generic_filters_preserve_mode_team_capacity_and_free_for_all_semantics() {
         team_based: true,
         max_players_in_team: 0,
         spawn_pickups: true,
+        map_category: None,
+        teammate_stun: None,
     };
     let duel = MapSpawnFilter {
         max_players_in_team: 1,

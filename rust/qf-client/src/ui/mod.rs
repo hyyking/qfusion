@@ -18,6 +18,7 @@ pub use loadout::options_menu;
 pub use menu::{Bounds, LobbyMenuContext, Menu, MenuItem, MenuKey, UiAction};
 
 use crate::command::{InputContext, LoadoutMenuId, TeamChoice};
+use crate::config::keybinds::Keybinds;
 use crate::hud::layout::HudLayout;
 use qf_render::canvas::{Canvas, Screen};
 
@@ -83,6 +84,21 @@ impl UiManager {
         self.option_menu_id = None;
         self.menu = Menu::sound_settings(volume);
         self.menu.open();
+    }
+
+    /// Replace the current screen with the keyboard, mouse, and wheel binding editor.
+    pub fn open_keybindings(&mut self, keybinds: &Keybinds) {
+        self.option_menu_id = None;
+        self.menu = Menu::keybindings(keybinds);
+        self.menu.open();
+    }
+
+    /// Rebuild the binding editor after an assignment while retaining its selected row.
+    pub fn refresh_keybindings(&mut self, selected: usize, keybinds: &Keybinds) {
+        self.option_menu_id = None;
+        self.menu = Menu::keybindings(keybinds);
+        self.menu.open();
+        self.menu.set_selected(selected);
     }
 
     /// Rebuild the HUD settings menu and restore a bounded selected index.
@@ -153,6 +169,20 @@ impl UiManager {
     /// End a menu slider pointer drag.
     pub fn pointer_up(&mut self) {
         self.menu.pointer_up();
+    }
+
+    /// Return whether a menu slider or scrollbar currently owns the pointer.
+    pub fn is_dragging_pointer(&self) -> bool {
+        self.menu.is_dragging_pointer()
+    }
+
+    /// Scroll the menu viewport and keep its selected row visible.
+    pub fn scroll_by(&mut self, screen: &Screen, steps: i32) {
+        self.menu.scroll_by(screen, steps);
+    }
+
+    pub(crate) fn model_preview_bounds(&self, screen: &Screen) -> Option<Bounds> {
+        self.menu.model_preview_bounds(screen)
     }
 
     /// Update a captured menu slider drag.
@@ -260,5 +290,39 @@ mod tests {
         ui.refresh_loadout(&schema, &values);
         assert_eq!(ui.menu.items()[0].label, "CARRIER: OFF");
         assert_eq!(ui.menu.selected(), 0);
+    }
+
+    #[test]
+    fn keybinding_menu_lists_current_bindings_and_reset_action() {
+        let keybinds = Keybinds::default();
+        let mut ui = UiManager::default();
+        ui.open_keybindings(&keybinds);
+
+        assert_eq!(ui.menu.title(), "KEY BINDINGS");
+        assert_eq!(
+            ui.menu.items().len(),
+            crate::config::keybinds::BindingAction::ALL.len() + 2
+        );
+        assert_eq!(ui.menu.items()[0].label, "MOVE FORWARD: W");
+        assert_eq!(
+            ui.menu.items()[0].action,
+            crate::command::ClientCommand::BeginKeybindingCapture(
+                crate::config::keybinds::BindingAction::MoveForward
+            )
+        );
+        assert_eq!(
+            ui.menu.items()[crate::config::keybinds::BindingAction::ALL.len()].action,
+            crate::command::ClientCommand::ResetKeybindings
+        );
+        let weapon_one = crate::config::keybinds::BindingAction::ALL
+            .iter()
+            .position(|action| *action == crate::config::keybinds::BindingAction::SelectWeapon(0))
+            .unwrap();
+        let weapon_ten = crate::config::keybinds::BindingAction::ALL
+            .iter()
+            .position(|action| *action == crate::config::keybinds::BindingAction::SelectWeapon(9))
+            .unwrap();
+        assert_eq!(ui.menu.items()[weapon_one].label, "GUNBLADE (1): 1");
+        assert_eq!(ui.menu.items()[weapon_ten].label, "INSTAGUN (0): 0");
     }
 }

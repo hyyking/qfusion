@@ -8,10 +8,10 @@ use qf_render::camera::CameraView;
 use qf_render::scene::SceneFrame;
 use qf_sim::combat::{LASERGUN_TRACE_EXTENT, WeaponId, WeaponState};
 use winit::event_loop::ActiveEventLoop;
-use winit::keyboard::KeyCode;
 
 use crate::app::App;
 use crate::audio::{FrameAudio, GameSound};
+use crate::config::keybinds::BindingAction;
 use crate::hud::HudFrameContext;
 use crate::hud::runtime::HudKeyState;
 use crate::session::{
@@ -155,19 +155,27 @@ impl App {
         self.collect_recorded_ticks();
         let before = active.snapshot();
         let before_generation = active.spawn_count();
-        let action_edges = self.input.peek_action_edges();
-        let walk = self.input.step_frame_input(
+        let action_edges = self.input.peek_action_edges_with_keybinds(&self.keybinds);
+        let walk = self.input.step_frame_input_with_keybinds(
             elapsed,
             before.zoom_time,
             before.is_walking,
             !self.ui.is_active(),
+            &self.keybinds,
         );
         let mut held_walk = walk;
         held_walk.up = if before.is_walking {
-            self.input.key_axis(KeyCode::Space, KeyCode::KeyC)
+            self.input
+                .action_axis(BindingAction::Jump, BindingAction::Crouch, &self.keybinds)
         } else {
-            (self.input.key_axis(KeyCode::Space, KeyCode::KeyC)
-                + self.input.key_axis(KeyCode::KeyR, KeyCode::KeyF))
+            (self
+                .input
+                .action_axis(BindingAction::Jump, BindingAction::Crouch, &self.keybinds)
+                + self.input.action_axis(
+                    BindingAction::FlyUp,
+                    BindingAction::FlyDown,
+                    &self.keybinds,
+                ))
             .clamp(-1.0, 1.0)
         };
         held_walk.special = self.input.right_mouse_down;
@@ -268,17 +276,37 @@ impl App {
             &network_players,
         );
 
-        let mut dynamic_props =
-            crate::world_props::project_world_props(&snapshot, &network_players, |origin| {
-                map.sample_prop_light(origin)
-            });
+        let selected_model = self.frontend.selected_player_model.as_ref();
+        let model_path = selected_model.map_or(
+            qf_content::assets::paths::models::DEFAULT_PLAYER_MODEL,
+            |choice| choice.model.as_str(),
+        );
+        let model_skin = selected_model.map_or(
+            Some(qf_content::assets::paths::models::DEFAULT_PLAYER_SKIN),
+            |choice| choice.skin.as_deref(),
+        );
+        let animation_config = selected_model.map_or(
+            qf_content::assets::paths::models::DEFAULT_PLAYER_ANIMATION,
+            |choice| choice.animation_config.as_str(),
+        );
+        let mut dynamic_props = crate::world_props::project_world_props_with_model(
+            &snapshot,
+            &network_players,
+            model_path,
+            model_skin,
+            |origin| map.sample_prop_light(origin),
+        );
         if self.player_animator.is_none()
             && !self.player_animation_unavailable
             && snapshot.players.iter().any(|player| {
                 !player.is_local && player.alive && snapshot.chase_target != Some(player.slot)
             })
         {
-            match crate::player_animation_runtime::PlayerAnimator::load(active.assets()) {
+            match crate::player_animation_runtime::PlayerAnimator::load_model(
+                active.assets(),
+                model_path,
+                animation_config,
+            ) {
                 Ok(animator) => self.player_animator = Some(animator),
                 Err(error) => {
                     tracing::error!(%error, "player animation unavailable; using static poses");
@@ -305,16 +333,28 @@ impl App {
                     aspect: screen.width / screen.height,
                     fov_x: self.input.fov,
                     keys: HudKeyState {
-                        forward: self.input.pressed_keys.contains(&KeyCode::KeyW),
-                        backward: self.input.pressed_keys.contains(&KeyCode::KeyS),
-                        left: self.input.pressed_keys.contains(&KeyCode::KeyA),
-                        right: self.input.pressed_keys.contains(&KeyCode::KeyD),
+                        forward: self
+                            .input
+                            .is_action_held(BindingAction::MoveForward, &self.keybinds),
+                        backward: self
+                            .input
+                            .is_action_held(BindingAction::MoveBackward, &self.keybinds),
+                        left: self
+                            .input
+                            .is_action_held(BindingAction::StrafeLeft, &self.keybinds),
+                        right: self
+                            .input
+                            .is_action_held(BindingAction::StrafeRight, &self.keybinds),
                         fire: self.input.weapon_input.is_firing(),
-                        jump: self.input.pressed_keys.contains(&KeyCode::Space),
-                        crouch: self.input.pressed_keys.contains(&KeyCode::KeyC),
+                        jump: self
+                            .input
+                            .is_action_held(BindingAction::Jump, &self.keybinds),
+                        crouch: self
+                            .input
+                            .is_action_held(BindingAction::Crouch, &self.keybinds),
                         special: self.input.right_mouse_down,
                     },
-                    scoreboard: self.input.scoreboard_held(),
+                    scoreboard: self.input.scoreboard_held_with_keybinds(&self.keybinds),
                     ui_active: self.ui.is_active(),
                     cursor: self.input.cursor,
                 },

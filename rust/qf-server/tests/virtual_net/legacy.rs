@@ -62,7 +62,7 @@ fn legacy_hello_gets_readable_version_rejection_without_amplification() {
         HandshakeMsg::ConnectRejected {
             client_nonce: NONCE,
             reason: RejectReason::VersionMismatch,
-            message: "Use v5".into(),
+            message: "Use v6".into(),
         }
     );
     assert_eq!(bytes[4], 2);
@@ -75,7 +75,7 @@ fn legacy_hello_gets_readable_version_rejection_without_amplification() {
         HandshakeMsg::ConnectRejected {
             client_nonce: NONCE,
             reason: RejectReason::VersionMismatch,
-            message: "Server requires QFNP v5".into(),
+            message: "Server requires QFNP v6".into(),
         }
     );
 
@@ -88,7 +88,7 @@ fn legacy_hello_gets_readable_version_rejection_without_amplification() {
 }
 
 #[test]
-fn legacy_v3_and_v4_hellos_get_v5_version_rejection() {
+fn legacy_v3_and_v4_hellos_get_v6_version_rejection() {
     let mut core = server();
     for version in [3, 4] {
         let request = legacy_hello(version, "v3-client-name-long-enough");
@@ -100,7 +100,7 @@ fn legacy_v3_and_v4_hellos_get_v5_version_rejection() {
             HandshakeMsg::ConnectRejected {
                 client_nonce: NONCE,
                 reason: RejectReason::VersionMismatch,
-                message: "Server requires QFNP v5".into(),
+                message: "Server requires QFNP v6".into(),
             }
         );
     }

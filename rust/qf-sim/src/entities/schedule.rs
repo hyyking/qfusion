@@ -135,7 +135,6 @@ pub(super) fn install(world: &mut World) {
     world.init_resource::<Borrowed>();
     world.init_resource::<players::Fault>();
     world.init_resource::<players::SlotIndex>();
-    world.init_resource::<players::HasNoclipPlayers>();
     world.init_resource::<pickups::HasActivePickups>();
     world.init_resource::<super::components::CombatPolicy>();
     super::logic::install(world);
@@ -157,7 +156,8 @@ pub(super) fn install(world: &mut World) {
     );
     schedule.add_systems((
         (
-            players::step_noclip_players.run_if(|noclip: Res<players::HasNoclipPlayers>| noclip.0),
+            players::step_noclip_players
+                .run_if(|noclip: Query<(), With<players::Noclip>>| !noclip.is_empty()),
             players::step_walking_players,
             players::sync_player_hitboxes,
         )
@@ -257,9 +257,7 @@ fn movers_step(world: &mut World) {
             let Some(alive) = world.get::<Alive>(entity).map(|value| value.0) else {
                 continue;
             };
-            let noclip = world
-                .get::<players::Noclip>(entity)
-                .is_some_and(|value| value.0);
+            let noclip = world.get::<players::Noclip>(entity).is_some();
             let spectator = world
                 .get::<players::TeamC>(entity)
                 .is_some_and(|team| team.0.is_spectator());

@@ -23,10 +23,11 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use qf_sim::movement::walk::WalkCommand;
-use winit::event::ElementState;
+use winit::event::{ElementState, MouseButton};
 use winit::keyboard::KeyCode;
 
 use crate::command::InputContext;
+use crate::config::keybinds::{Binding, BindingAction, Keybinds};
 
 use super::weapon::WeaponInput;
 
@@ -66,7 +67,9 @@ pub struct InputState {
     command_angle_offset: [f32; 3],
     /// Physical Winit key codes currently held.
     pub pressed_keys: HashSet<KeyCode>,
-    /// Whether the right mouse button is currently held.
+    /// Mouse buttons currently held.
+    pub pressed_mouse_buttons: HashSet<MouseButton>,
+    /// Whether the configured special action is currently held.
     pub right_mouse_down: bool,
     /// Held fire and pending one-shot weapon selection/cycle state.
     pub weapon_input: WeaponInput,
@@ -99,6 +102,7 @@ impl InputState {
             view_angles,
             command_angle_offset: [0.0; 3],
             pressed_keys: HashSet::new(),
+            pressed_mouse_buttons: HashSet::new(),
             right_mouse_down: false,
             weapon_input: WeaponInput::default(),
             sensitivity,
@@ -121,35 +125,81 @@ impl InputState {
     /// tapped key preserves its one-shot edge until the session owner explicitly commits it;
     /// subsequent catch-up ticks use the actual held state instead.
     pub fn update_physical_key(&mut self, code: KeyCode, element_state: ElementState) {
+        self.update_physical_key_with_keybinds(code, element_state, &Keybinds::default());
+    }
+
+    /// Update a physical key and refresh held/edge state using the active bindings.
+    pub(crate) fn update_physical_key_with_keybinds(
+        &mut self,
+        code: KeyCode,
+        element_state: ElementState,
+        keybinds: &Keybinds,
+    ) {
         if self.input_context != InputContext::Game {
             if element_state == ElementState::Released {
                 self.pressed_keys.remove(&code);
             }
-            self.sync_tap_edges();
+            self.refresh_bound_actions(keybinds);
             return;
         }
 
         if element_state == ElementState::Pressed {
-            let newly_pressed = self.pressed_keys.insert(code);
-            if newly_pressed && code == KeyCode::Space {
-                self.pending_jump_edge = true;
-            }
+            self.pressed_keys.insert(code);
         } else {
             self.pressed_keys.remove(&code);
         }
-        self.sync_tap_edges();
+        self.refresh_bound_actions(keybinds);
     }
-    fn sync_tap_edges(&mut self) {
-        let jump_held = self.pressed_keys.contains(&KeyCode::Space);
+
+    /// Refresh the held fire/special actions and latch fresh jump/special edges.
+    pub(crate) fn refresh_bound_actions(&mut self, keybinds: &Keybinds) {
+        if self.input_context != InputContext::Game {
+            self.right_mouse_down = false;
+            self.weapon_input.set_fire(false);
+            self.observed_jump_held = false;
+            self.observed_special_held = false;
+            return;
+        }
+
+        let jump_held = self.is_action_held(BindingAction::Jump, keybinds);
         if jump_held && !self.observed_jump_held {
             self.pending_jump_edge = true;
         }
         self.observed_jump_held = jump_held;
 
-        if self.right_mouse_down && !self.observed_special_held {
+        let special_held = self.is_action_held(BindingAction::Special, keybinds);
+        self.right_mouse_down = special_held;
+        if special_held && !self.observed_special_held {
             self.pending_special_edge = true;
         }
-        self.observed_special_held = self.right_mouse_down;
+        self.observed_special_held = special_held;
+        self.weapon_input
+            .set_fire(self.is_action_held(BindingAction::Fire, keybinds));
+    }
+
+    /// Return whether the configured keyboard or mouse input is held.
+    pub(crate) fn is_action_held(&self, action: BindingAction, keybinds: &Keybinds) -> bool {
+        self.is_binding_held(keybinds.binding(action))
+    }
+
+    fn is_binding_held(&self, binding: Binding) -> bool {
+        match binding {
+            Binding::Keyboard(code) => self.pressed_keys.contains(&code),
+            Binding::Mouse(button) => self.pressed_mouse_buttons.contains(&button),
+            Binding::Shift => self.shift_held(),
+            Binding::WheelUp | Binding::WheelDown => false,
+        }
+    }
+
+    /// Return the positive-minus-negative axis for two configured controls.
+    pub(crate) fn action_axis(
+        &self,
+        positive: BindingAction,
+        negative: BindingAction,
+        keybinds: &Keybinds,
+    ) -> f32 {
+        f32::from(self.is_action_held(positive, keybinds))
+            - f32::from(self.is_action_held(negative, keybinds))
     }
 
     /// Set the physical right-mouse/special held state and latch one fresh tap edge.
@@ -158,27 +208,44 @@ impl InputState {
             self.right_mouse_down = false;
             self.pending_special_edge = false;
             self.observed_special_held = false;
+            self.pressed_mouse_buttons.remove(&MouseButton::Right);
             return;
         }
-        self.right_mouse_down = held;
-        self.sync_tap_edges();
+        if held {
+            self.pressed_mouse_buttons.insert(MouseButton::Right);
+        } else {
+            self.pressed_mouse_buttons.remove(&MouseButton::Right);
+        }
+        self.refresh_bound_actions(&Keybinds::default());
     }
 
     /// Non-consumingly peek whether a fresh jump tap should be released once.
     pub fn peek_jump_edge(&mut self) -> bool {
-        self.sync_tap_edges();
+        self.peek_jump_edge_with_keybinds(&Keybinds::default())
+    }
+
+    pub(crate) fn peek_jump_edge_with_keybinds(&mut self, keybinds: &Keybinds) -> bool {
+        self.refresh_bound_actions(keybinds);
         self.pending_jump_edge
     }
 
     /// Non-consumingly peek whether a fresh special/dash tap should be released once.
     pub fn peek_special_edge(&mut self) -> bool {
-        self.sync_tap_edges();
+        self.peek_special_edge_with_keybinds(&Keybinds::default())
+    }
+
+    pub(crate) fn peek_special_edge_with_keybinds(&mut self, keybinds: &Keybinds) -> bool {
+        self.refresh_bound_actions(keybinds);
         self.pending_special_edge
     }
 
     /// Peek both fresh tap edges without consuming either one.
     pub fn peek_action_edges(&mut self) -> (bool, bool) {
-        self.sync_tap_edges();
+        self.peek_action_edges_with_keybinds(&Keybinds::default())
+    }
+
+    pub(crate) fn peek_action_edges_with_keybinds(&mut self, keybinds: &Keybinds) -> (bool, bool) {
+        self.refresh_bound_actions(keybinds);
         (self.pending_jump_edge, self.pending_special_edge)
     }
 
@@ -248,13 +315,21 @@ impl InputState {
     }
     /// Consume and return a jump tap edge explicitly.
     pub fn take_jump_edge(&mut self) -> bool {
-        self.sync_tap_edges();
+        self.take_jump_edge_with_keybinds(&Keybinds::default())
+    }
+
+    pub(crate) fn take_jump_edge_with_keybinds(&mut self, keybinds: &Keybinds) -> bool {
+        self.refresh_bound_actions(keybinds);
         std::mem::take(&mut self.pending_jump_edge)
     }
 
     /// Consume and return a special/dash tap edge explicitly.
     pub fn take_special_edge(&mut self) -> bool {
-        self.sync_tap_edges();
+        self.take_special_edge_with_keybinds(&Keybinds::default())
+    }
+
+    pub(crate) fn take_special_edge_with_keybinds(&mut self, keybinds: &Keybinds) -> bool {
+        self.refresh_bound_actions(keybinds);
         std::mem::take(&mut self.pending_special_edge)
     }
 
@@ -363,7 +438,11 @@ impl InputState {
 
     /// Return whether Tab is held and the scoreboard should be shown.
     pub fn scoreboard_held(&self) -> bool {
-        self.pressed_keys.contains(&KeyCode::Tab)
+        self.scoreboard_held_with_keybinds(&Keybinds::default())
+    }
+
+    pub(crate) fn scoreboard_held_with_keybinds(&self, keybinds: &Keybinds) -> bool {
+        self.is_action_held(BindingAction::Scoreboard, keybinds)
     }
 
     /// Accumulate a Winit mouse-motion delta when mouse grab is active.
@@ -394,9 +473,10 @@ impl InputState {
         self.mouse_delta = [0.0; 2];
     }
 
-    /// Clear held gameplay keys, right mouse, weapon input, both tap edges, and mouse delta.
+    /// Clear held gameplay keys and mouse buttons, weapon input, tap edges, and mouse delta.
     pub fn clear_gameplay_inputs(&mut self) {
         self.pressed_keys.clear();
+        self.pressed_mouse_buttons.clear();
         self.right_mouse_down = false;
         self.weapon_input.clear();
         self.mouse_delta = [0.0; 2];
@@ -422,11 +502,10 @@ impl InputState {
 
     /// Produce one simulation [`WalkCommand`] and advance client view state for a frame.
     ///
-    /// Arrow-key look uses 90 degrees per second; mouse look converts accumulated counts using
+    /// Configured look keys use 90 degrees per second; mouse look converts accumulated counts using
     /// [`DEGREES_PER_COUNT`], [`Self::sensitivity`], and the zoomed-FOV sensitivity scale while
-    /// `zoom_time` is positive.  Pitch is clamped to [`MAX_PITCH`].  Walking vertical input is
-    /// limited to Space/Crouch, while free-fly vertical input combines Space/C and R/F and is
-    /// clamped to `-1..=1`.
+    /// `zoom_time` is positive. Pitch is clamped to [`MAX_PITCH`]. Walking and free-fly axes use
+    /// the configured movement, jump, crouch, and vertical-flight controls.
     ///
     /// Forward/right movement is zero when `in_game` is false, and vertical movement is also
     /// zero in that mode.  Accumulated mouse motion is consumed on this call; held-key movement
@@ -441,11 +520,29 @@ impl InputState {
         is_walking: bool,
         in_game: bool,
     ) -> WalkCommand {
+        self.step_frame_input_with_keybinds(
+            elapsed,
+            zoom_time,
+            is_walking,
+            in_game,
+            &Keybinds::default(),
+        )
+    }
+
+    /// Produce one simulation [`WalkCommand`] using the active configurable bindings.
+    pub(crate) fn step_frame_input_with_keybinds(
+        &mut self,
+        elapsed: Duration,
+        zoom_time: i32,
+        is_walking: bool,
+        in_game: bool,
+        keybinds: &Keybinds,
+    ) -> WalkCommand {
         let gameplay_allowed = in_game && self.input_context == InputContext::Game;
         if !gameplay_allowed {
             self.clear_gameplay_inputs();
         } else {
-            self.sync_tap_edges();
+            self.refresh_bound_actions(keybinds);
         }
 
         let mut view_angles = self.view_angles;
@@ -454,8 +551,12 @@ impl InputState {
         if gameplay_allowed {
             let elapsed_seconds = elapsed.as_secs_f32().min(MAX_ARROW_LOOK_ELAPSED_SECONDS);
             let look_speed = 90.0 * elapsed_seconds;
-            view_angles[0] += self.key_axis(KeyCode::ArrowUp, KeyCode::ArrowDown) * look_speed;
-            view_angles[1] += self.key_axis(KeyCode::ArrowRight, KeyCode::ArrowLeft) * look_speed;
+            view_angles[0] +=
+                self.action_axis(BindingAction::LookUp, BindingAction::LookDown, keybinds)
+                    * look_speed;
+            view_angles[1] +=
+                self.action_axis(BindingAction::LookRight, BindingAction::LookLeft, keybinds)
+                    * look_speed;
 
             let sensitivity_scale = if zoom_time > 0 {
                 qf_render::camera::zoomed_fov(self.fov, qf_sim::movement::pmove::ZOOM_TIME)
@@ -468,8 +569,8 @@ impl InputState {
             view_angles[0] = (view_angles[0] - dy as f32 * degrees).clamp(-MAX_PITCH, MAX_PITCH);
         }
 
-        let crouch_held = self.pressed_keys.contains(&KeyCode::KeyC);
-        let jump_axis = self.key_axis(KeyCode::Space, KeyCode::KeyC);
+        let crouch_held = self.is_action_held(BindingAction::Crouch, keybinds);
+        let jump_axis = self.action_axis(BindingAction::Jump, BindingAction::Crouch, keybinds);
         let fresh_jump_edge =
             gameplay_allowed && self.pending_jump_edge && !crouch_held && jump_axis >= 0.0;
 
@@ -477,7 +578,8 @@ impl InputState {
             if is_walking {
                 if fresh_jump_edge { 1.0 } else { jump_axis }
             } else {
-                let held_vertical = jump_axis + self.key_axis(KeyCode::KeyR, KeyCode::KeyF);
+                let held_vertical = jump_axis
+                    + self.action_axis(BindingAction::FlyUp, BindingAction::FlyDown, keybinds);
                 (held_vertical + if fresh_jump_edge { 1.0 } else { 0.0 }).clamp(-1.0, 1.0)
             }
         } else {
@@ -488,18 +590,26 @@ impl InputState {
         let command_view_angles = self.command_view_angles();
         WalkCommand {
             forward: if gameplay_allowed {
-                self.key_axis(KeyCode::KeyW, KeyCode::KeyS)
+                self.action_axis(
+                    BindingAction::MoveForward,
+                    BindingAction::MoveBackward,
+                    keybinds,
+                )
             } else {
                 0.0
             },
             right: if gameplay_allowed {
-                self.key_axis(KeyCode::KeyD, KeyCode::KeyA)
+                self.action_axis(
+                    BindingAction::StrafeRight,
+                    BindingAction::StrafeLeft,
+                    keybinds,
+                )
             } else {
                 0.0
             },
             up,
             special: gameplay_allowed && (self.pending_special_edge || self.right_mouse_down),
-            zoom: gameplay_allowed && self.shift_held(),
+            zoom: gameplay_allowed && self.is_action_held(BindingAction::Zoom, keybinds),
             view_angles: qf_math::ViewAngles::from_array(command_view_angles),
         }
     }

@@ -1,7 +1,7 @@
 use qf_content::bsp::entities::Entity;
 use qf_math::{Vec3, ViewAngles};
 use qf_sim::combat::Team;
-use qf_sim::entities::{BrushModels, MapEntities, MapSpawnFilter};
+use qf_sim::entities::{BrushModels, MapCategory, MapEntities, MapSpawnFilter};
 use qf_sim::movement::player::NoclipPlayer;
 use qf_sim::movement::pmove::{CONTENTS_SOLID, PmTrace, PmoveWorld};
 use qf_sim::movement::walk::WalkPlayer;
@@ -150,6 +150,37 @@ fn filter_defaults_worldspawn_mixed_lists_team_rules_and_pickups() {
     let ffa_map = MapEntities::spawn_with_filter(&ffa_entities, &Models, &ffa);
     assert_eq!(ffa_map.triggers_of("target_relay"), vec![2]);
     assert_eq!(ffa_map.entity_visibility(), vec![(3, true)]);
+}
+
+#[test]
+fn explicit_map_category_does_not_depend_on_capacity_or_teammate_stun() {
+    let entities = vec![
+        ent(&[("classname", "worldspawn")]),
+        ent(&[("classname", "target_relay"), ("notteam", "1")]),
+        ent(&[("classname", "target_relay"), ("notfree", "1")]),
+        ent(&[("classname", "target_relay"), ("notduel", "1")]),
+        ent(&[("classname", "target_relay"), ("gametype", "OTHER")]),
+    ];
+    for (category, expected) in [
+        (MapCategory::FreeForAll, vec![1, 3]),
+        (MapCategory::Duel, vec![1]),
+        (MapCategory::Team, vec![2, 3]),
+    ] {
+        for cap in [1, 5] {
+            for teammate_stun in [false, true] {
+                let mut filter = MapSpawnFilter::new("test", true, true);
+                filter.max_players_in_team = cap;
+                filter.map_category = Some(category);
+                filter.teammate_stun = Some(teammate_stun);
+                let map = MapEntities::spawn_with_filter(&entities, &Models, &filter);
+                assert_eq!(
+                    map.triggers_of("target_relay"),
+                    expected,
+                    "{category:?}, cap {cap}, stun {teammate_stun}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

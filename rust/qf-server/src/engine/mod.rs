@@ -1,5 +1,10 @@
+mod awards;
 mod context;
 mod facade;
+mod roster;
+
+#[cfg(test)]
+mod publication_test_access;
 
 use std::sync::Arc;
 
@@ -14,7 +19,13 @@ use qf_sim::{
     movement::walk::WalkCommand,
 };
 
-use crate::{bot::BotProgram, gametype::GametypeProgram};
+use crate::{
+    bot::BotProgram,
+    gametype::GametypeProgram,
+    settings::{EffectiveSettings, MatchSettings},
+};
+
+pub(crate) use roster::{RosterDisclosure, RosterView};
 
 #[derive(Debug)]
 pub struct ServerError(String);
@@ -60,6 +71,7 @@ pub struct MatchCommand {
     pub args: String,
 }
 
+/// Owned compatibility frame materialized on request, not the transport history.
 pub struct PublishedFrame {
     pub server_tick: u32,
     pub replication: ReplicationDelta,
@@ -68,6 +80,18 @@ pub struct PublishedFrame {
     pub roster_views: Arc<Vec<(SlotId, Vec<PlayerRosterEntry>)>>,
     pub hud: Vec<(SlotId, GametypeHudWire)>,
     pub projectile_views: Arc<Vec<(SlotId, Vec<qf_sim::combat::Projectile>)>>,
+}
+
+/// An immutable committed match publication. Recipient authorization is frozen at commit.
+#[cfg_attr(test, derive(Clone))]
+pub struct Publication {
+    pub(crate) server_tick: u32,
+    replication: ReplicationDelta,
+    locals: Vec<(SlotId, LocalPlayerSnap)>,
+    roster: Vec<PlayerRosterEntry>,
+    roster_disclosures: Vec<(SlotId, Vec<RosterDisclosure>)>,
+    hud: Vec<(SlotId, GametypeHudWire)>,
+    projectile_views: Arc<Vec<(SlotId, Vec<Projectile>)>>,
 }
 
 /// The world-wide publication fields that can be shared between recipients.
@@ -84,7 +108,7 @@ pub(crate) struct RecipientSnapshot<'a> {
     pub(crate) server_tick: u32,
     pub(crate) local_player: &'a LocalPlayerSnap,
     pub(crate) hud: Option<&'a GametypeHudWire>,
-    pub(crate) roster: &'a [PlayerRosterEntry],
+    pub(crate) roster: RosterView<'a>,
     pub(crate) projectiles: &'a [Projectile],
     pub(crate) base: Option<RecipientSnapshotBase<'a>>,
 }
@@ -94,7 +118,7 @@ pub(crate) struct RecipientSnapshotBase<'a> {
     pub(crate) server_tick: u32,
     pub(crate) local_player: Option<&'a LocalPlayerSnap>,
     pub(crate) hud: Option<&'a GametypeHudWire>,
-    pub(crate) roster: &'a [PlayerRosterEntry],
+    pub(crate) roster: RosterView<'a>,
     pub(crate) projectiles: &'a [Projectile],
 }
 
@@ -104,7 +128,15 @@ impl RecipientSnapshot<'_> {
     }
 }
 
-impl PublishedFrame {
+impl Publication {
+    pub fn server_tick(&self) -> u32 {
+        self.server_tick
+    }
+
+    pub(crate) fn replication_tick(&self) -> u32 {
+        self.replication.server_tick
+    }
+
     pub(crate) fn snapshot_world(&self) -> SnapshotWorld<'_> {
         SnapshotWorld {
             movers: &self.replication.movers,
@@ -115,14 +147,14 @@ impl PublishedFrame {
 
     pub(crate) fn snapshot_for_recipient<'a>(
         &'a self,
-        base: Option<&'a PublishedFrame>,
+        base: Option<&'a Publication>,
         slot: SlotId,
     ) -> ServerResult<RecipientSnapshot<'a>> {
         let local_player = recipient_value(&self.locals, slot)
             .ok_or_else(|| ServerError::new("published frame has no local player for peer"))?;
         let hud = recipient_value(&self.hud, slot);
-        let roster = recipient_value(self.roster_views.as_slice(), slot)
-            .map(Vec::as_slice)
+        let roster = recipient_value(&self.roster_disclosures, slot)
+            .map(|disclosure| RosterView::new(&self.roster, disclosure))
             .ok_or_else(|| ServerError::new("published frame has no recipient roster view"))?;
         let projectiles = recipient_value(self.projectile_views.as_slice(), slot)
             .map(Vec::as_slice)
@@ -132,9 +164,9 @@ impl PublishedFrame {
             server_tick: frame.server_tick,
             local_player: recipient_value(&frame.locals, slot),
             hud: recipient_base_hud(&frame.hud, slot, hud),
-            roster: recipient_value(frame.roster_views.as_slice(), slot)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]),
+            roster: recipient_value(&frame.roster_disclosures, slot)
+                .map(|disclosure| RosterView::new(&frame.roster, disclosure))
+                .unwrap_or_else(RosterView::empty),
             projectiles: recipient_value(frame.projectile_views.as_slice(), slot)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]),
@@ -209,7 +241,22 @@ impl ServerMatch {
         gametype: Box<dyn GametypeProgram>,
         knockback: KnockbackScales,
     ) -> ServerResult<Self> {
-        facade::Impl::from_bsp(config, bsp, gametype, knockback).map(|inner| Self { inner })
+        Self::from_bsp_with_settings(
+            config,
+            bsp,
+            gametype,
+            MatchSettings::with_knockback(knockback),
+        )
+    }
+
+    /// Resolves operator settings before spawning the map.
+    pub fn from_bsp_with_settings(
+        config: ServerConfig,
+        bsp: Arc<Bsp>,
+        gametype: Box<dyn GametypeProgram>,
+        settings: MatchSettings,
+    ) -> ServerResult<Self> {
+        facade::Impl::from_bsp(config, bsp, gametype, settings).map(|inner| Self { inner })
     }
 
     pub fn with_world(
@@ -241,6 +288,27 @@ impl ServerMatch {
         gametype: Box<dyn GametypeProgram>,
         knockback: KnockbackScales,
     ) -> ServerResult<Self> {
+        Self::with_world_and_settings(
+            config,
+            world,
+            models,
+            entities,
+            catalog_models,
+            gametype,
+            MatchSettings::with_knockback(knockback),
+        )
+    }
+
+    /// Resolves operator settings before spawning with supplied world adapters.
+    pub fn with_world_and_settings(
+        config: ServerConfig,
+        world: Arc<dyn GameWorld>,
+        models: Arc<dyn GameModels>,
+        entities: &[Entity],
+        catalog_models: &[Model],
+        gametype: Box<dyn GametypeProgram>,
+        settings: MatchSettings,
+    ) -> ServerResult<Self> {
         facade::Impl::with_world(
             config,
             world,
@@ -248,9 +316,19 @@ impl ServerMatch {
             entities,
             catalog_models,
             gametype,
-            knockback,
+            settings,
         )
         .map(|inner| Self { inner })
+    }
+
+    /// Frozen effective settings for this match.
+    pub fn settings(&self) -> &EffectiveSettings {
+        self.inner.settings()
+    }
+
+    /// Effective flags, including a startup instagib override.
+    pub fn flags(&self) -> ServerFlags {
+        self.inner.flags()
     }
 
     pub fn add_human(&mut self, slot: SlotId, name: String, team: Team) -> ServerResult<()> {
@@ -307,9 +385,28 @@ impl ServerMatch {
     }
 
     pub fn tick(&mut self, inputs: &[MatchInput]) -> ServerResult<()> {
+        self.step(inputs).map(drop)
+    }
+
+    /// Advances the match and returns the immutable publication committed by that step.
+    pub fn step(&mut self, inputs: &[MatchInput]) -> ServerResult<Arc<Publication>> {
         self.inner.tick(inputs)
     }
 
+    /// Returns the latest committed publication, including the initial tick.
+    pub fn latest_publication(&self) -> ServerResult<Arc<Publication>> {
+        self.inner.latest_publication()
+    }
+
+    pub(crate) fn publication_at(&self, tick: u32) -> Option<Arc<Publication>> {
+        self.inner.publication_at(tick)
+    }
+
+    pub(crate) fn has_publication(&self, tick: u32) -> bool {
+        self.inner.has_publication(tick)
+    }
+
+    /// Materializes the latest compatibility frame, optionally with a simulation delta.
     pub fn frame(&self, base_tick: Option<u32>) -> ServerResult<PublishedFrame> {
         self.inner.frame(base_tick)
     }

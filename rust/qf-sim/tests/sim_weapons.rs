@@ -99,6 +99,34 @@ fn hitscan_damages_and_pushes_the_player_in_front() {
 }
 
 #[test]
+fn fired_hit_reports_weapon_in_the_damage_request() {
+    let mut sim = sim(WeaponId::Electrobolt, 0.0);
+    fire(&mut sim, true);
+    sim.tick(&Floor, &Models).unwrap();
+    let events = sim.drain_events();
+    let amount = events
+        .iter()
+        .find_map(|event| match event {
+            SimEvent::Weapon(WeaponEvent::Damage {
+                victim: 1,
+                attacker: 0,
+                weapon: WeaponId::Electrobolt,
+                amount,
+            }) => Some(*amount),
+            _ => None,
+        })
+        .expect("weapon damage fact");
+    assert!(events.iter().any(|event| matches!(
+        event,
+        SimEvent::Damage(request)
+            if request.victim == 1
+                && request.attacker == Some(0)
+                && request.amount.to_bits() == amount.to_bits()
+                && request.weapon == Some(WeaponId::Electrobolt)
+    )));
+}
+
+#[test]
 fn dead_players_are_not_hit() {
     let mut sim = sim(WeaponId::Electrobolt, 0.0);
     sim.set_alive(1, false);

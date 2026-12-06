@@ -10,7 +10,7 @@ use qf_sim::{
 
 use crate::{
     ServerError, ServerResult,
-    engine::{RecipientSnapshot, SnapshotWorld},
+    engine::{RecipientSnapshot, RosterView, SnapshotWorld},
 };
 
 pub(crate) fn build_snapshot(
@@ -51,7 +51,9 @@ pub(crate) fn build_snapshot(
     }
     let (roster_upserts, roster_removed) = roster_changes(
         recipient.roster,
-        recipient.base.map_or(&[][..], |base| base.roster),
+        recipient
+            .base
+            .map_or_else(RosterView::empty, |base| base.roster),
     );
     let ReplicationChanges {
         movers,
@@ -101,26 +103,24 @@ pub(crate) fn highest_lump_count(world: SnapshotWorld<'_>) -> ServerResult<u16> 
 }
 // Published frame vectors retain their map-key ordering, avoiding per-peer temporary maps.
 fn roster_changes(
-    current: &[PlayerRosterEntry],
-    previous: &[PlayerRosterEntry],
+    current: RosterView<'_>,
+    previous: RosterView<'_>,
 ) -> (Vec<PlayerRosterEntry>, Vec<SlotId>) {
     let upserts = current
         .iter()
         .filter_map(|entry| {
-            let old = previous
-                .binary_search_by_key(&entry.slot.as_u8(), |old| old.slot.as_u8())
-                .ok()
-                .map(|index| &previous[index]);
-            if old.is_some_and(|old| old == entry) {
+            let old = previous.find(entry.slot());
+            if old.is_some_and(|old| old.same_as(entry)) {
                 return None;
             }
-            let mut compact = entry.clone();
+            let mut compact = entry.to_owned();
             if let Some(old) = old {
-                if old.name == compact.name {
+                if old.same_name(entry) {
                     compact.name = None;
                 }
-                if let (Some(old_pose), Some(new_pose)) = (&old.pose, &mut compact.pose)
-                    && old_pose.inventory == new_pose.inventory
+                if let (Some(old_inventory), Some(new_inventory), Some(new_pose)) =
+                    (old.inventory(), entry.inventory(), &mut compact.pose)
+                    && old_inventory == new_inventory
                 {
                     new_pose.inventory = InventoryWire::Unchanged;
                 }
@@ -130,12 +130,8 @@ fn roster_changes(
         .collect();
     let removed = previous
         .iter()
-        .filter(|entry| {
-            current
-                .binary_search_by_key(&entry.slot.as_u8(), |current| current.slot.as_u8())
-                .is_err()
-        })
-        .map(|entry| entry.slot)
+        .filter(|entry| current.find(entry.slot()).is_none())
+        .map(|entry| entry.slot())
         .collect();
     (upserts, removed)
 }

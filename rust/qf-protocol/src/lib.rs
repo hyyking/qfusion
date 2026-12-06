@@ -1,8 +1,9 @@
 //! Deterministic, bounded, sans-I/O wire protocol for qfusion sessions.
 //!
-//! Version 5 uses explicit, stable one-byte discriminants, big-endian integers,
-//! and IEEE-754 `f32` bit patterns. It retains the v4 gameplay and visual fields
-//! and adds bounded reliable multipart snapshot transfers.
+//! Version 6 uses explicit, stable one-byte discriminants, big-endian integers,
+//! and IEEE-754 `f32` bit patterns. It retains v5 gameplay, visual fields, and
+//! bounded reliable multipart snapshot transfers, and adds recipient-scoped
+//! weapon-combo award events.
 //! Encoders reject non-finite floats and invalid values rather than normalizing
 //! or silently clamping them. Decoders reject
 //! unknown tags, malformed lengths, invalid UTF-8, and trailing bytes.
@@ -28,7 +29,7 @@
 //! transport, peer binding, and scheduling; protocol validation does not provide
 //! cryptographic authentication.
 
-//! ## QFNP v5 snapshot body and CMP1 encoding
+//! ## QFNP v6 snapshot body and CMP1 encoding
 //!
 //! Snapshot-body integers and `f32` bit patterns are big-endian. A `bool` is
 //! one byte (`0` or `1`); strings are a big-endian `u16` UTF-8 byte length
@@ -156,8 +157,8 @@
 //! transfer ID, generation, and tick only after applying the complete snapshot.
 //! The server retains that baseline until a newer one is acknowledged.
 //!
-//! These rules are the QFNP v5 snapshot contract. v2, v3 and v4 are rejected
-//! before v5 session decoding. The server recognizes structurally valid legacy
+//! These rules are the QFNP v6 snapshot contract. v2 through v5 are rejected
+//! before v6 session decoding. The server recognizes structurally valid legacy
 //! Hellos through the stable handshake envelope and sends bounded,
 //! non-amplifying VersionMismatch responses.
 //!

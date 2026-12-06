@@ -2,8 +2,18 @@ mod common;
 
 use common::{Harness, bomb_map, test_match, world_models};
 use qf_math::Vec3;
-use qf_server::gametype::BOMB_SCRIPT;
-use qf_sim::combat::Team;
+use qf_protocol::ServerFlags;
+use qf_server::{
+    ServerConfig, ServerMatch, ServerResult,
+    bot::RhaiBotHost,
+    gametype::{BOMB_SCRIPT, GametypeContext, GametypeProgram, ScriptValue},
+};
+use qf_sim::{
+    combat::Team,
+    entities::MapSpawnFilter,
+    movement::pmove::{CONTENTS_SOLID, PLAYER_STAND_MAXS, PLAYER_STAND_MINS, PmoveWorld},
+};
+use std::sync::{Arc, Mutex};
 
 fn bomb_harness(attack_spawns: &[Vec3], defend_spawns: &[Vec3]) -> Harness {
     let entities = bomb_map(
@@ -375,6 +385,7 @@ fn full_beta_and_same_team_requests_are_handled_without_reassignment() {
         h.add_human(slot, &format!("beta-{slot}"), Team::Beta);
         h.tick();
     }
+
     h.add_human(5, "spectator", Team::Spectator);
     h.tick();
 
@@ -392,4 +403,172 @@ fn full_beta_and_same_team_requests_are_handled_without_reassignment() {
     h.command(0, "spectate", "");
     h.tick();
     assert_eq!(h.roster(0).team, Team::Spectator);
+}
+
+#[test]
+fn custom_team_selector_and_native_limit_serialize_automatic_and_direct_joins() {
+    let script = r#"
+            fn spawn_filter() {
+                #{ mode_tag: "custom-teams", team_based: true, spawn_pickups: false, max_players_in_team: 2 }
+            }
+
+            fn init(g) { g.set_team_limit(1); }
+            fn tick(g) { }
+            fn select_team(g, id) {
+                if g.can_join_team(id, 1) { 1 }
+                else if g.can_join_team(id, 0) { 0 }
+                else { -1 }
+            }
+            fn on_command(g, id, name, args) {
+                if name == "force_beta" {
+                    g.set_team(id, 1);
+                    return true;
+                }
+                if name != "join" { return false; }
+                if args == "alpha" { return g.try_set_team(id, 0); }
+                if args == "beta" { return g.try_set_team(id, 1); }
+                false
+            }
+        "#;
+    let mut h = Harness::new(test_match(
+        script,
+        &common::simple_map(),
+        &world_models(false),
+        common::SyntheticWorld::default(),
+        0xC4A,
+    ));
+    h.add_bot(
+        0,
+        "bot",
+        Box::new(RhaiBotHost::compile("fn init_bot(b) {} fn tick_bot(b) {}").unwrap()),
+    );
+    h.add_human(1, "first", Team::Spectator);
+    h.add_human(2, "second", Team::Spectator);
+    h.tick();
+    assert_eq!(h.roster(0).team, Team::Beta, "mode owns the tie-break");
+
+    h.command(1, "join", "any");
+    h.command(2, "join", "any");
+    h.tick();
+    assert_eq!(h.roster(1).team, Team::Alpha);
+    assert_eq!(h.roster(2).team, Team::Spectator);
+
+    h.command(2, "force_beta", "");
+    h.add_human(3, "initial-beta", Team::Beta);
+    h.tick();
+    assert_eq!(h.roster(2).team, Team::Spectator);
+    assert_eq!(h.roster(3).team, Team::Spectator);
+    assert!(
+        h.events
+            .iter()
+            .filter_map(common::announcement_text)
+            .filter(|text| *text == "Team Beta is FULL")
+            .count()
+            >= 2
+    );
+}
+
+struct StandingHullProbe(Arc<Mutex<Vec<ScriptValue>>>);
+
+fn script_vector(value: Vec3) -> ScriptValue {
+    ScriptValue::Array(
+        value
+            .to_array()
+            .into_iter()
+            .map(|part| ScriptValue::Float(f64::from(part)))
+            .collect(),
+    )
+}
+
+impl GametypeProgram for StandingHullProbe {
+    fn spawn_filter(&mut self) -> ServerResult<MapSpawnFilter> {
+        Ok(MapSpawnFilter {
+            mode_tag: "standing-probe".into(),
+            team_based: false,
+            spawn_pickups: false,
+            max_players_in_team: 0,
+            map_category: None,
+            teammate_stun: None,
+        })
+    }
+
+    fn init(&mut self, g: &mut GametypeContext<'_>) -> ServerResult<()> {
+        let origin = script_vector(Vec3::new(0.0, 0.0, 24.0));
+        let end = script_vector(Vec3::new(200.0, 0.0, 24.0));
+        let blocked = script_vector(Vec3::new(90.0, 0.0, 24.0));
+        let results = vec![
+            g.call("standing_bounds", std::slice::from_ref(&origin))?,
+            g.call("trace_standing", &[origin.clone(), end])?,
+            g.call("trace_standing", &[origin.clone(), origin])?,
+            g.call("trace_standing", &[blocked.clone(), blocked])?,
+        ];
+        *self.0.lock().unwrap() = results;
+        Ok(())
+    }
+
+    fn tick(&mut self, _g: &mut GametypeContext<'_>) -> ServerResult<()> {
+        Ok(())
+    }
+
+    fn state_hash(&self) -> u64 {
+        0
+    }
+}
+
+#[test]
+fn native_standing_bounds_and_clearance_use_the_movement_hull() {
+    let world = common::SyntheticWorld::with_wall(
+        Vec3::new(80.0, -20.0, 0.0),
+        Vec3::new(100.0, 20.0, 100.0),
+    );
+    let models = world_models(false);
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let _game = ServerMatch::with_world(
+        ServerConfig {
+            seed: 0xC1EA,
+            max_clients: 4,
+            flags: ServerFlags {
+                pure: false,
+                cheats: false,
+                instagib: false,
+            },
+        },
+        Arc::new(world.clone()),
+        Arc::new(common::SyntheticModels::from_models(&models)),
+        &common::simple_map(),
+        &models,
+        Box::new(StandingHullProbe(observed.clone())),
+    )
+    .unwrap();
+    let results = observed.lock().unwrap();
+    let ScriptValue::Map(bounds) = &results[0] else {
+        panic!("standing bounds")
+    };
+    let origin = Vec3::new(0.0, 0.0, 24.0);
+    assert_eq!(bounds["mins"], script_vector(origin + PLAYER_STAND_MINS));
+    assert_eq!(bounds["maxs"], script_vector(origin + PLAYER_STAND_MAXS));
+
+    let ScriptValue::Map(sweep) = &results[1] else {
+        panic!("standing sweep")
+    };
+    let expected = world.trace(
+        origin,
+        PLAYER_STAND_MINS,
+        PLAYER_STAND_MAXS,
+        Vec3::new(200.0, 0.0, 24.0),
+        CONTENTS_SOLID,
+    );
+    assert_eq!(
+        sweep["fraction"],
+        ScriptValue::Float(f64::from(expected.fraction))
+    );
+    assert_eq!(sweep["end"], script_vector(expected.end_position));
+    let ScriptValue::Map(clear) = &results[2] else {
+        panic!("clear standing hull")
+    };
+    let ScriptValue::Map(blocked) = &results[3] else {
+        panic!("blocked standing hull")
+    };
+    assert_eq!(clear["start_solid"], ScriptValue::Bool(false));
+    assert_eq!(blocked["start_solid"], ScriptValue::Bool(true));
 }

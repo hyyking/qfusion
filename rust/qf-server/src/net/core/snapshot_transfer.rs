@@ -90,9 +90,7 @@ impl Impl {
             return Ok(SnapshotPreparation::Ready);
         }
         profiling::scope!("qf-server::net::snapshot_assembly");
-        let Some(frame) = self.frames.back().cloned() else {
-            return Ok(SnapshotPreparation::Ready);
-        };
+        let frame = Arc::clone(&self.current_frame);
         let mut base = if active.force_full_snapshot {
             None
         } else {
@@ -102,12 +100,7 @@ impl Impl {
                     .as_ref()
                     .filter(|frame| frame.server_tick == tick)
                     .cloned()
-                    .or_else(|| {
-                        self.frames
-                            .iter()
-                            .find(|frame| frame.server_tick == tick)
-                            .cloned()
-                    })
+                    .or_else(|| self.game.publication_at(tick))
             })
         };
         let mut pinned = base.as_ref().is_some_and(|base| {
@@ -139,7 +132,7 @@ impl Impl {
 
         let base_tick = base.as_ref().map(|base| base.server_tick);
         let world = frame.snapshot_world();
-        let base_world = base.as_deref().map(PublishedFrame::snapshot_world);
+        let base_world = base.as_deref().map(Publication::snapshot_world);
         let replication = if let Some(cache) = &self.replication_snapshot_cache
             && cache.server_tick == frame.server_tick
             && cache.base_tick == base_tick

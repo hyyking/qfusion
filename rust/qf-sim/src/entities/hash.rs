@@ -135,7 +135,7 @@ impl Fnv {
     }
 }
 
-pub(super) fn state_hash(world: &World) -> u64 {
+pub(super) fn state_hash(world: &World, include_movement_backups: bool) -> u64 {
     let mut hash = Fnv::new();
     let level = world.resource::<Level>();
     hash.i64(level.time_ms);
@@ -143,7 +143,7 @@ pub(super) fn state_hash(world: &World) -> u64 {
     hash.f32_bits(level.gravity);
     hash.u64(world.resource::<SimRng>().seed);
     let combat = world.resource::<CombatPolicy>();
-    hash.bool(combat.team_based);
+    hash.bool(combat.suppress_teammate_stun);
     hash.f32_bits(combat.knockback.global());
     hash.f32_bits(combat.knockback.self_knockback());
 
@@ -161,7 +161,11 @@ pub(super) fn state_hash(world: &World) -> u64 {
             hash.u64(value.0 as u64)
         });
         hash.component(world, entity, |hash, value: &Classname| hash.str(&value.0));
-        hash.component(world, entity, hash_types::links);
+        // Keep the former Links and speaker hash positions, not a new component tag.
+        let target_name = world.get::<TargetName>(entity);
+        hash.component(world, entity, |hash, value: &Links| {
+            hash_types::links(hash, value, target_name)
+        });
         hash.component(world, entity, hash_types::placement);
         hash.component(world, entity, hash_types::volume);
         hash.component(world, entity, hash_types::timing);
@@ -177,7 +181,9 @@ pub(super) fn state_hash(world: &World) -> u64 {
         hash.component(world, entity, |hash, value: &EntityVisible| {
             hash.bool(value.0)
         });
-        hash.component(world, entity, hash_types::speaker);
+        hash.component(world, entity, |hash, value: &SpeakerComp| {
+            hash_types::speaker(hash, value, target_name)
+        });
     }
 
     hash_dynamic_models(world, &mut hash);
@@ -217,9 +223,12 @@ pub(super) fn state_hash(world: &World) -> u64 {
             hash.component(world, entity, hash_types::walker);
             hash.component(world, entity, hash_types::hitbox);
             hash.component(world, entity, |hash, value: &Knockback| hash.vec3(value.0));
-            hash.component(world, entity, |hash, value: &super::players::Noclip| {
-                hash.bool(value.0)
-            });
+            let noclip = world.get::<super::players::Noclip>(entity).is_some();
+            let legacy_noclip = noclip || world.get::<super::players::Walker>(entity).is_some();
+            hash.bool(legacy_noclip);
+            if legacy_noclip {
+                hash.bool(noclip);
+            }
             hash.component(world, entity, hash_types::last_tick);
             hash.component(world, entity, hash_types::team);
             hash.component(world, entity, |hash, value: &Health| hash.f32_bits(value.0));
@@ -290,6 +299,25 @@ pub(super) fn state_hash(world: &World) -> u64 {
     hash.opt(world.get_resource::<TimerClock>(), |hash, value| {
         hash.opt(value.0.as_ref(), Fnv::i64_ref);
     });
+    if include_movement_backups {
+        let backups = || {
+            super::players::registered_players(world).filter_map(|(slot, entity)| {
+                world
+                    .get::<super::players::RestrictedMovement>(entity)
+                    .map(|restriction| (slot, restriction))
+            })
+        };
+        let count = backups().count();
+        if count > 0 {
+            hash.bytes(b"actor-movement-restrictions");
+            hash.u64(count as u64);
+            for (slot, restriction) in backups() {
+                hash.u8(slot);
+                hash_types::pmove_stats(&mut hash, &restriction.saved);
+                hash.i32(restriction.restriction.max_speed());
+            }
+        }
+    }
     hash.0
 }
 

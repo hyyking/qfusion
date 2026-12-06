@@ -24,13 +24,10 @@ use crate::cli::CliOptions;
 use crate::client_renderer::ClientRenderer;
 use crate::command::{ClientCommand, CommandQueue, FrontendField, FrontendPage};
 use crate::config::audio::AudioSettings;
-use crate::config::keybinds::Keybinds;
+use crate::config::keybinds::{Binding, BindingAction, Keybinds};
 use crate::hud::HudController;
 use crate::input::MAX_ARROW_LOOK_ELAPSED;
-use crate::input::{
-    InputState, route_cursor_moved, route_focused, route_keyboard_input, route_mouse_input,
-    route_mouse_wheel,
-};
+use crate::input::{InputState, route_cursor_moved, route_focused, route_keyboard_input};
 use crate::session::{ConnectionUiStatus, LaunchProgress, SessionController, SessionLaunchWorker};
 use crate::ui::font::FontWorker;
 use crate::ui::frontend::Frontend;
@@ -55,8 +52,11 @@ pub struct App {
     pub input: InputState,
     /// Commands emitted by event routing and waiting for frame-boundary handling.
     pub commands: CommandQueue,
-    /// Effective character key bindings loaded from configuration.
+    /// Effective keyboard, mouse, and wheel bindings loaded from configuration.
     pub keybinds: Keybinds,
+    pub(crate) keybinds_settings_path: Option<PathBuf>,
+    pub(crate) keybinds_dirty: bool,
+    pub(crate) binding_capture: Option<BindingAction>,
     /// Map-bound HUD; unavailable until a verified active session exists.
     pub hud: Option<HudController>,
     /// Menu state.
@@ -115,9 +115,13 @@ impl App {
 
     /// Construct a session-owning app; verified map-bound state waits for activation.
     pub fn new(options: &CliOptions, trace_frames: Option<u64>) -> Self {
-        let (keybinds, warnings) = Keybinds::load_default();
+        let keybinds_settings_path = crate::config::paths::keybinds_path();
+        let (keybinds, warnings) = keybinds_settings_path
+            .as_deref()
+            .map(Keybinds::load)
+            .unwrap_or_else(|| (Keybinds::default(), Vec::new()));
         for warning in warnings {
-            tracing::warn!(%warning, "keybind ignored");
+            tracing::warn!(%warning, "keybind configuration warning");
         }
         let audio_settings_path = crate::config::paths::audio_settings_path();
         let audio_settings = if let Some(path) = &audio_settings_path {
@@ -149,11 +153,14 @@ impl App {
             audio_settings,
             audio_settings_path,
             audio_settings_dirty: false,
+            keybinds_settings_path,
+            keybinds_dirty: false,
             assets: Arc::new(AssetManager::new()),
             session: SessionController::new(),
             input,
             commands: CommandQueue::default(),
             keybinds,
+            binding_capture: None,
             hud: None,
             ui,
             frontend,
@@ -398,13 +405,38 @@ impl App {
 
     pub(crate) fn frontend_canvas(&self, screen: &Screen) -> Canvas {
         let mut canvas = Canvas::default();
-        canvas.draw_solid_rect(
-            0.0,
-            0.0,
-            screen.width,
-            screen.height,
-            crate::ui::style::BACKGROUND,
-        );
+        if let Some(preview) = self.ui.model_preview_bounds(screen) {
+            let right = screen.width;
+            let bottom = screen.height;
+            for (x, y, w, h) in [
+                (0.0, 0.0, screen.width, preview.y),
+                (
+                    0.0,
+                    preview.y + preview.h,
+                    screen.width,
+                    bottom - preview.y - preview.h,
+                ),
+                (0.0, preview.y, preview.x, preview.h),
+                (
+                    preview.x + preview.w,
+                    preview.y,
+                    right - preview.x - preview.w,
+                    preview.h,
+                ),
+            ] {
+                if w > 0.0 && h > 0.0 {
+                    canvas.draw_solid_rect(x, y, w, h, crate::ui::style::BACKGROUND);
+                }
+            }
+        } else {
+            canvas.draw_solid_rect(
+                0.0,
+                0.0,
+                screen.width,
+                screen.height,
+                crate::ui::style::BACKGROUND,
+            );
+        }
         self.ui.draw(screen, &mut canvas);
         self.draw_ui_notice(screen, &mut canvas);
         canvas
@@ -430,7 +462,9 @@ impl App {
     }
 
     fn teardown_session(&mut self) {
-        if self.ui.menu.is_dragging_slider() {
+        self.save_keybinds();
+        self.binding_capture = None;
+        if self.ui.is_dragging_pointer() {
             self.ui.pointer_up();
         }
         self.save_audio_settings();
@@ -509,6 +543,7 @@ impl App {
     pub(crate) fn return_to_menu(&mut self) {
         self.teardown_session();
         self.frontend_visible = true;
+        self.refresh_frontend_assets();
         self.fatal_error = None;
         self.launch_progress = LaunchProgress::Preparing;
         self.completed_stages = 0;
@@ -538,12 +573,45 @@ impl App {
             .map_or(self.options.fullscreen, |window| {
                 window.fullscreen().is_some()
             });
-        let menu = self.frontend.build_menu(
+        if matches!(
+            self.frontend.page,
+            crate::command::FrontendPage::Settings | crate::command::FrontendPage::PlayerModels
+        ) {
+            self.frontend.refresh_player_models(&self.assets);
+        }
+        let mut menu = self.frontend.build_menu(
             self.input.fov,
             self.input.sensitivity,
             fullscreen,
             self.hud.is_some(),
         );
+        if self.frontend.page == crate::command::FrontendPage::LocalMaps {
+            let previews = menu
+                .items()
+                .iter()
+                .map(|item| match &item.action {
+                    crate::command::ClientCommand::Frontend(
+                        crate::command::FrontendCommand::SelectMap(index),
+                    ) => self
+                        .map_preview_path(*index)
+                        .map(crate::ui::menu::MenuPreview::Image),
+                    _ => None,
+                })
+                .collect();
+            menu.set_row_previews(previews);
+        } else if self.frontend.page == crate::command::FrontendPage::LocalRules {
+            let preview = self.frontend.selected_map.as_ref().and_then(|map| {
+                let path = format!("levelshots/{}", map.name);
+                self.assets.has_image(&path).then_some(path)
+            });
+            if let Some(preview) = preview {
+                let mut previews = vec![None; menu.items().len()];
+                if let Some(first) = previews.first_mut() {
+                    *first = Some(crate::ui::menu::MenuPreview::Image(preview));
+                }
+                menu.set_row_previews(previews);
+            }
+        }
         self.ui.close_menu();
         self.ui.menu = menu;
         self.ui.menu.set_dim_background(!self.frontend_visible);
@@ -554,6 +622,29 @@ impl App {
             self.set_mouse_grab(false);
         }
         self.update_ime_area();
+    }
+
+    fn map_preview_path(&self, index: usize) -> Option<String> {
+        let map = self.frontend.catalog.as_ref()?.maps.get(index)?;
+        let path = format!("levelshots/{}", map.name);
+        self.assets.has_image(&path).then_some(path)
+    }
+
+    pub(crate) fn refresh_frontend_assets(&mut self) {
+        if self.renderer.is_none() {
+            return;
+        }
+        let assets = Arc::new(crate::content::load_content(
+            &self.frontend.game_dirs(),
+            None,
+        ));
+        self.assets = Arc::clone(&assets);
+        if let Some(renderer) = &mut self.renderer
+            && let Err(error) = renderer.detach_scene(&assets)
+        {
+            tracing::error!(%error, "cannot refresh frontend content assets");
+            self.set_command_notice(format!("CONTENT ASSETS FAILED: {error}"));
+        }
     }
 
     fn update_ime_area(&self) {
@@ -827,6 +918,12 @@ impl App {
                 return;
             }
         };
+        if self.frontend_visible {
+            self.assets = Arc::new(crate::content::load_content(
+                &self.frontend.game_dirs(),
+                None,
+            ));
+        }
         let size = window.inner_size();
         match ClientRenderer::new(
             self.input.fov,
@@ -957,6 +1054,40 @@ impl App {
         true
     }
 
+    fn assign_captured_binding(&mut self, binding: Binding) {
+        let Some(action) = self.binding_capture else {
+            return;
+        };
+        match self.keybinds.bind(action, binding) {
+            Ok(_) => {
+                self.binding_capture = None;
+                self.input.clear_gameplay_inputs();
+                self.keybinds_dirty = true;
+                self.save_keybinds();
+                let selected = self.ui.menu.selected();
+                self.ui.refresh_keybindings(selected, &self.keybinds);
+                self.ui.menu.set_dim_background(!self.frontend_visible);
+                if !self.keybinds_dirty {
+                    self.command_notice = None;
+                    self.refresh_window_title();
+                }
+            }
+            Err(error) => self.set_command_notice(format!("CANNOT BIND: {error}")),
+        }
+    }
+
+    fn cancel_binding_capture(&mut self) {
+        self.binding_capture = None;
+        if self.command_notice.as_deref().is_some_and(|notice| {
+            notice.starts_with("PRESS A KEY")
+                || notice.starts_with("CANNOT BIND:")
+                || notice == "UNSUPPORTED KEY"
+        }) {
+            self.command_notice = None;
+            self.refresh_window_title();
+        }
+    }
+
     /// Dispatch Winit input while preserving menu priority.
     fn handle_window_event(
         &mut self,
@@ -964,6 +1095,46 @@ impl App {
         _id: WindowId,
         event: WindowEvent,
     ) {
+        if self.binding_capture.is_some() {
+            match &event {
+                WindowEvent::KeyboardInput { event, .. } => {
+                    if event.state == ElementState::Pressed && !event.repeat {
+                        if matches!(&event.logical_key, Key::Named(NamedKey::Escape)) {
+                            self.cancel_binding_capture();
+                        } else if let PhysicalKey::Code(code) = event.physical_key {
+                            self.assign_captured_binding(Binding::Keyboard(code));
+                        } else {
+                            self.set_command_notice("UNSUPPORTED KEY");
+                        }
+                    }
+                    return;
+                }
+                WindowEvent::MouseInput { state, button, .. } => {
+                    if *state == ElementState::Pressed {
+                        self.assign_captured_binding(Binding::Mouse(*button));
+                    }
+                    return;
+                }
+                WindowEvent::MouseWheel { delta, .. } => {
+                    let vertical = match *delta {
+                        MouseScrollDelta::LineDelta(_, y) => y,
+                        MouseScrollDelta::PixelDelta(position) => position.y as f32,
+                    };
+                    let binding = if vertical > 0.0 {
+                        Some(Binding::WheelUp)
+                    } else if vertical < 0.0 {
+                        Some(Binding::WheelDown)
+                    } else {
+                        None
+                    };
+                    if let Some(binding) = binding {
+                        self.assign_captured_binding(binding);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         if matches!(
             &event,
             WindowEvent::KeyboardInput { .. }
@@ -985,7 +1156,11 @@ impl App {
                 };
                 if let Some(code) = code {
                     if self.ui.input_context() == crate::command::InputContext::Game {
-                        self.input.update_physical_key(code, event.state);
+                        self.input.update_physical_key_with_keybinds(
+                            code,
+                            event.state,
+                            &self.keybinds,
+                        );
                     } else if matches!(
                         code,
                         KeyCode::ShiftLeft
@@ -1043,7 +1218,7 @@ impl App {
                     &mut self.input,
                     &self.keybinds,
                     self.ui.input_context(),
-                    None,
+                    code,
                     &event.logical_key,
                     event.state,
                     event.repeat,
@@ -1124,7 +1299,17 @@ impl App {
                 ..
             } if !self.input.mouse_grabbed => self.set_mouse_grab(true),
             WindowEvent::MouseInput { state, button, .. } => {
-                route_mouse_input(&mut self.input, button, state, self.ui.is_active())
+                crate::input::route_mouse_input_with_bindings(
+                    &mut self.input,
+                    button,
+                    state,
+                    self.ui.is_active(),
+                    &self.keybinds,
+                    &mut self.commands,
+                );
+                if !self.commands.is_empty() {
+                    self.process_commands(event_loop);
+                }
             }
             WindowEvent::Ime(Ime::Commit(text)) if self.frontend.is_editing() => {
                 self.frontend.set_preedit("");
@@ -1149,19 +1334,25 @@ impl App {
                     MouseScrollDelta::PixelDelta(position) => position.y as f32,
                 };
                 if vertical != 0.0 {
-                    let key = if vertical > 0.0 {
-                        MenuKey::Up
-                    } else {
-                        MenuKey::Down
-                    };
-                    let _ = self.ui.key(key);
+                    let steps = if vertical > 0.0 { -1 } else { 1 };
+                    let screen = self.screen();
+                    self.ui.scroll_by(&screen, steps);
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                route_mouse_wheel(&mut self.input, delta, self.ui.is_active())
+                crate::input::route_mouse_wheel_with_bindings(
+                    &mut self.input,
+                    delta,
+                    self.ui.is_active(),
+                    &self.keybinds,
+                    &mut self.commands,
+                );
+                if !self.commands.is_empty() {
+                    self.process_commands(event_loop);
+                }
             }
             WindowEvent::Focused(focused) => {
-                if !focused && self.ui.menu.is_dragging_slider() {
+                if !focused && self.ui.is_dragging_pointer() {
                     self.ui.pointer_up();
                     self.save_audio_settings();
                 }
@@ -1325,6 +1516,60 @@ mod tests {
         let now = Instant::now();
         assert_eq!(session.protocol_time_at(now), qf_protocol::MonoTime::ZERO);
         assert_eq!(session.protocol_elapsed_at(now), Duration::ZERO);
+    }
+
+    #[test]
+    fn frontend_background_leaves_the_player_model_preview_visible() {
+        let crate::cli::CliAction::Run(options) = crate::cli::parse_args_from(Vec::new()).unwrap()
+        else {
+            panic!("expected run");
+        };
+        let mut app = App::new(&options, None);
+        let mut menu = crate::ui::Menu::new(
+            "PLAYER MODEL",
+            vec![
+                crate::ui::MenuItem {
+                    label: "VICIIOUS".into(),
+                    action: ClientCommand::ResumeGame,
+                },
+                crate::ui::MenuItem {
+                    label: "BACK".into(),
+                    action: ClientCommand::BackToPause,
+                },
+            ],
+        );
+        menu.set_dim_background(false);
+        menu.set_row_previews(vec![
+            Some(crate::ui::menu::MenuPreview::Model {
+                model: "models/players/viciious/tris.iqm".into(),
+                skin: None,
+                animation_config: "models/players/viciious/animation.cfg".into(),
+            }),
+            None,
+        ]);
+        menu.open();
+        app.ui.menu = menu;
+
+        let screen = qf_render::canvas::Screen {
+            width: 640.0,
+            height: 480.0,
+            scale: 1.0,
+        };
+        let canvas = app.frontend_canvas(&screen);
+        let preview = app.ui.model_preview_bounds(&screen).unwrap();
+        let point = [preview.x + preview.w * 0.5, preview.y + preview.h * 0.5];
+        let covered = canvas.commands.iter().any(|command| {
+            let qf_render::canvas::HudDrawCmd::Pic(pic) = command else {
+                return false;
+            };
+            pic.color[3] >= 1.0
+                && point[0] >= pic.x
+                && point[0] < pic.x + pic.w
+                && point[1] >= pic.y
+                && point[1] < pic.y + pic.h
+        });
+        assert!(!covered);
+        assert_eq!(canvas.models_3d.len(), 1);
     }
 
     #[test]

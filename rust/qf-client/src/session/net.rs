@@ -2304,6 +2304,16 @@ fn apply_net_event_with_echo(
             victim: usize::from(victim.as_u8()),
             weapon,
         }),
+        NetGameEvent::Award {
+            player,
+            classification,
+        } => {
+            if usize::from(player.as_u8()) == context.local_slot {
+                output
+                    .announcements
+                    .push(classification.message().to_owned());
+            }
+        }
         NetGameEvent::Announcement { text } => output.announcements.push(text),
     }
 }
@@ -6540,6 +6550,46 @@ mod tests {
                 && event.server_tick == 9
                 && event.kind == crate::player_animation_inputs::PlayerAnimationEventKind::Pain
         }));
+    }
+
+    #[test]
+    fn combo_award_is_presented_only_for_its_local_recipient() {
+        let mut output = SessionStepOutput::default();
+        let mut shot_echo_credits = VecDeque::new();
+        let mut presented_visibility = BTreeMap::new();
+        apply_net_event_with_echo(
+            &mut output,
+            NetGameEvent::Award {
+                player: qf_protocol::SlotId::new(3).unwrap(),
+                classification: qf_protocol::WeaponComboAward::RocketToElectrobolt,
+            },
+            NetEventContext {
+                local_slot: 3,
+                server_tick: 10,
+                now: MonoTime::ZERO,
+                shot_echo_credits: &mut shot_echo_credits,
+                presented_visibility: &mut presented_visibility,
+                emit_visibility_changes: false,
+            },
+        );
+        assert_eq!(output.announcements, ["RL to EB!"]);
+
+        apply_net_event_with_echo(
+            &mut output,
+            NetGameEvent::Award {
+                player: qf_protocol::SlotId::new(4).unwrap(),
+                classification: qf_protocol::WeaponComboAward::RocketToElectrobolt,
+            },
+            NetEventContext {
+                local_slot: 3,
+                server_tick: 11,
+                now: MonoTime::ZERO,
+                shot_echo_credits: &mut shot_echo_credits,
+                presented_visibility: &mut presented_visibility,
+                emit_visibility_changes: false,
+            },
+        );
+        assert_eq!(output.announcements, ["RL to EB!"]);
     }
 
     #[test]

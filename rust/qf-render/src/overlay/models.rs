@@ -1,15 +1,18 @@
-//! Scissored, fullbright MD3 models drawn as part of the 2D HUD overlay.
+//! Scissored, fullbright MD3 and IQM models drawn as part of the 2D HUD overlay.
 
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use wgpu::util::DeviceExt;
 
 use qf_content::assets::AssetManager;
+use qf_content::assets::paths::models as player_models;
+use qf_content::iqm::{IqmBakedSurface, IqmModel};
 use qf_content::md3::Md3Model;
+use qf_content::player_animation::{PlayerAnimation, PlayerAnimationConfig};
 use qf_content::shader::{Blend, Shader};
 use qf_math::{Mat4, Vec3, Vec4, fov_y_from_x};
 
@@ -63,10 +66,14 @@ struct Surface {
     texture: wgpu::BindGroup,
     pipeline: usize,
     blended: bool,
+    iqm_mesh: Option<usize>,
+    vertex_color: [f32; 4],
 }
 
 struct LoadedModel {
-    parsed: Arc<Md3Model>,
+    parsed: Option<Arc<Md3Model>>,
+    iqm_source: Option<Arc<IqmModel>>,
+    iqm_frame: usize,
     surfaces: Vec<Surface>,
     mins: Vec3,
     maxs: Vec3,
@@ -84,7 +91,7 @@ struct PreparedDraw {
     parts: Vec<PreparedPart>,
 }
 
-/// Camera-distance and center offsets derived from an MD3 HUD model's bounds.
+/// Camera-distance and center offsets derived from a HUD model's bounds.
 ///
 /// The framing is independent of a viewport until [`HudModelFraming::mvp`] receives an
 /// aspect ratio.  It translates and rotates the model so combined bounds fit the fixed
@@ -100,7 +107,7 @@ pub struct HudModelFraming {
 }
 
 impl HudModelFraming {
-    /// Computes framing offsets from an MD3 model's first-frame bounds.
+    /// Computes framing offsets from a model's bounds.
     ///
     /// The height is the maximum of Z height and Y height, with a minimum of 8 world
     /// units.  `dist_x` places the model 0.5 * height / 0.179 forward; `center_y` and
@@ -165,7 +172,7 @@ impl HudModelFraming {
     }
 }
 
-/// GPU pass for scissored, fullbright MD3 models rendered as HUD canvas elements.
+/// GPU pass for scissored, fullbright MD3/IQM models rendered as HUD canvas elements.
 ///
 /// The pass owns shader modules/pipelines, model and texture caches, a sampler, and a
 /// private depth texture matching the configured HUD viewport.  Models are resolved
@@ -187,6 +194,8 @@ pub struct HudModelPass {
     pipelines: Vec<(PipelineKey, wgpu::RenderPipeline)>,
     models: Vec<LoadedModel>,
     model_ids: HashMap<String, usize>,
+    animation_clips: HashMap<String, (usize, usize, usize)>,
+    warned_failures: HashSet<String>,
     textures: HashMap<String, wgpu::TextureView>,
     depth: wgpu::TextureView,
     width: u32,
@@ -197,7 +206,7 @@ impl HudModelPass {
     /// Creates GPU resources and an initially 1x1 HUD-model depth target.
     ///
     /// `format` must match the target texture format for later model render passes.
-    /// `assets` supplies MD3 models, shaders, and textures.  Pipelines and models are
+    /// `assets` supplies models, shaders, and textures. Pipelines and models are
     /// allocated lazily during `render_onto`; missing models simply omit that model part.
     pub fn new(
         device: &wgpu::Device,
@@ -276,6 +285,8 @@ impl HudModelPass {
             pipelines: Vec::new(),
             models: Vec::new(),
             model_ids: HashMap::new(),
+            animation_clips: HashMap::new(),
+            warned_failures: HashSet::new(),
             textures: HashMap::new(),
             depth,
             width: 1,
@@ -392,7 +403,19 @@ impl HudModelPass {
                 .filter(|s| !s.eq_ignore_ascii_case("null"));
             let mut parts = Vec::new();
             for path in &draw.models {
-                let Some(id) = self.ensure_model(device, queue, path, override_name) else {
+                let frame = draw
+                    .animation_config
+                    .as_deref()
+                    .map(|config| self.animation_frame(path, config, draw.animation_time_seconds))
+                    .unwrap_or(draw.frame);
+                let Some(id) = self.ensure_model(
+                    device,
+                    queue,
+                    path,
+                    draw.skin.as_deref(),
+                    frame,
+                    override_name,
+                ) else {
                     continue;
                 };
                 parts.push((id, path.clone()));
@@ -409,7 +432,9 @@ impl HudModelPass {
                     if index == 0 {
                         Mat4::IDENTITY
                     } else {
-                        attachment_matrix(&base, &base_path, path)
+                        base.as_deref()
+                            .map(|base| attachment_matrix(base, &base_path, path))
+                            .unwrap_or(Mat4::IDENTITY)
                     }
                 })
                 .collect();
@@ -470,36 +495,195 @@ impl HudModelPass {
         prepared
     }
 
+    fn warn_once(&mut self, key: String, log: impl FnOnce()) {
+        if self.warned_failures.insert(key) {
+            log();
+        }
+    }
+
+    fn animation_frame(&mut self, model_path: &str, config_path: &str, time: f32) -> usize {
+        let model = match self.assets.iqm(model_path) {
+            Ok(model) => model,
+            Err(error) => {
+                self.warn_once(format!("iqm:{model_path}"), || {
+                    tracing::warn!(model = %model_path, %error, "HUD IQM preview unavailable");
+                });
+                return 0;
+            }
+        };
+        let frame_count = model.frames.len();
+        if frame_count == 0 {
+            return 0;
+        }
+        let key = format!(
+            "{}\0{}",
+            model_path.to_ascii_lowercase(),
+            config_path.to_ascii_lowercase()
+        );
+        let (first, last, fps) = if let Some(clip) = self.animation_clips.get(&key) {
+            *clip
+        } else {
+            let fallback = (0, frame_count - 1, 10);
+            let clip = match self.assets.read(config_path) {
+                Ok(bytes) => match PlayerAnimationConfig::parse(&bytes, frame_count) {
+                    Ok(config) => {
+                        let idle = config.clip(PlayerAnimation::LegsStandIdle);
+                        if idle.last_frame > idle.first_frame {
+                            (idle.first_frame, idle.last_frame, idle.fps)
+                        } else {
+                            fallback
+                        }
+                    }
+                    Err(error) => {
+                        self.warn_once(format!("animation:{key}"), || {
+                            tracing::warn!(model = %model_path, %error, "HUD player animation config ignored");
+                        });
+                        fallback
+                    }
+                },
+                Err(error) => {
+                    self.warn_once(format!("animation:{key}"), || {
+                        tracing::warn!(path = %config_path, %error, "HUD player animation config unavailable");
+                    });
+                    fallback
+                }
+            };
+            self.animation_clips.insert(key, clip);
+            clip
+        };
+        let count = last.saturating_sub(first).saturating_add(1).max(1);
+        let offset = (time.max(0.0) * fps as f32).floor() as usize % count;
+        first.saturating_add(offset).min(last)
+    }
+
     fn ensure_model(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         path: &str,
+        skin: Option<&str>,
+        frame: usize,
         shader_override: Option<&str>,
     ) -> Option<usize> {
+        let is_iqm = path.to_ascii_lowercase().ends_with(".iqm");
+        let frame_key = if is_iqm { 0 } else { frame };
         let key = format!(
-            "{}\0{}",
+            "{}\0{}\0{}\0{}",
             path.to_ascii_lowercase(),
+            skin.unwrap_or("").to_ascii_lowercase(),
+            frame_key,
             shader_override.unwrap_or("").to_ascii_lowercase()
         );
-        if let Some(index) = self.model_ids.get(&key) {
-            return Some(*index);
+        if let Some(&index) = self.model_ids.get(&key) {
+            if is_iqm && !self.update_iqm_frame(queue, index, frame) {
+                tracing::warn!(model = %path, frame, "HUD IQM animation frame was not updated");
+            }
+            return Some(index);
         }
-        let parsed = self.assets.model(path).ok()?;
         let mut surfaces = Vec::new();
-        for surface in &parsed.surfaces {
-            let shader_name = shader_override
-                .or_else(|| surface.shaders.first().map(String::as_str))
-                .map(strip_extension)
-                .unwrap_or("");
-            let shader = self.assets.resolve_shader(shader_name);
-            self.build_surface(device, queue, surface, &shader, shader_name, &mut surfaces);
-        }
-        let mins = parsed.frames.first()?.mins;
-        let maxs = parsed.frames.first()?.maxs;
+        let (parsed, iqm_source, iqm_frame, mins, maxs) = if is_iqm {
+            let source = match self.assets.iqm(path) {
+                Ok(source) => source,
+                Err(error) => {
+                    self.warn_once(format!("iqm:{path}"), || {
+                        tracing::warn!(model = %path, %error, "HUD IQM model unavailable");
+                    });
+                    return None;
+                }
+            };
+            let frame = if source.frames.is_empty() {
+                0
+            } else {
+                frame.min(source.frames.len().saturating_sub(1))
+            };
+            let baked_result = if source.frames.is_empty() {
+                source.bake_standing_pose()
+            } else {
+                source.bake_frame(frame)
+            };
+            let mut baked = match baked_result {
+                Ok(baked) => baked,
+                Err(error) => {
+                    self.warn_once(format!("bake:{path}"), || {
+                        tracing::warn!(model = %path, %error, "HUD IQM model frame unavailable");
+                    });
+                    return None;
+                }
+            };
+            let skin = skin.or_else(|| {
+                path.eq_ignore_ascii_case(player_models::DEFAULT_PLAYER_MODEL)
+                    .then_some(player_models::DEFAULT_PLAYER_SKIN)
+            });
+            if let Some(skin_path) = skin {
+                match self.assets.skin(skin_path) {
+                    Ok(skin) => baked.apply_skin(&skin),
+                    Err(error) => self.warn_once(format!("skin:{skin_path}"), || {
+                        tracing::warn!(skin = %skin_path, %error, "HUD player skin ignored");
+                    }),
+                }
+            }
+            for (mesh_index, surface) in baked.surfaces.iter().enumerate() {
+                let shader_name = strip_extension(surface.material.trim_start_matches(['/', '\\']));
+                let shader = shader_override
+                    .map(|override_name| self.assets.resolve_shader(override_name))
+                    .unwrap_or_else(|| self.assets.resolve_shader(shader_name));
+                self.build_iqm_surface(
+                    device,
+                    queue,
+                    mesh_index,
+                    surface,
+                    &shader,
+                    shader_name,
+                    &mut surfaces,
+                );
+            }
+            (
+                None,
+                Some(Arc::clone(&source)),
+                frame,
+                baked.bounds.mins,
+                baked.bounds.maxs,
+            )
+        } else {
+            if skin.is_some() {
+                return None;
+            }
+            let parsed = match self.assets.model(path) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    self.warn_once(format!("md3:{path}"), || {
+                        tracing::warn!(model = %path, %error, "HUD MD3 model unavailable");
+                    });
+                    return None;
+                }
+            };
+            let frame = frame.min(parsed.frames.len().saturating_sub(1));
+            let frame_data = parsed.frames.get(frame)?;
+            let mins = frame_data.mins;
+            let maxs = frame_data.maxs;
+            for surface in &parsed.surfaces {
+                let shader_name = shader_override
+                    .or_else(|| surface.shaders.first().map(String::as_str))
+                    .map(strip_extension)
+                    .unwrap_or("");
+                let shader = self.assets.resolve_shader(shader_name);
+                self.build_surface(
+                    device,
+                    queue,
+                    surface,
+                    frame,
+                    &shader,
+                    shader_name,
+                    &mut surfaces,
+                );
+            }
+            (Some(parsed), None, 0, mins, maxs)
+        };
         let index = self.models.len();
         self.models.push(LoadedModel {
             parsed,
+            iqm_source,
+            iqm_frame,
             surfaces,
             mins,
             maxs,
@@ -508,12 +692,68 @@ impl HudModelPass {
         Some(index)
     }
 
+    fn update_iqm_frame(&mut self, queue: &wgpu::Queue, index: usize, frame: usize) -> bool {
+        let Some(model) = self.models.get(index) else {
+            return false;
+        };
+        let Some(source) = model.iqm_source.as_ref().cloned() else {
+            return false;
+        };
+        let frame = if source.frames.is_empty() {
+            0
+        } else {
+            frame.min(source.frames.len().saturating_sub(1))
+        };
+        if self.models[index].iqm_frame == frame {
+            return true;
+        }
+        let baked = if source.frames.is_empty() {
+            source.bake_standing_pose()
+        } else {
+            source.bake_frame(frame)
+        };
+        let baked = match baked {
+            Ok(baked) => baked,
+            Err(error) => {
+                tracing::warn!(%error, "cannot bake HUD IQM animation frame");
+                return false;
+            }
+        };
+        let mut updates = Vec::new();
+        for (surface_index, surface) in self.models[index].surfaces.iter().enumerate() {
+            let Some(mesh_index) = surface.iqm_mesh else {
+                continue;
+            };
+            let Some(baked_surface) = baked.surfaces.get(mesh_index) else {
+                tracing::warn!(mesh_index, "HUD IQM animation mesh is missing");
+                return false;
+            };
+            let vertices = iqm_vertices(baked_surface, surface.vertex_color);
+            let bytes = bytemuck::cast_slice(&vertices).to_vec();
+            if bytes.len() as u64 != surface.vertices.size() {
+                tracing::warn!(mesh_index, "HUD IQM animation vertex count changed");
+                return false;
+            }
+            updates.push((surface_index, bytes));
+        }
+        for (surface_index, bytes) in updates {
+            queue.write_buffer(
+                &self.models[index].surfaces[surface_index].vertices,
+                0,
+                &bytes,
+            );
+        }
+        self.models[index].iqm_frame = frame;
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_surface(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         surface: &qf_content::md3::Md3Surface,
+        frame: usize,
         shader: &Shader,
         fallback: &str,
         out: &mut Vec<Surface>,
@@ -550,9 +790,9 @@ impl HudModelPass {
                 ],
             });
             let vertices: Vec<_> = surface
-                .frame_positions(0)
+                .frame_positions(frame)
                 .iter()
-                .zip(surface.frame_normals(0))
+                .zip(surface.frame_normals(frame))
                 .zip(&surface.uvs)
                 .map(|((&position, &normal), &uv)| Vertex {
                     position: position.to_array(),
@@ -592,6 +832,87 @@ impl HudModelPass {
                 texture,
                 pipeline,
                 blended: look.blend.is_some(),
+                iqm_mesh: None,
+                vertex_color: look.color,
+            });
+        }
+    }
+
+    fn build_iqm_surface(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mesh_index: usize,
+        surface: &IqmBakedSurface,
+        shader: &Shader,
+        fallback: &str,
+        out: &mut Vec<Surface>,
+    ) {
+        let indices: Vec<u32> = surface.triangles.iter().flatten().copied().collect();
+        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("HUD IQM indices"),
+            contents: bytemuck::cast_slice(&indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        for look in surface_looks(shader, fallback) {
+            let image_key = look.image.replace('\\', "/").to_ascii_lowercase();
+            if !self.textures.contains_key(&image_key) {
+                let images = self.assets.mip_chain(&look.image).unwrap_or_else(|_| {
+                    Arc::from(qf_content::image::Rgba8Image::checker(64, 8).mip_chain())
+                });
+                self.textures.insert(
+                    image_key.clone(),
+                    upload_texture(device, queue, &look.image, &images),
+                );
+            }
+            let texture = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("HUD IQM texture"),
+                layout: &self.texture_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&self.textures[&image_key]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            });
+            let vertices = iqm_vertices(surface, look.color);
+            let vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("HUD IQM vertices"),
+                contents: bytemuck::cast_slice(&vertices),
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            });
+            let key = PipelineKey {
+                blend: look.blend,
+                alpha_test: look.alpha_test,
+                depth_write: look.depth_write,
+                lit: look.lit,
+            };
+            let pipeline = match self
+                .pipelines
+                .iter()
+                .position(|(candidate, _)| *candidate == key)
+            {
+                Some(index) => index,
+                None => {
+                    let pipeline =
+                        make_pipeline(device, self.format, &self.module, &self.layout, key);
+                    self.pipelines.push((key, pipeline));
+                    self.pipelines.len() - 1
+                }
+            };
+            out.push(Surface {
+                vertices,
+                indices: index_buffer.clone(),
+                index_count: indices.len() as u32,
+                texture,
+                pipeline,
+                blended: look.blend.is_some(),
+                iqm_mesh: Some(mesh_index),
+                vertex_color: look.color,
             });
         }
     }
@@ -618,6 +939,21 @@ impl HudModelPass {
             }],
         })
     }
+}
+
+fn iqm_vertices(surface: &IqmBakedSurface, color: [f32; 4]) -> Vec<Vertex> {
+    surface
+        .positions
+        .iter()
+        .zip(&surface.normals)
+        .zip(&surface.uvs)
+        .map(|((&position, &normal), &uv)| Vertex {
+            position: position.to_array(),
+            normal: normal.to_array(),
+            uv,
+            color,
+        })
+        .collect()
 }
 
 fn create_hud_depth(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
@@ -790,12 +1126,16 @@ mod tests {
     fn clipped_viewport_stays_inside_target() {
         let draw = HudModelDraw {
             models: vec!["x".into()],
+            skin: None,
+            animation_config: None,
+            animation_time_seconds: 0.0,
             shader_override: None,
             x: -2.0,
             y: 5.0,
             w: 20.0,
             h: 10.0,
             yaw_degrees: 0.0,
+            frame: 0,
         };
         assert_eq!(
             clipped_rect(&draw, 10, 20),
@@ -816,6 +1156,12 @@ mod tests {
         let mut assets = AssetManager::new();
         assets.mount_pk3_dir(&dir).unwrap();
         assets.load_shaders();
+        let player_frame = if assets.exists(player_models::DEFAULT_PLAYER_MODEL) {
+            let model = assets.iqm(player_models::DEFAULT_PLAYER_MODEL).unwrap();
+            Some(model.frames.len() / 2)
+        } else {
+            None
+        };
         let mut selected = None;
         for backends in crate::upload::backend_attempts() {
             let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
@@ -855,15 +1201,41 @@ mod tests {
         let mut canvas = Canvas::default();
         canvas.draw_model(HudModelDraw {
             models: vec!["models/items/armor/ra/ra.md3".into()],
+            skin: None,
+            animation_config: None,
+            animation_time_seconds: 0.0,
             shader_override: None,
             x: 8.0,
             y: 8.0,
             w: 112.0,
             h: 112.0,
             yaw_degrees: 30.0,
+            frame: 0,
         });
+        if let Some(frame) = player_frame {
+            canvas.draw_model(HudModelDraw {
+                models: vec![player_models::DEFAULT_PLAYER_MODEL.into()],
+                skin: None,
+                animation_config: None,
+                animation_time_seconds: 0.0,
+                shader_override: None,
+                x: 32.0,
+                y: 32.0,
+                w: 64.0,
+                h: 64.0,
+                yaw_degrees: 120.0,
+                frame,
+            });
+        }
         let mut encoder = device.create_command_encoder(&Default::default());
         pass.render_onto(&device, &queue, &mut encoder, &view, &canvas);
+        if player_frame.is_some() {
+            let prefix = format!(
+                "{}\0",
+                player_models::DEFAULT_PLAYER_MODEL.to_ascii_lowercase()
+            );
+            assert!(pass.model_ids.keys().any(|key| key.starts_with(&prefix)));
+        }
         queue.submit([encoder.finish()]);
         device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     }

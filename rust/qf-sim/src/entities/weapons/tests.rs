@@ -130,6 +130,7 @@ fn target_query_checks_eligibility_and_optional_data() {
     for slot in 1..=3 {
         map.set_player(slot, walker(f32::from(slot) * 100.0));
     }
+
     let [owner, without_optional, with_optional, valid] =
         [0, 1, 2, 3].map(|slot| super::super::players::entity_of(&mut map.world, slot).unwrap());
     map.world.entity_mut(without_optional).remove::<Knockback>();
@@ -191,4 +192,65 @@ fn target_query_checks_eligibility_and_optional_data() {
         })
         .collect();
     assert_eq!(victims, [3]);
+}
+
+#[test]
+fn projectile_data_is_live_sorted_and_requires_presentation_assets() {
+    use super::{Shot, ShotAssets};
+    use crate::combat::firing::Projectile;
+    use qf_math::Vec3;
+
+    let mut map = map();
+    assert!(map.projectiles().is_empty());
+    let projectile = |id, weapon| Projectile {
+        id,
+        owner: 3,
+        weapon,
+        origin: Vec3::new(id as f32, 0.0, 0.0),
+        velocity: Vec3::X,
+        age_ms: 8,
+    };
+    let rocket_assets = ShotAssets::for_weapon(WeaponId::RocketLauncher).unwrap();
+    let plasma_assets = ShotAssets::for_weapon(WeaponId::Plasmagun).unwrap();
+    let last = map
+        .world
+        .spawn((Shot(projectile(9, WeaponId::RocketLauncher)), rocket_assets))
+        .id();
+    let first = map
+        .world
+        .spawn((
+            Shot(projectile(2, WeaponId::Plasmagun)),
+            plasma_assets,
+            Slot(99),
+        ))
+        .id();
+    map.world
+        .spawn(Shot(projectile(1, WeaponId::RocketLauncher)));
+    map.world.spawn(rocket_assets);
+
+    let shots = map.projectiles();
+    let views = map.projectile_views();
+    assert_eq!(shots.iter().map(|shot| shot.id).collect::<Vec<_>>(), [2, 9]);
+    assert_eq!(
+        shots,
+        views
+            .iter()
+            .map(|view| view.projectile.clone())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(views[0].model, plasma_assets.model);
+    assert_eq!(views[1].loop_sound, rocket_assets.loop_sound);
+
+    map.world.get_mut::<Shot>(first).unwrap().0.age_ms = 24;
+    map.world.despawn(last);
+    assert_eq!(
+        map.projectiles(),
+        [projectile(2, WeaponId::Plasmagun)].map(|mut p| {
+            p.age_ms = 24;
+            p
+        })
+    );
+    map.world.entity_mut(first).remove::<ShotAssets>();
+    assert!(map.projectiles().is_empty());
+    assert!(map.projectile_views().is_empty());
 }

@@ -22,7 +22,7 @@ use qf_sim::combat::Team;
 
 use super::{ActiveSessions, Outbound};
 use crate::{
-    MatchCommand, MatchInput, PublishedFrame, ServerError, ServerMatch, ServerResult, SlotKind,
+    MatchCommand, MatchInput, Publication, ServerError, ServerMatch, ServerResult, SlotKind,
 };
 
 const SIM_STEP: Duration = Duration::from_millis(8);
@@ -42,9 +42,9 @@ type ServerEndpoint = SessionEndpoint<S2CReliable, C2SReliable>;
 const LEGACY_PROTOCOL_VERSION: u8 = 2;
 const LEGACY_PROTOCOL_V3: u8 = 3;
 const LEGACY_PROTOCOL_V4: u8 = 4;
-const LEGACY_VERSION_MISMATCH_TEXT: &str = "Server requires QFNP v5";
+const LEGACY_VERSION_MISMATCH_TEXT: &str = "Server requires QFNP v6";
 
-// Read only the stable legacy Hello envelope; never decode an old session body as v5.
+// Read only the stable legacy Hello envelope; never decode an old session body as v6.
 fn legacy_hello_nonce(bytes: &[u8]) -> Option<u64> {
     let header_len = qf_protocol::types::HEADER_LEN;
     if bytes.len() < header_len + 12 || bytes.len() > MAX_DATAGRAM {
@@ -101,8 +101,8 @@ fn legacy_version_mismatch_datagram(
     let available_message_len = max_reply_len.saturating_sub(header_len + REJECT_PREFIX_LEN);
     let message = if available_message_len >= LEGACY_VERSION_MISMATCH_TEXT.len() {
         LEGACY_VERSION_MISMATCH_TEXT
-    } else if available_message_len >= "Use v5".len() {
-        "Use v5"
+    } else if available_message_len >= "Use v6".len() {
+        "Use v6"
     } else {
         ""
     };
@@ -157,7 +157,7 @@ struct ActivePeer {
     next_candidate_id: u64,
     transfer: Option<SnapshotTransfer>,
     next_transfer_id: u32,
-    pinned_base: Option<Arc<PublishedFrame>>,
+    pinned_base: Option<Arc<Publication>>,
 }
 impl ActivePeer {
     fn new(accepted_challenge: u64) -> Self {
@@ -256,7 +256,7 @@ struct SnapshotCandidate {
 }
 struct SnapshotTransfer {
     id: u32,
-    frame: Arc<PublishedFrame>,
+    frame: Arc<Publication>,
     bytes: Vec<u8>,
     next_offset: usize,
     last_message: Option<ReliableMessageId>,
@@ -360,7 +360,7 @@ pub(crate) struct Impl {
     recent_disconnects: VecDeque<RecentDisconnect>,
     outbound: VecDeque<Outbound>,
     game: ServerMatch,
-    frames: VecDeque<Arc<PublishedFrame>>,
+    current_frame: Arc<Publication>,
     lump_count: u16,
     snapshots_ready: bool,
     ever_had_human: bool,
@@ -398,10 +398,8 @@ impl Impl {
             }
         };
         let _configured_bind = config.bind;
-        let initial_frame = game.frame(None)?;
+        let initial_frame = game.latest_publication()?;
         let lump_count = super::snapshot::highest_lump_count(initial_frame.snapshot_world())?;
-        let mut frames = VecDeque::new();
-        frames.push_back(Arc::new(initial_frame));
         let slots = (0..max_clients)
             .map(|index| {
                 let slot = SlotId::new(index).expect("bounded slot count");
@@ -411,12 +409,16 @@ impl Impl {
                 }
             })
             .collect();
+        let mut server_data = config.server_data;
+        if let S2CReliable::ServerData { flags, .. } = &mut server_data {
+            flags.instagib = game.flags().instagib;
+        }
         Ok(Self {
             cookie: ChallengeCookie::new(config.cookie_secret),
             config_spawn_count: config.spawn_count,
             snapshot_hz: config.snapshot_hz,
             snapshot_accumulator: 0,
-            server_data: config.server_data,
+            server_data,
             builtin_content_listener: None,
             password: config.password,
             token_seed: config.token_seed,
@@ -427,7 +429,7 @@ impl Impl {
             recent_disconnects: VecDeque::new(),
             outbound: VecDeque::new(),
             game,
-            frames,
+            current_frame: initial_frame,
             lump_count,
             snapshots_ready: false,
             ever_had_human: false,
@@ -545,7 +547,7 @@ impl Impl {
                 }
                 continue;
             }
-            let tick = self.frames.back().map_or(0, |frame| frame.server_tick);
+            let tick = self.current_frame.server_tick;
             let Some(index) = self.peers.get(&addr).copied() else {
                 continue;
             };
@@ -692,7 +694,7 @@ impl Impl {
                 }
             }
         }
-        self.game.tick(&inputs)?;
+        let frame = self.game.step(&inputs)?;
         for (addr, sequence) in stepped {
             if let Some(peer) = self.peer_mut(addr)
                 && let Some(active) = peer.active_mut()
@@ -721,8 +723,7 @@ impl Impl {
             }
         }
         self.resolve_game_command_results()?;
-        let frame = self.game.frame(None)?;
-        if frame.server_tick != frame.replication.server_tick {
+        if frame.server_tick != frame.replication_tick() {
             return Err(ServerError::new(
                 "published frame tick disagrees with replication tick",
             ));
@@ -730,10 +731,7 @@ impl Impl {
         self.lump_count = self
             .lump_count
             .max(super::snapshot::highest_lump_count(frame.snapshot_world())?);
-        self.frames.push_back(Arc::new(frame));
-        while self.frames.len() > 257 {
-            self.frames.pop_front();
-        }
+        self.current_frame = frame;
         self.snapshots_ready = true;
         let option_targets = self
             .peers
@@ -768,7 +766,7 @@ impl Impl {
                 active.snapshot_due = true;
             }
         }
-        let tick = self.frames.back().map_or(0, |frame| frame.server_tick);
+        let tick = self.current_frame.server_tick;
         if let Some(events) = self.game.drain_network_events() {
             for slot in &mut self.slots {
                 if let ServerSlot::Human(peer) = slot
@@ -879,12 +877,7 @@ fn fold_usercmds(older: UserCmd, newer: UserCmd) -> UserCmd {
     folded
 }
 
-fn acknowledge_snapshots(
-    active: &mut ActivePeer,
-    latest: u32,
-    bits: u32,
-    frames: &VecDeque<Arc<PublishedFrame>>,
-) {
+fn acknowledge_snapshots(active: &mut ActivePeer, latest: u32, bits: u32, game: &ServerMatch) {
     for candidate in &mut active.candidates {
         if candidate.invalidated {
             continue;
@@ -902,9 +895,10 @@ fn acknowledge_snapshots(
         .map(|candidate| candidate.tick)
         .collect::<Vec<_>>();
     for tick in completed {
-        if !frames.iter().any(|frame| frame.server_tick == tick) {
+        if !game.has_publication(tick) {
             active.force_full_snapshot = true;
             active.confirmed_base_tick = None;
+            active.pinned_base = None;
             continue;
         }
         let newer = active

@@ -185,20 +185,27 @@ pub(crate) struct PlayerAnimator {
 
 impl PlayerAnimator {
     pub fn load(assets: &AssetManager) -> Result<Self, String> {
-        let model = assets
-            .iqm(models::DEFAULT_PLAYER_MODEL)
-            .map_err(|error| error.to_string())?;
+        Self::load_model(
+            assets,
+            models::DEFAULT_PLAYER_MODEL,
+            models::DEFAULT_PLAYER_ANIMATION,
+        )
+    }
+
+    pub fn load_model(
+        assets: &AssetManager,
+        model_path: &str,
+        animation_path: &str,
+    ) -> Result<Self, String> {
+        let model = assets.iqm(model_path).map_err(|error| error.to_string())?;
         if model.joints.is_empty() || model.frames.is_empty() {
-            return Err(format!(
-                "{} has no skeletal animation frames",
-                models::DEFAULT_PLAYER_MODEL
-            ));
+            return Err(format!("{} has no skeletal animation frames", model_path));
         }
         let text = assets
-            .read(models::DEFAULT_PLAYER_ANIMATION)
-            .map_err(|error| error.to_string())?;
+            .read(animation_path)
+            .map_err(|error| format!("{animation_path}: {error}"))?;
         let config = PlayerAnimationConfig::parse(&text, model.frames.len())
-            .map_err(|error| format!("{}: {error}", models::DEFAULT_PLAYER_ANIMATION))?;
+            .map_err(|error| format!("{animation_path}: {error}"))?;
         let resolve = |name: &str| {
             model
                 .joints

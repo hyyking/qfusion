@@ -111,7 +111,7 @@ pub(super) fn initialize_player(world: &mut World, entity: Entity) {
 }
 
 fn project_player(read: PlayerRead<'_>, entity: EntityRef<'_>) -> NetPlayerRep {
-    let noclip = entity.get::<Noclip>().is_some_and(|value| value.0);
+    let noclip = entity.contains::<Noclip>();
     NetPlayerRep {
         slot: read.slot,
         team: read.team,

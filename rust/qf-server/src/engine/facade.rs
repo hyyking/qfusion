@@ -18,8 +18,11 @@ use qf_protocol::{
     OptionKind, PlayerRosterEntry, PlayerRosterPose, S2CReliable, SlotId,
 };
 use qf_sim::{
-    combat::{DamageCause, Inventory, KnockbackScales, PlayerInput, Team, WeaponEvent, WeaponId},
-    entities::{FiredSimTimer, MapSpawnFilter, PlayerRead, ReplicationDelta},
+    combat::{
+        DamageCause, DamageRequest, Inventory, KnockbackScales, PlayerInput, Team, WeaponEvent,
+        WeaponId,
+    },
+    entities::{FiredSimTimer, MapCategory, MapSpawnFilter, MovementRestriction, PlayerRead},
     movement::{
         pmove::{CONTENTS_SOLID, PLAYER_CROUCH_MAXS, PmoveState, PmoveStats},
         walk::{WalkCommand, WalkPlayer},
@@ -29,19 +32,22 @@ use qf_sim::{
     value::Value,
 };
 
+use super::awards::WeaponComboTracker;
 use super::context::{
-    BotAdapter, BotSnapshot, DamageAttribution, GameAccess, set_player_movement_locked,
+    BotAdapter, BotSnapshot, DamageAttribution, GameAccess, team_available, team_full_message,
     validate_bot_command,
 };
 use super::{
-    GameModels, GameWorld, MatchCommand, MatchInput, PublishedFrame, ServerConfig, ServerError,
-    ServerResult, SlotKind,
+    GameModels, GameWorld, MatchCommand, MatchInput, Publication, PublishedFrame, RosterDisclosure,
+    RosterView, ServerConfig, ServerError, ServerResult, SlotKind,
 };
 use crate::{
     bot::{BotDecision, BotProgram},
     gametype::{
-        EntityCatalog, GametypeContext, GametypeProgram, HudValues, ObjectiveMarker, ScriptValue,
+        ActionPermissions, EntityCatalog, GametypeContext, GametypeProgram, HudValues,
+        ObjectiveMarker, ScriptValue, TeamSelection,
     },
+    settings::{CvarValue, EffectiveSettings, MatchSettings},
 };
 
 const METADATA_HISTORY: usize = 257;
@@ -62,16 +68,16 @@ struct VisibilityIdentity {
     teleport_seq: u8,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct VisibilityRecord {
     last_visible_tick: u32,
     viewer: VisibilityIdentity,
     target: VisibilityIdentity,
 }
 
-struct SlotRecord {
+pub(super) struct SlotRecord {
     name: String,
-    kind: SlotKind,
+    pub(super) kind: SlotKind,
     bot: Option<Box<dyn BotProgram>>,
     bot_rng: Option<Rng>,
     last_cmd_seq: Option<u32>,
@@ -116,6 +122,36 @@ struct PlayerProjection {
     noclip: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+struct SampledActions {
+    effective: ActionPermissions,
+    // Legacy observations retain the HUD's original readiness fields.
+    explicit: bool,
+}
+
+impl SampledActions {
+    fn apply_hud(self, hud: &mut HudValues) {
+        hud.insert("can_shoot".into(), Value::Bool(self.effective.can_shoot));
+        if self.explicit {
+            hud.insert("can_ready".into(), Value::Bool(self.effective.can_ready));
+            hud.insert("ready".into(), Value::Bool(self.effective.ready));
+        }
+    }
+
+    fn bot_readiness(self, team: Team, hud: &HudValues) -> (bool, bool) {
+        if self.explicit {
+            (self.effective.ready, self.effective.can_ready)
+        } else {
+            // Legacy bot observation eligibility predates the native command guard.
+            (
+                hud_bool(hud, "ready"),
+                !team.is_spectator()
+                    && matches!(hud_string(hud, "match_state"), "warmup" | "countdown"),
+            )
+        }
+    }
+}
+
 impl PlayerProjection {
     fn eye_position(&self) -> Vec3 {
         let mut eye = self.pmove.origin;
@@ -127,6 +163,7 @@ impl PlayerProjection {
 struct BotSnapshotProjection<'a> {
     slot: u8,
     owner: &'a PlayerProjection,
+    actions: SampledActions,
     inventory: &'a Inventory,
     players: &'a BTreeMap<u8, PlayerProjection>,
     hud: &'a HudValues,
@@ -139,6 +176,8 @@ struct RosterProjectionContext<'a> {
     slots: &'a [u8],
     roster: &'a [PlayerRosterEntry],
     players: &'a BTreeMap<u8, PlayerProjection>,
+    identities: &'a BTreeMap<u8, VisibilityIdentity>,
+    team_based: bool,
     strict_player_los: &'a [bool; PLAYER_LOS_CELLS],
     wire_visibility: &'a [bool; PLAYER_LOS_CELLS],
     wire_lookahead: &'a [bool; PLAYER_LOS_CELLS],
@@ -146,26 +185,49 @@ struct RosterProjectionContext<'a> {
     tick: u32,
 }
 
-#[derive(Clone)]
-struct MetadataFrame {
-    tick: u32,
-    replication: Arc<ReplicationDelta>,
-    locals: Vec<(SlotId, LocalPlayerSnap)>,
-    roster: Vec<PlayerRosterEntry>,
-    roster_views: Arc<Vec<(SlotId, Vec<PlayerRosterEntry>)>>,
-    hud: Vec<(SlotId, GametypeHudWire)>,
+struct FrozenMetadata {
+    frame: Publication,
     bots: BTreeMap<u8, BotSnapshot>,
-    projectile_views: Arc<Vec<(SlotId, Vec<qf_sim::combat::Projectile>)>>,
 }
 
-fn bomb_round_identity(frame: &MetadataFrame) -> Option<(i32, &str)> {
+#[derive(Clone, Copy, Debug)]
+struct PendingDamage {
+    request: DamageRequest,
+    life_revision: Option<u64>,
+}
+
+fn pending_damage_from_events(
+    events: &[SimEvent],
+    slot_revisions: &[u64; qf_protocol::types::MAX_SLOTS as usize],
+) -> Vec<PendingDamage> {
+    events
+        .iter()
+        .filter_map(|event| {
+            let SimEvent::Damage(request) = event else {
+                return None;
+            };
+            let life_revision = match request.cause {
+                DamageCause::WorldFall | DamageCause::WorldLava => {
+                    slot_revisions.get(request.victim).copied()
+                }
+                _ => None,
+            };
+            Some(PendingDamage {
+                request: *request,
+                life_revision,
+            })
+        })
+        .collect()
+}
+
+fn bomb_round_identity(frame: &Publication) -> Option<(i32, &str)> {
     frame.hud.iter().find_map(|(_, hud)| match hud {
         GametypeHudWire::Bomb(bomb) => Some((bomb.round, bomb.round_state.as_str())),
         GametypeHudWire::Freeplay { .. } => None,
     })
 }
 
-fn bomb_round_reset(previous: &MetadataFrame, current: &MetadataFrame) -> bool {
+fn bomb_round_reset(previous: &Publication, current: &Publication) -> bool {
     match (bomb_round_identity(previous), bomb_round_identity(current)) {
         (Some((previous_round, previous_state)), Some((round, state))) => {
             previous_round != round || (previous_state != "pre" && state == "pre")
@@ -175,27 +237,31 @@ fn bomb_round_reset(previous: &MetadataFrame, current: &MetadataFrame) -> bool {
 }
 pub(crate) struct Impl {
     sim: Sim,
-    movement_locked: bool,
-    unlocked_stats: BTreeMap<u8, PmoveStats>,
+    movement_restriction: Option<MovementRestriction>,
     command_results: VecDeque<(u64, bool)>,
     initial_team_rejections: BTreeMap<u8, Team>,
     world: Arc<dyn GameWorld>,
     models: Arc<dyn GameModels>,
     catalog: EntityCatalog,
     filter: MapSpawnFilter,
+    team_limit: usize,
+    team_change_rejected: bool,
+    roster_policy_owned: bool,
+    round_reset_epoch: Option<u64>,
     config: ServerConfig,
     gametype: Box<dyn GametypeProgram>,
     gametype_rng: Rng,
-    cvars: BTreeMap<String, String>,
+    settings: EffectiveSettings,
     slots: BTreeMap<u8, SlotRecord>,
     queued: VecDeque<QueuedOperation>,
-    pending_sim_events: Vec<SimEvent>,
-    pending_sim_event_revisions: Vec<Option<u64>>,
+    pending_damage: Vec<PendingDamage>,
     pending_timers: Vec<FiredSimTimer>,
     pending_bot_events: Vec<NetGameEvent>,
     events: Vec<NetGameEvent>,
     kill_candidates: Vec<(u8, Option<u8>, WeaponId)>,
-    history: VecDeque<MetadataFrame>,
+    weapon_combos: WeaponComboTracker,
+    history: VecDeque<Arc<Publication>>,
+    latest_bot_observations: BTreeMap<u8, BotSnapshot>,
     fatal_error: Option<String>,
     frozen_options_schema: Vec<GametypeOptionDef>,
     in_init: bool,
@@ -214,7 +280,7 @@ impl Impl {
         config: ServerConfig,
         bsp: Arc<Bsp>,
         gametype: Box<dyn GametypeProgram>,
-        knockback: KnockbackScales,
+        settings: MatchSettings,
     ) -> ServerResult<Self> {
         let entities = parse_entities(&bsp.entities)
             .map_err(|error| ServerError::new(format!("BSP entity parse failed: {error:?}")))?;
@@ -227,7 +293,7 @@ impl Impl {
             &entities,
             &bsp.models,
             gametype,
-            knockback,
+            settings,
         )
     }
 
@@ -238,7 +304,7 @@ impl Impl {
         entities: &[Entity],
         catalog_models: &[Model],
         gametype: Box<dyn GametypeProgram>,
-        knockback: KnockbackScales,
+        settings: MatchSettings,
     ) -> ServerResult<Self> {
         Self::build(
             config,
@@ -247,23 +313,41 @@ impl Impl {
             entities,
             catalog_models,
             gametype,
-            knockback,
+            settings,
         )
     }
 
     fn build(
-        config: ServerConfig,
+        mut config: ServerConfig,
         world: Arc<dyn GameWorld>,
         models: Arc<dyn GameModels>,
         entities: &[Entity],
         catalog_models: &[Model],
         mut gametype: Box<dyn GametypeProgram>,
-        knockback: KnockbackScales,
+        input_settings: MatchSettings,
     ) -> ServerResult<Self> {
         if config.max_clients == 0 || config.max_clients > qf_protocol::types::MAX_SLOTS {
             return Err(ServerError::new("max_clients must be in 1..=64"));
         }
-        let mut filter = gametype.spawn_filter()?;
+        let settings = EffectiveSettings::resolve(
+            gametype.settings_schema()?,
+            config.flags.instagib,
+            input_settings,
+        )?;
+        config.flags.instagib = match settings.get("g_instagib") {
+            Some(CvarValue::Bool(value)) => value,
+            _ => unreachable!("engine instagib declaration"),
+        };
+        let global = match settings.get("g_knockback_scale") {
+            Some(CvarValue::Float(value)) => value as f32,
+            _ => unreachable!("engine knockback declaration"),
+        };
+        let self_knockback = match settings.get("g_self_knockback") {
+            Some(CvarValue::Float(value)) => value as f32,
+            _ => unreachable!("engine self-knockback declaration"),
+        };
+        let knockback = KnockbackScales::new(global, self_knockback).map_err(ServerError::new)?;
+        let mut filter = gametype.spawn_filter_with_settings(&settings)?;
         if config.flags.instagib {
             filter.spawn_pickups = false;
         }
@@ -285,28 +369,33 @@ impl Impl {
             })
             .collect();
 
+        let team_limit = filter.max_players_in_team as usize;
         let mut this = Self {
             sim,
-            movement_locked: false,
-            unlocked_stats: BTreeMap::new(),
+            movement_restriction: None,
             command_results: VecDeque::new(),
             initial_team_rejections: BTreeMap::new(),
             world,
             models,
             catalog: EntityCatalog::new(entities, catalog_models),
             filter,
+            team_limit,
+            team_change_rejected: false,
+            roster_policy_owned: false,
+            round_reset_epoch: None,
             gametype,
             gametype_rng: Rng::substream(config.seed, 0, 0x4754),
-            cvars: default_cvars(config.flags.instagib, knockback),
+            settings,
             slots: BTreeMap::new(),
             queued: VecDeque::new(),
-            pending_sim_events: Vec::new(),
-            pending_sim_event_revisions: Vec::new(),
+            pending_damage: Vec::new(),
             pending_timers: Vec::new(),
             pending_bot_events: Vec::new(),
             events: Vec::new(),
             kill_candidates: Vec::new(),
+            weapon_combos: WeaponComboTracker::default(),
             history: VecDeque::new(),
+            latest_bot_observations: BTreeMap::new(),
             fatal_error: None,
             frozen_options_schema: Vec::new(),
             in_init: false,
@@ -322,13 +411,24 @@ impl Impl {
             this.with_gametype_access(None, false, |program, context| program.init(context));
         this.in_init = false;
         init_result?;
+        this.round_reset_epoch = this.with_gametype_access(None, true, |program, context| {
+            program.round_reset_epoch(context)
+        })?;
         this.frozen_options_schema =
             this.with_gametype_access_for(None, None, true, true, |program, context| {
                 program.options_schema(context)
             })?;
         let initial = this.freeze_metadata(None, None, None)?;
-        this.history.push_back(initial);
+        this.commit_metadata(initial);
         Ok(this)
+    }
+
+    pub(crate) fn settings(&self) -> &EffectiveSettings {
+        &self.settings
+    }
+
+    pub(crate) fn flags(&self) -> qf_protocol::ServerFlags {
+        self.config.flags
     }
 
     pub(crate) fn add_human(&mut self, slot: SlotId, name: String, team: Team) -> ServerResult<()> {
@@ -464,38 +564,51 @@ impl Impl {
         Ok(())
     }
 
-    pub(crate) fn tick(&mut self, inputs: &[MatchInput]) -> ServerResult<()> {
+    pub(crate) fn tick(&mut self, inputs: &[MatchInput]) -> ServerResult<Arc<Publication>> {
         if let Some(error) = self.fatal_error() {
             return Err(error);
         }
 
         let first_event = self.events.len();
-        let publication = match (|| {
+        let (publication, reset_epoch) = match (|| {
             self.apply_queued_operations()?;
+            let previous_teams = self.roster_teams();
             self.apply_pending_damage()?;
             self.with_gametype_access(None, false, |program, context| program.tick(context))?;
+            if previous_teams != self.roster_teams() {
+                self.notify_roster_changed(true)?;
+            }
             self.apply_movement_locks()?;
-            let (fire_permissions, prestep_huds) = self.collect_fire_permissions()?;
-            let verified_carrier_slot = self.run_bots(&fire_permissions, &prestep_huds)?;
-            self.apply_inputs(inputs, &fire_permissions)?;
+            let reset_epoch = self.with_gametype_access(None, true, |program, context| {
+                program.round_reset_epoch(context)
+            })?;
+            let (actions, prestep_huds) = self.collect_action_permissions()?;
+            let verified_carrier_slot = self.run_bots(&actions, &prestep_huds)?;
+            self.apply_inputs(inputs, &actions)?;
             self.sim
                 .tick(self.world.as_ref(), self.models.as_ref())
                 .map_err(|error| ServerError::new(format!("simulation tick failed: {error:?}")))?;
-            self.freeze_metadata(
-                Some(&prestep_huds),
-                Some(&fire_permissions),
-                verified_carrier_slot,
-            )
+            self.reset_landed_weapon_combos()?;
+            let publication =
+                self.freeze_metadata(Some(&prestep_huds), Some(&actions), verified_carrier_slot)?;
+            Ok((publication, reset_epoch))
         })() {
             Ok(publication) => publication,
             Err(error) => return Err(self.poison(error)),
         };
 
-        if self
-            .history
-            .back()
-            .is_some_and(|previous| bomb_round_reset(previous, &publication))
-        {
+        let explicit_reset = matches!(
+            (self.round_reset_epoch, reset_epoch),
+            (Some(previous), Some(current)) if previous != current
+        );
+        let legacy_reset = self.round_reset_epoch.is_none()
+            && reset_epoch.is_none()
+            && self
+                .history
+                .back()
+                .is_some_and(|previous| bomb_round_reset(previous, &publication.frame));
+        self.round_reset_epoch = reset_epoch;
+        if explicit_reset || legacy_reset {
             let reset_stops = self.clear_active_world_loops();
             self.events.splice(first_event..first_event, reset_stops);
         }
@@ -504,31 +617,44 @@ impl Impl {
         for event in &self.events[first_event..] {
             self.update_active_world_loop(event);
         }
-        self.pending_sim_event_revisions = produced
-            .iter()
-            .map(|event| match event {
-                SimEvent::Damage(request)
-                    if matches!(
-                        request.cause,
-                        DamageCause::WorldFall | DamageCause::WorldLava
-                    ) =>
-                {
-                    self.slot_revisions.get(request.victim).copied()
-                }
-                _ => None,
-            })
-            .collect();
-        self.pending_sim_events = produced;
+        self.pending_damage = pending_damage_from_events(&produced, &self.slot_revisions);
         self.pending_timers.extend(self.sim.drain_due_timers());
         self.pending_timers
             .sort_by_key(|timer| (timer.id, timer.due_ms));
         self.pending_bot_events
             .extend(self.events[first_event..].iter().cloned());
-        self.history.push_back(publication);
+        Ok(self.commit_metadata(publication))
+    }
+
+    fn commit_metadata(&mut self, publication: FrozenMetadata) -> Arc<Publication> {
+        self.latest_bot_observations = publication.bots;
+        let frame = Arc::new(publication.frame);
+        self.history.push_back(Arc::clone(&frame));
         while self.history.len() > METADATA_HISTORY {
             self.history.pop_front();
         }
-        Ok(())
+        frame
+    }
+
+    pub(crate) fn latest_publication(&self) -> ServerResult<Arc<Publication>> {
+        if let Some(error) = self.fatal_error() {
+            return Err(error);
+        }
+        self.history
+            .back()
+            .cloned()
+            .ok_or_else(|| ServerError::new("no published frame"))
+    }
+
+    pub(crate) fn publication_at(&self, tick: u32) -> Option<Arc<Publication>> {
+        self.history
+            .iter()
+            .find(|frame| frame.server_tick == tick)
+            .cloned()
+    }
+
+    pub(crate) fn has_publication(&self, tick: u32) -> bool {
+        self.history.iter().any(|frame| frame.server_tick == tick)
     }
 
     pub(crate) fn frame(&self, base_tick: Option<u32>) -> ServerResult<PublishedFrame> {
@@ -540,20 +666,34 @@ impl Impl {
             .back()
             .ok_or_else(|| ServerError::new("no published frame"))?;
         let replication = base_tick
-            .filter(|tick| self.has_metadata_base(*tick, current.tick))
+            .filter(|tick| self.has_metadata_base(*tick, current.server_tick))
             .and_then(|tick| {
                 self.sim.collect_replication_delta(tick).map(|mut frame| {
                     frame.base_tick = Some(tick);
                     frame
                 })
             })
-            .unwrap_or_else(|| (*current.replication).clone());
+            .unwrap_or_else(|| current.replication.clone());
         Ok(PublishedFrame {
-            server_tick: current.tick,
+            server_tick: current.server_tick,
             replication,
             locals: current.locals.clone(),
             roster: current.roster.clone(),
-            roster_views: current.roster_views.clone(),
+            roster_views: Arc::new(
+                current
+                    .roster_disclosures
+                    .iter()
+                    .map(|(slot, disclosure)| {
+                        (
+                            *slot,
+                            RosterView::new(&current.roster, disclosure)
+                                .iter()
+                                .map(|entry| entry.to_owned())
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+            ),
             hud: current.hud.clone(),
             projectile_views: current.projectile_views.clone(),
         })
@@ -611,7 +751,7 @@ impl Impl {
     pub(crate) fn state_hash(&self) -> u64 {
         let mut hash = StateHasher::new();
         hash.u64(1);
-        hash.u64(self.sim.state_hash());
+        hash.u64(self.sim.map().state_hash_without_movement_backups());
         hash.u64(self.gametype.state_hash());
         hash.u64(self.gametype_rng.state());
         hash.u64(self.config.seed);
@@ -620,16 +760,45 @@ impl Impl {
         hash.bool(self.config.flags.cheats);
         hash.bool(self.config.flags.instagib);
         hash_filter(&mut hash, &self.filter);
-        hash.bool(self.movement_locked);
-        hash.u64(self.unlocked_stats.len() as u64);
-        for (&slot, stats) in &self.unlocked_stats {
-            hash.u8(slot);
-            hash_pmove_stats(&mut hash, stats);
+        if self.team_limit != self.filter.max_players_in_team as usize {
+            hash.str("effective_team_limit");
+            hash.u64(self.team_limit as u64);
         }
-        hash.u64(self.cvars.len() as u64);
-        for (key, value) in &self.cvars {
+        if self.roster_policy_owned {
+            hash.str("mode_owns_roster_readiness");
+        }
+        hash.bool(self.movement_restriction.is_some());
+        hash.u64(self.sim.map().iter_player_movement_backups().count() as u64);
+        for (slot, stats) in self.sim.map().iter_player_movement_backups() {
+            hash.u8(slot);
+            hash_pmove_stats(&mut hash, &stats);
+        }
+        hash.u64(self.settings.legacy().len() as u64);
+        for (key, value) in self.settings.legacy() {
             hash.str(key);
             hash.str(value);
+        }
+        let count = self.settings.mode_values().count();
+        if count != 0 {
+            hash.str("typed-match-settings-v1");
+            hash.u64(count as u64);
+            for (key, value) in self.settings.mode_values() {
+                hash.str(key);
+                match value {
+                    CvarValue::Bool(value) => {
+                        hash.u8(0);
+                        hash.bool(value);
+                    }
+                    CvarValue::Integer(value) => {
+                        hash.u8(1);
+                        hash.i64(value);
+                    }
+                    CvarValue::Float(value) => {
+                        hash.u8(2);
+                        hash.u64(value.to_bits());
+                    }
+                }
+            }
         }
         hash.u64(self.slots.len() as u64);
         for (&slot, record) in &self.slots {
@@ -653,46 +822,35 @@ impl Impl {
         for operation in &self.queued {
             hash_operation(&mut hash, operation);
         }
-        let damage_events = self
-            .pending_sim_events
-            .iter()
-            .filter(|event| matches!(event, SimEvent::Damage(_)))
-            .count();
-        hash.u64(damage_events as u64);
-        for (index, event) in self.pending_sim_events.iter().enumerate() {
-            if let SimEvent::Damage(request) = event {
-                hash.u64(request.victim as u64);
-                hash.bool(request.attacker.is_some());
-                if let Some(attacker) = request.attacker {
-                    hash.u64(attacker as u64);
-                }
-                hash.f32(request.amount);
-                hash.u8(match request.cause {
-                    qf_sim::combat::DamageCause::Weapon => 0,
-                    qf_sim::combat::DamageCause::Blast => 1,
-                    qf_sim::combat::DamageCause::Trigger => 2,
-                    qf_sim::combat::DamageCause::Crush => 3,
-                    qf_sim::combat::DamageCause::Telefrag => 4,
-                    qf_sim::combat::DamageCause::World => 5,
-                    qf_sim::combat::DamageCause::WorldFall => 6,
-                    qf_sim::combat::DamageCause::WorldLava => 7,
+        hash.u64(self.pending_damage.len() as u64);
+        for pending in &self.pending_damage {
+            let request = &pending.request;
+            hash.u64(request.victim as u64);
+            hash.bool(request.attacker.is_some());
+            if let Some(attacker) = request.attacker {
+                hash.u64(attacker as u64);
+            }
+            hash.f32(request.amount);
+            hash.u8(match request.cause {
+                qf_sim::combat::DamageCause::Weapon => 0,
+                qf_sim::combat::DamageCause::Blast => 1,
+                qf_sim::combat::DamageCause::Trigger => 2,
+                qf_sim::combat::DamageCause::Crush => 3,
+                qf_sim::combat::DamageCause::Telefrag => 4,
+                qf_sim::combat::DamageCause::World => 5,
+                qf_sim::combat::DamageCause::WorldFall => 6,
+                qf_sim::combat::DamageCause::WorldLava => 7,
+            });
+            if matches!(
+                request.cause,
+                DamageCause::WorldFall | DamageCause::WorldLava
+            ) {
+                let current = self.slot_revisions.get(request.victim).copied();
+                hash.u8(match (pending.life_revision, current) {
+                    (Some(revision), Some(current)) if revision == current => 1,
+                    (Some(_), Some(_)) => 2,
+                    _ => 0,
                 });
-                if matches!(
-                    request.cause,
-                    DamageCause::WorldFall | DamageCause::WorldLava
-                ) {
-                    let revision = self
-                        .pending_sim_event_revisions
-                        .get(index)
-                        .copied()
-                        .flatten();
-                    let current = self.slot_revisions.get(request.victim).copied();
-                    hash.u8(match (revision, current) {
-                        (Some(revision), Some(current)) if revision == current => 1,
-                        (Some(_), Some(_)) => 2,
-                        _ => 0,
-                    });
-                }
             }
         }
         hash.u64(self.pending_timers.len() as u64);
@@ -706,6 +864,46 @@ impl Impl {
         for event in &self.pending_bot_events {
             hash_net_event(&mut hash, event);
         }
+        let attributed = self
+            .pending_damage
+            .iter()
+            .filter(|pending| pending.request.weapon.is_some())
+            .count();
+        if attributed != 0 {
+            // Preserve the prior byte stream when no pending weapon is known.
+            hash.u64(0x5146_444d_475f_0001);
+            hash.u64(attributed as u64);
+            for (index, pending) in self.pending_damage.iter().enumerate() {
+                if let Some(weapon) = pending.request.weapon {
+                    hash.u64(index as u64);
+                    hash.u64(weapon.index() as u64);
+                }
+            }
+        }
+        if !self.weapon_combos.is_empty() {
+            hash.bytes(b"weapon-combo-state-v1");
+            let target_weapons: Vec<_> = self.weapon_combos.target_weapons().collect();
+            hash.u64(target_weapons.len() as u64);
+            for (attacker, victim, weapon) in target_weapons {
+                hash.u8(attacker);
+                hash.u8(victim);
+                hash.u8(weapon.index() as u8);
+            }
+            let last_hits: Vec<_> = self.weapon_combos.last_hits().collect();
+            hash.u64(last_hits.len() as u64);
+            for (attacker, victim, time_ms) in last_hits {
+                hash.u8(attacker);
+                hash.u8(victim);
+                hash.i64(time_ms);
+            }
+        }
+        if let Some(restriction) = self
+            .movement_restriction
+            .filter(|restriction| *restriction != MovementRestriction::LEGACY)
+        {
+            hash.bytes(b"movement-restriction");
+            hash.i64(i64::from(restriction.max_speed()));
+        }
         hash.finish()
     }
     pub(crate) fn slot_kind(&self, slot: SlotId) -> SlotKind {
@@ -715,7 +913,7 @@ impl Impl {
     }
 
     pub(crate) fn published_tick(&self) -> u32 {
-        self.history.back().map_or(0, |frame| frame.tick)
+        self.history.back().map_or(0, |frame| frame.server_tick)
     }
 
     fn fatal_error(&self) -> Option<ServerError> {
@@ -728,8 +926,7 @@ impl Impl {
         let message = error.to_string();
         self.fatal_error = Some(message.clone());
         self.queued.clear();
-        self.pending_sim_events.clear();
-        self.pending_sim_event_revisions.clear();
+        self.pending_damage.clear();
         self.pending_timers.clear();
         self.pending_bot_events.clear();
         self.events.clear();
@@ -774,9 +971,7 @@ impl Impl {
     }
 
     fn has_metadata_base(&self, base: u32, current: u32) -> bool {
-        current >= base
-            && current - base <= 256
-            && self.history.iter().any(|frame| frame.tick == base)
+        current >= base && current - base <= 256 && self.has_publication(base)
     }
 
     fn with_gametype_access<R>(
@@ -803,14 +998,18 @@ impl Impl {
                 models,
                 catalog,
                 gametype_rng,
-                cvars,
+                settings,
                 pending_timers,
                 events,
                 slot_revisions,
                 kill_candidates,
-                movement_locked,
+                weapon_combos,
+                movement_restriction,
                 gametype,
                 filter,
+                team_limit,
+                team_change_rejected,
+                slots,
                 in_init,
                 objective_sites,
                 ..
@@ -821,17 +1020,22 @@ impl Impl {
                 models: models.as_ref(),
                 catalog,
                 rng: gametype_rng,
-                cvars,
+                settings,
                 due_timers: pending_timers,
                 emitted: events,
                 slot_revisions,
                 kill_candidates,
+                weapon_combos,
                 attribution,
-                movement_locked,
+                movement_restriction,
                 read_only,
                 viewer_slot,
                 disallow_player_spatial,
                 team_based: filter.team_based,
+                team_limit,
+                declared_team_limit: filter.max_players_in_team as usize,
+                team_change_rejected,
+                slots,
                 in_init: *in_init,
                 objective_sites,
             };
@@ -852,13 +1056,28 @@ impl Impl {
         }
     }
 
+    fn reset_landed_weapon_combos(&mut self) -> ServerResult<()> {
+        let slots = self.sim.map().iter_player_slots().collect::<Vec<_>>();
+        for slot in slots {
+            if self
+                .sim
+                .map()
+                .try_player_read(slot)?
+                .is_some_and(|player| player.movement.ground_entity.is_some())
+            {
+                self.weapon_combos.reset_landed_target(slot);
+            }
+        }
+        Ok(())
+    }
+
     fn apply_pending_damage(&mut self) -> ServerResult<()> {
-        let events = std::mem::take(&mut self.pending_sim_events);
-        let revisions = std::mem::take(&mut self.pending_sim_event_revisions);
-        for (index, event) in events.iter().enumerate() {
-            let SimEvent::Damage(request) = event else {
-                continue;
-            };
+        let pending_damage = std::mem::take(&mut self.pending_damage);
+        for PendingDamage {
+            request,
+            life_revision,
+        } in pending_damage
+        {
             let Ok(victim) = u8::try_from(request.victim) else {
                 continue;
             };
@@ -870,7 +1089,7 @@ impl Impl {
                 DamageCause::WorldFall | DamageCause::WorldLava
             );
             if world_effect {
-                let Some(Some(snapshot_revision)) = revisions.get(index).copied() else {
+                let Some(snapshot_revision) = life_revision else {
                     return Err(ServerError::new(
                         "world damage is missing its victim revision",
                     ));
@@ -889,33 +1108,16 @@ impl Impl {
                 .attacker
                 .and_then(|slot| u8::try_from(slot).ok())
                 .filter(|slot| *slot < 64);
-            let weapon = events
-                .iter()
-                .find_map(|event| match event {
-                    SimEvent::Weapon(WeaponEvent::Damage {
-                        victim: source_victim,
-                        attacker: source_attacker,
-                        amount,
-                        weapon,
-                        ..
-                    }) if *source_victim == request.victim
-                        && Some(*source_attacker) == request.attacker
-                        && amount.to_bits() == request.amount.to_bits() =>
-                    {
-                        Some(*weapon)
-                    }
-                    _ => None,
-                })
-                .unwrap_or_else(|| {
-                    attacker
-                        .and_then(|slot| {
-                            self.sim
-                                .map()
-                                .inventory(slot)
-                                .and_then(|inventory| inventory.selected())
-                        })
-                        .unwrap_or(WeaponId::Gunblade)
-                });
+            let weapon = request.weapon.unwrap_or_else(|| {
+                attacker
+                    .and_then(|slot| {
+                        self.sim
+                            .map()
+                            .inventory(slot)
+                            .and_then(|inventory| inventory.selected())
+                    })
+                    .unwrap_or(WeaponId::Gunblade)
+            });
             let attribution = DamageAttribution { attacker, weapon };
             self.with_gametype_access(Some(attribution), false, |program, context| {
                 program.on_damage(context, victim, attacker, request.amount, request.cause)
@@ -926,45 +1128,91 @@ impl Impl {
 
     fn apply_movement_locks(&mut self) -> ServerResult<()> {
         for &slot in self.slots.keys() {
-            let locked = self.sim.map().try_player_read(slot)?.is_some_and(|player| {
-                !player.team.is_spectator() && (self.movement_locked || !player.alive)
+            let restriction = self.sim.map().try_player_read(slot)?.and_then(|player| {
+                (!player.team.is_spectator())
+                    .then_some(
+                        self.movement_restriction
+                            .or_else(|| (!player.alive).then_some(MovementRestriction::LEGACY)),
+                    )
+                    .flatten()
             });
-            set_player_movement_locked(&mut self.sim, &mut self.unlocked_stats, slot, locked);
+            self.sim
+                .map_mut()
+                .set_player_movement_restriction(slot, restriction);
         }
         Ok(())
     }
 
-    fn collect_fire_permissions(
+    fn collect_action_permissions(
         &mut self,
-    ) -> ServerResult<(BTreeMap<u8, bool>, BTreeMap<u8, HudValues>)> {
+    ) -> ServerResult<(BTreeMap<u8, SampledActions>, BTreeMap<u8, HudValues>)> {
         self.gametype.begin_read_batch();
-        let result = self.collect_fire_permissions_in_batch();
+        let result = self.collect_action_permissions_in_batch();
         self.gametype.end_read_batch();
         result
     }
 
-    fn collect_fire_permissions_in_batch(
+    fn collect_action_permissions_in_batch(
         &mut self,
-    ) -> ServerResult<(BTreeMap<u8, bool>, BTreeMap<u8, HudValues>)> {
+    ) -> ServerResult<(BTreeMap<u8, SampledActions>, BTreeMap<u8, HudValues>)> {
         let slots = self.slots.keys().copied().collect::<Vec<_>>();
         let mut permissions = BTreeMap::new();
         let mut huds = BTreeMap::new();
         for slot in slots {
-            let hud = self.with_gametype_access_for(
-                Some(slot),
-                None,
-                true,
-                false,
-                |program, context| program.hud(context, slot),
-            )?;
-            let allowed = self.sim.map().try_player_read(slot)?.is_some_and(|player| {
-                hud_bool(&hud, "can_shoot")
-                    && authoritative_can_shoot(player.team, player.alive, self.sim.noclip(slot))
-            });
-            permissions.insert(slot, allowed);
+            let (actions, hud) = self.sample_player_actions(slot)?;
+            permissions.insert(slot, actions);
             huds.insert(slot, hud);
         }
         Ok((permissions, huds))
+    }
+
+    fn sample_player_actions(&mut self, slot: u8) -> ServerResult<(SampledActions, HudValues)> {
+        let (requested, mut hud) =
+            self.with_gametype_access_for(Some(slot), None, true, false, |program, context| {
+                Ok((
+                    program.action_permissions(context, slot)?,
+                    program.hud(context, slot)?,
+                ))
+            })?;
+        let explicit = requested.is_some();
+        let requested = requested.unwrap_or_else(|| ActionPermissions {
+            can_shoot: hud_bool(&hud, "can_shoot"),
+            can_ready: matches!(hud_string(&hud, "match_state"), "warmup" | "countdown")
+                && (self
+                    .slots
+                    .get(&slot)
+                    .is_none_or(|record| record.kind != SlotKind::Bot)
+                    || self.roster_policy_owned
+                    || self.has_active_human()),
+            ready: hud_bool(&hud, "ready"),
+        });
+        let player = self.sim.map().try_player_read(slot)?;
+        let effective = ActionPermissions {
+            can_shoot: requested.can_shoot
+                && player.is_some_and(|player| {
+                    authoritative_can_shoot(player.team, player.alive, self.sim.noclip(slot))
+                }),
+            can_ready: requested.can_ready
+                && player.is_some_and(|player| !player.team.is_spectator()),
+            ready: requested.ready,
+        };
+        let actions = SampledActions {
+            effective,
+            explicit,
+        };
+        actions.apply_hud(&mut hud);
+        Ok((actions, hud))
+    }
+
+    fn has_active_human(&self) -> bool {
+        self.slots.iter().any(|(&slot, record)| {
+            record.kind == SlotKind::Human
+                && self
+                    .sim
+                    .map()
+                    .get_player(usize::from(slot))
+                    .is_some_and(|player| player.team.is_playing())
+        })
     }
 
     fn live_roster_player(&self, slot: u8) -> Option<PlayerRead<'_>> {
@@ -1002,15 +1250,15 @@ impl Impl {
 
     fn run_bots(
         &mut self,
-        fire_permissions: &BTreeMap<u8, bool>,
+        actions: &BTreeMap<u8, SampledActions>,
         huds: &BTreeMap<u8, HudValues>,
     ) -> ServerResult<Option<u8>> {
         profiling::scope!("qf-server::match::pre_step_bots");
         let queued_events = std::mem::take(&mut self.pending_bot_events);
         let has_observation = self
-            .history
-            .back()
-            .is_some_and(|frame| frame.bots.keys().any(|slot| self.slots.contains_key(slot)));
+            .latest_bot_observations
+            .keys()
+            .any(|slot| self.slots.contains_key(slot));
         if !has_observation {
             return Ok(find_verified_carrier_slot(
                 huds,
@@ -1022,17 +1270,11 @@ impl Impl {
         }
 
         let mut observations = self
-            .history
-            .back()
-            .map(|frame| {
-                frame
-                    .bots
-                    .iter()
-                    .filter(|(slot, _)| self.slots.contains_key(*slot))
-                    .map(|(&slot, snapshot)| (slot, snapshot.clone()))
-                    .collect::<BTreeMap<_, _>>()
-            })
-            .unwrap_or_default();
+            .latest_bot_observations
+            .iter()
+            .filter(|(slot, _)| self.slots.contains_key(*slot))
+            .map(|(&slot, snapshot)| (slot, snapshot.clone()))
+            .collect::<BTreeMap<_, _>>();
         let projections = self.live_player_projections();
         let verified_carrier_slot = find_verified_carrier_slot(
             huds,
@@ -1051,7 +1293,8 @@ impl Impl {
                 let Some(recipient) = projections.get(&slot) else {
                     continue;
                 };
-                let can_shoot = fire_permissions.get(&slot).copied().unwrap_or(false);
+                let sampled = actions.get(&slot).copied().unwrap_or_default();
+                let effective = sampled.effective;
                 let mut values = huds.get(&slot).cloned().unwrap_or_default();
                 let mut objectives = self.with_gametype_access_for(
                     Some(slot),
@@ -1071,21 +1314,17 @@ impl Impl {
                     &mut values,
                     &mut objectives,
                 );
-                values.insert("can_shoot".into(), Value::Bool(can_shoot));
+                sampled.apply_hud(&mut values);
+                let (ready, can_ready) = sampled.bot_readiness(recipient.team, &values);
                 snapshot
                     .values
-                    .insert("can_shoot".into(), ScriptValue::Bool(can_shoot));
-                snapshot.values.insert(
-                    "is_ready".into(),
-                    ScriptValue::Bool(hud_bool(&values, "ready")),
-                );
-                snapshot.values.insert(
-                    "can_ready".into(),
-                    ScriptValue::Bool(
-                        !recipient.team.is_spectator()
-                            && matches!(hud_string(&values, "match_state"), "warmup" | "countdown"),
-                    ),
-                );
+                    .insert("can_shoot".into(), ScriptValue::Bool(effective.can_shoot));
+                snapshot
+                    .values
+                    .insert("is_ready".into(), ScriptValue::Bool(ready));
+                snapshot
+                    .values
+                    .insert("can_ready".into(), ScriptValue::Bool(can_ready));
                 snapshot
                     .values
                     .insert("hud".into(), ScriptValue::Map(bot_hud_map(&values)));
@@ -1169,15 +1408,18 @@ impl Impl {
                 slot,
                 decision.walk,
                 decision.weapon,
-                fire_permissions.get(&slot).copied().unwrap_or(false),
+                actions
+                    .get(&slot)
+                    .is_some_and(|action| action.effective.can_shoot),
             )?;
         }
         Ok(verified_carrier_slot)
     }
+
     fn apply_inputs(
         &mut self,
         inputs: &[MatchInput],
-        fire_permissions: &BTreeMap<u8, bool>,
+        actions: &BTreeMap<u8, SampledActions>,
     ) -> ServerResult<()> {
         let mut selected: BTreeMap<u8, (u32, WalkCommand, PlayerInput)> = BTreeMap::new();
         for input in inputs {
@@ -1213,7 +1455,9 @@ impl Impl {
                 slot,
                 walk,
                 weapon,
-                fire_permissions.get(&slot).copied().unwrap_or(false),
+                actions
+                    .get(&slot)
+                    .is_some_and(|action| action.effective.can_shoot),
             )?;
         }
         for (&slot, record) in &self.slots {
@@ -1242,7 +1486,7 @@ impl Impl {
         let player = self.sim.map().try_player_read(slot)?;
         let prior_angles = player.map_or(ViewAngles::ZERO, |p| p.movement.view_angles);
         let movement_locked = player.is_some_and(|player| {
-            !player.team.is_spectator() && (self.movement_locked || !player.alive)
+            !player.team.is_spectator() && (self.movement_restriction.is_some() || !player.alive)
         });
         let sanitized_walk = sanitize_walk(walk, prior_angles, movement_locked);
         let mut sanitized_weapon = weapon;
@@ -1265,6 +1509,32 @@ impl Impl {
     }
 
     fn publish_sim_events(&mut self, produced: &[SimEvent]) {
+        let mut lasergun_shots = std::collections::BTreeSet::new();
+        let mut lasergun_hits = std::collections::BTreeSet::new();
+        for event in produced {
+            match event {
+                SimEvent::Weapon(WeaponEvent::Fired {
+                    player,
+                    weapon: WeaponId::Lasergun,
+                    ..
+                }) => {
+                    lasergun_shots.insert(*player);
+                }
+                SimEvent::Weapon(WeaponEvent::Damage {
+                    attacker,
+                    weapon: WeaponId::Lasergun,
+                    ..
+                }) => {
+                    lasergun_hits.insert(*attacker);
+                }
+                _ => {}
+            }
+        }
+        for attacker in lasergun_shots.difference(&lasergun_hits) {
+            if let Ok(attacker) = u8::try_from(*attacker) {
+                self.weapon_combos.reset_lasergun_for(attacker);
+            }
+        }
         for event in produced {
             match event {
                 SimEvent::Weapon(event) => self.events.push(NetGameEvent::Weapon(event.clone())),
@@ -1316,10 +1586,6 @@ impl Impl {
                 SimEvent::Damage(_) => {}
             }
         }
-    }
-
-    fn trace_los(&self, start: Vec3, end: Vec3, movers: &[qf_sim::entities::MoverPose]) -> bool {
-        self.trace_fraction(start, end, movers) >= 1.0
     }
 }
 
@@ -1624,33 +1890,6 @@ fn validate_name(name: &str) -> ServerResult<()> {
     }
 }
 
-fn default_cvars(instagib: bool, knockback: KnockbackScales) -> BTreeMap<String, String> {
-    let mut cvars: BTreeMap<_, _> = [
-        ("g_bomb_roundtime", "60"),
-        ("g_bomb_bombtimer", "30"),
-        ("g_bomb_armtime", "4"),
-        ("g_bomb_defusetime", "7"),
-        ("g_bomb_carriers", "1"),
-        ("g_bomb_spawnprotection", "3"),
-        ("g_scorelimit", "16"),
-        ("g_timelimit", "0"),
-        ("g_allow_falldamage", "1"),
-        ("g_instagib", if instagib { "1" } else { "0" }),
-    ]
-    .into_iter()
-    .map(|(key, value)| (key.to_owned(), value.to_owned()))
-    .collect();
-    cvars.insert(
-        "g_knockback_scale".to_owned(),
-        format!("{:?}", knockback.global()),
-    );
-    cvars.insert(
-        "g_self_knockback".to_owned(),
-        format!("{:?}", knockback.self_knockback()),
-    );
-    cvars
-}
-
 fn slot_kind_tag(kind: SlotKind) -> u8 {
     match kind {
         SlotKind::Empty => 0,
@@ -1701,6 +1940,22 @@ fn hash_filter(hash: &mut StateHasher, filter: &MapSpawnFilter) {
     hash.bool(filter.team_based);
     hash.bool(filter.spawn_pickups);
     hash.i64(i64::from(filter.max_players_in_team));
+    let legacy_category = if !filter.team_based {
+        MapCategory::FreeForAll
+    } else if filter.max_players_in_team == 1 {
+        MapCategory::Duel
+    } else {
+        MapCategory::Team
+    };
+    if filter.map_category() != legacy_category || filter.teammate_stun() == filter.team_based {
+        hash.str("mode-policy-v1");
+        hash.u8(match filter.map_category() {
+            MapCategory::FreeForAll => 0,
+            MapCategory::Duel => 1,
+            MapCategory::Team => 2,
+        });
+        hash.bool(filter.teammate_stun());
+    }
 }
 
 fn hash_pmove_stats(hash: &mut StateHasher, stats: &PmoveStats) {
@@ -1721,6 +1976,21 @@ fn hash_pmove_stats(hash: &mut StateHasher, stats: &PmoveStats) {
 }
 
 fn hash_net_event(hash: &mut StateHasher, event: &NetGameEvent) {
+    if let NetGameEvent::Weapon(WeaponEvent::Damage {
+        victim,
+        attacker,
+        weapon,
+        amount,
+    }) = event
+    {
+        // Internal-only damage cannot be encoded on the wire; zero is not a wire-message length.
+        hash.u64(0);
+        hash.u64(*victim as u64);
+        hash.u64(*attacker as u64);
+        hash.u64(weapon.index() as u64);
+        hash.f32(*amount);
+        return;
+    }
     let message = S2CReliable::Events {
         server_tick: 0,
         events: vec![event.clone()],

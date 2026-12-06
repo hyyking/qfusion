@@ -115,7 +115,13 @@ impl MapEntities {
 
     /// Hash of all simulated entity state, independent of spawn layout and query order.
     pub fn state_hash(&self) -> u64 {
-        hash::state_hash(&self.world)
+        hash::state_hash(&self.world, true)
+    }
+
+    /// Legacy match-hash input. The match must hash actor backups and its rule separately.
+    #[doc(hidden)]
+    pub fn state_hash_without_movement_backups(&self) -> u64 {
+        hash::state_hash(&self.world, false)
     }
 
     /// Counts unsupported or uninstantiated classnames found while spawning.
@@ -200,6 +206,7 @@ impl MapEntities {
                 attacker,
                 amount,
                 cause,
+                weapon: None,
             })
     }
 
@@ -316,15 +323,24 @@ impl MapEntities {
                 std::mem::take(&mut outbox.sounds),
             )
         };
+        let mut first_weapon = BTreeMap::new();
         for event in weapons {
             let request = match event {
                 crate::combat::WeaponEvent::Damage {
                     victim,
                     attacker,
                     amount,
-                    ..
+                    weapon,
                 } => {
+                    // Legacy attribution chooses the first equal fact, not necessarily this hit.
+                    let weapon = *first_weapon
+                        .entry((victim, attacker, amount.to_bits()))
+                        .or_insert(weapon);
                     self.player_damage_request(victim, Some(attacker), amount, DamageCause::Weapon)
+                        .map(|mut request| {
+                            request.weapon = Some(weapon);
+                            request
+                        })
                 }
                 _ => None,
             };

@@ -30,12 +30,12 @@ fn team_of(targets: &TargetQuery<'_, '_>, target: CombatTarget) -> Option<crate:
         .find_map(|row| (usize::from(row.slot.0) == slot).then_some(row.team.0))
 }
 
-fn is_team_damage(
-    team_based: bool,
+fn suppress_teammate_stun(
+    suppress: bool,
     owner_team: Option<crate::combat::Team>,
     victim_team: Option<crate::combat::Team>,
 ) -> bool {
-    team_based
+    suppress
         && owner_team.is_some()
         && victim_team.is_some()
         && owner_team == victim_team
@@ -93,7 +93,8 @@ pub(super) fn apply_instant_hit(
             };
             let owner_team = team_of(targets, CombatTarget::Player(owner));
             let victim_team = team_of(targets, target);
-            let team_damage = is_team_damage(policy.team_based, owner_team, victim_team);
+            let team_damage =
+                suppress_teammate_stun(policy.suppress_teammate_stun, owner_team, victim_team);
             let Ok(mut row) = targets.get_mut(entity) else {
                 return;
             };
@@ -248,7 +249,8 @@ pub(super) fn splash_on_targets(
         let target = CombatTarget::Player(usize::from(slot));
         let CombatTarget::Player(victim) = target;
         let victim_team = team_of(targets, target);
-        let team_damage = is_team_damage(policy.team_based, owner_team, victim_team);
+        let team_damage =
+            suppress_teammate_stun(policy.suppress_teammate_stun, owner_team, victim_team);
         let knockback_value = scaled_knockback(effect.knockback, policy.knockback.global());
         let Ok(mut row) = targets.get_mut(entity) else {
             continue;
@@ -438,7 +440,8 @@ fn apply_shockwave_corona(
             continue;
         }
         let direction = (hitbox.origin - projectile.origin).normalized_or(Vec3::ZERO);
-        let team_damage = is_team_damage(policy.team_based, owner_team, Some(row.team.0));
+        let team_damage =
+            suppress_teammate_stun(policy.suppress_teammate_stun, owner_team, Some(row.team.0));
         let victim = usize::from(slot);
         let Ok(mut row) = targets.get_mut(entity) else {
             continue;

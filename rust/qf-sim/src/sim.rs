@@ -46,7 +46,7 @@ pub enum SimEvent {
         /// Predicted movement event and its legacy parameter.
         event: PredictedEvent,
     },
-    /// A normalized request to apply player damage.
+    /// A normalized request to apply player damage, with weapon attribution when known.
     Damage(DamageRequest),
     /// A player transitioned from alive to dead after applying damage.
     Killed {

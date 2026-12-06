@@ -32,7 +32,7 @@ use winit::event::{ElementState, MouseButton, MouseScrollDelta};
 use winit::keyboard::{Key, KeyCode, NamedKey};
 
 use crate::command::{ClientCommand, CommandQueue, InputContext};
-use crate::config::keybinds::Keybinds;
+use crate::config::keybinds::{Binding, BindingAction, Keybinds};
 
 use super::state::{InputState, SENSITIVITY_STEP};
 
@@ -71,12 +71,9 @@ pub enum MenuNavKey {
 #[allow(clippy::too_many_arguments)]
 /// Route one keyboard event into held state and queued client commands.
 ///
-/// In game context, a physical key updates gameplay state before commands are routed. UI contexts
-/// retain only modifier keys for global shortcuts; gameplay keys never enter held state. In menu
-/// context, only F11, Alt+Enter, Shift+Escape, and F9 are routed; character keybinds and gameplay actions
-/// are not.  In game context, the method additionally routes Escape, sensitivity `+`/`-`,
-/// weapon digits/wheel-independent weapon keys, and configurable character commands.
-/// Repeated and released key events do not create one-shot commands.
+/// In game context, a physical key updates held state and routes its configured binding. UI
+/// contexts retain only modifier keys for global shortcuts; gameplay bindings are not routed
+/// while a menu is active. Repeated and released key events do not create one-shot commands.
 ///
 /// The `Console` context receives no routes from this function.
 pub fn route_keyboard_input(
@@ -91,7 +88,7 @@ pub fn route_keyboard_input(
 ) {
     if let Some(code) = code {
         if context == InputContext::Game {
-            state.update_physical_key(code, element_state);
+            state.update_physical_key_with_keybinds(code, element_state, keybinds);
         } else if matches!(
             code,
             KeyCode::ShiftLeft
@@ -131,32 +128,58 @@ pub fn route_keyboard_input(
     }
 
     match logical {
-        Key::Named(NamedKey::F11) => queue.push(ClientCommand::ToggleFullscreen),
+        Key::Named(NamedKey::F11) => {
+            queue.push(ClientCommand::ToggleFullscreen);
+            return;
+        }
         Key::Named(NamedKey::Enter) if state.alt_held() => {
-            queue.push(ClientCommand::ToggleFullscreen)
+            queue.push(ClientCommand::ToggleFullscreen);
+            return;
         }
         Key::Named(NamedKey::Escape) => {
-            if state.shift_held() {
-                queue.push(ClientCommand::Quit);
+            queue.push(if state.shift_held() {
+                ClientCommand::Quit
             } else {
-                queue.push(ClientCommand::OpenPauseMenu);
-            }
+                ClientCommand::OpenPauseMenu
+            });
+            return;
         }
-        Key::Character(key) if key.as_ref() == "+" || key.as_ref() == "=" => {
+        Key::Character(key)
+            if (key.as_ref() == "+" || key.as_ref() == "=")
+                && code.is_none_or(|code| code == KeyCode::Equal) =>
+        {
             let sensitivity = state.adjust_sensitivity(SENSITIVITY_STEP);
             queue.push(ClientCommand::AdjustSensitivity(sensitivity));
+            return;
         }
-        Key::Character(key) if key.as_ref() == "-" || key.as_ref() == "_" => {
+        Key::Character(key)
+            if (key.as_ref() == "-" || key.as_ref() == "_")
+                && code.is_none_or(|code| code == KeyCode::Minus) =>
+        {
             let sensitivity = state.adjust_sensitivity(-SENSITIVITY_STEP);
             queue.push(ClientCommand::AdjustSensitivity(sensitivity));
+            return;
         }
-        Key::Named(NamedKey::F9) => queue.push(ClientCommand::ToggleRecording),
-        Key::Character(typed) if !state.weapon_input.select_key(typed.as_ref()) => {
-            if let Some(command) = keybinds.command_for(typed.as_ref()) {
-                queue.push(command);
-            }
+        Key::Named(NamedKey::F9) => {
+            queue.push(ClientCommand::ToggleRecording);
+            return;
         }
         _ => {}
+    }
+    let action = code
+        .and_then(|code| keybinds.action_for_binding(Binding::Keyboard(code)))
+        .or_else(|| {
+            if code.is_none() {
+                match logical {
+                    Key::Character(typed) => keybinds.binding_action_for(typed.as_ref()),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        });
+    if let Some(action) = action {
+        route_binding_action(action, state, keybinds, queue);
     }
 }
 
@@ -197,21 +220,41 @@ pub fn route_mouse_input(
     element_state: ElementState,
     ui_active: bool,
 ) {
-    match button {
-        MouseButton::Left => {
-            if element_state == ElementState::Pressed && !state.mouse_grabbed {
-                // The host window performs the actual grab; state consumers mark grabbing afterward.
-            }
-            state.weapon_input.set_fire(
-                element_state == ElementState::Pressed && state.mouse_grabbed && !ui_active,
-            );
-        }
-        MouseButton::Right => {
-            state.set_special_held(
-                element_state == ElementState::Pressed && state.mouse_grabbed && !ui_active,
-            );
-        }
-        _ => {}
+    let keybinds = Keybinds::default();
+    let mut queue = CommandQueue::default();
+    route_mouse_input_with_bindings(
+        state,
+        button,
+        element_state,
+        ui_active,
+        &keybinds,
+        &mut queue,
+    );
+}
+
+/// Route a mouse button using the active binding map.
+pub fn route_mouse_input_with_bindings(
+    state: &mut InputState,
+    button: MouseButton,
+    element_state: ElementState,
+    ui_active: bool,
+    keybinds: &Keybinds,
+    queue: &mut CommandQueue,
+) {
+    if ui_active {
+        return;
+    }
+    if state.mouse_grabbed && element_state == ElementState::Pressed {
+        state.pressed_mouse_buttons.insert(button);
+    } else {
+        state.pressed_mouse_buttons.remove(&button);
+    }
+    state.refresh_bound_actions(keybinds);
+    if state.mouse_grabbed
+        && element_state == ElementState::Pressed
+        && let Some(action) = keybinds.action_for_binding(Binding::Mouse(button))
+    {
+        route_binding_action(action, state, keybinds, queue);
     }
 }
 
@@ -221,6 +264,19 @@ pub fn route_mouse_input(
 /// vertical value directly; pixel deltas divide vertical pixels by 40 and round to whole
 /// weapon steps.  Positive wheel lines move the cycle in the negative direction.
 pub fn route_mouse_wheel(state: &mut InputState, delta: MouseScrollDelta, ui_active: bool) {
+    let keybinds = Keybinds::default();
+    let mut queue = CommandQueue::default();
+    route_mouse_wheel_with_bindings(state, delta, ui_active, &keybinds, &mut queue);
+}
+
+/// Route a mouse-wheel input using the active binding map.
+pub fn route_mouse_wheel_with_bindings(
+    state: &mut InputState,
+    delta: MouseScrollDelta,
+    ui_active: bool,
+    keybinds: &Keybinds,
+    queue: &mut CommandQueue,
+) {
     if !state.mouse_grabbed || ui_active {
         return;
     }
@@ -228,7 +284,44 @@ pub fn route_mouse_wheel(state: &mut InputState, delta: MouseScrollDelta, ui_act
         MouseScrollDelta::LineDelta(_, y) => y,
         MouseScrollDelta::PixelDelta(position) => position.y as f32 / 40.0,
     };
-    state.weapon_input.cycle(-(lines.round() as i32));
+    let steps = lines.round() as i32;
+    if steps == 0 {
+        return;
+    }
+    let binding = if lines > 0.0 {
+        Binding::WheelUp
+    } else {
+        Binding::WheelDown
+    };
+    if let Some(action) = keybinds.action_for_binding(binding) {
+        match action {
+            BindingAction::NextWeapon => state.weapon_input.cycle(steps.saturating_abs()),
+            BindingAction::PreviousWeapon => state.weapon_input.cycle(-steps.saturating_abs()),
+            _ => route_binding_action(action, state, keybinds, queue),
+        }
+    }
+}
+
+fn route_binding_action(
+    action: BindingAction,
+    state: &mut InputState,
+    keybinds: &Keybinds,
+    queue: &mut CommandQueue,
+) {
+    match action {
+        BindingAction::NextWeapon => state.weapon_input.cycle(1),
+        BindingAction::PreviousWeapon => state.weapon_input.cycle(-1),
+        BindingAction::SelectWeapon(_) => {
+            if let Some(digit) = action.weapon_digit() {
+                state.weapon_input.select_key(&digit.to_string());
+            }
+        }
+        _ => {
+            if let Some(command) = keybinds.command_for_action(action) {
+                queue.push(command);
+            }
+        }
+    }
 }
 
 /// Store a Winit cursor position, casting doubles to the input state's `f32` screen coordinates.
@@ -506,5 +599,125 @@ mod tests {
         assert!(!state.weapon_input.peek().fire);
         assert!(!state.peek_action_edges().0);
         assert!(!state.peek_action_edges().1);
+    }
+
+    #[test]
+    fn configured_keyboard_mouse_and_wheel_bindings_drive_gameplay() {
+        let mut binds = Keybinds::default();
+        binds
+            .bind(BindingAction::MoveForward, Binding::Keyboard(KeyCode::KeyI))
+            .unwrap();
+        binds
+            .bind(
+                BindingAction::SelectWeapon(2),
+                Binding::Keyboard(KeyCode::KeyQ),
+            )
+            .unwrap();
+        binds
+            .bind(BindingAction::Special, Binding::Keyboard(KeyCode::KeyE))
+            .unwrap();
+        binds
+            .bind(BindingAction::Fire, Binding::Mouse(MouseButton::Middle))
+            .unwrap();
+        binds
+            .bind(BindingAction::NextWeapon, Binding::WheelUp)
+            .unwrap();
+
+        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        let mut queue = CommandQueue::default();
+        route_keyboard_input(
+            &mut state,
+            &binds,
+            InputContext::Game,
+            Some(KeyCode::KeyI),
+            &Key::Character("i".into()),
+            ElementState::Pressed,
+            false,
+            &mut queue,
+        );
+        assert_eq!(
+            state
+                .step_frame_input_with_keybinds(std::time::Duration::ZERO, 0, true, true, &binds,)
+                .forward,
+            1.0
+        );
+
+        route_keyboard_input(
+            &mut state,
+            &binds,
+            InputContext::Game,
+            Some(KeyCode::KeyQ),
+            &Key::Character("q".into()),
+            ElementState::Pressed,
+            false,
+            &mut queue,
+        );
+        assert_eq!(
+            state.weapon_input.peek().select,
+            qf_sim::combat::WeaponId::ALL.get(2).copied()
+        );
+
+        route_keyboard_input(
+            &mut state,
+            &binds,
+            InputContext::Game,
+            Some(KeyCode::KeyE),
+            &Key::Character("e".into()),
+            ElementState::Pressed,
+            false,
+            &mut queue,
+        );
+        assert!(state.right_mouse_down);
+        assert!(state.peek_action_edges_with_keybinds(&binds).1);
+
+        state.set_grab_state(true);
+        route_mouse_input_with_bindings(
+            &mut state,
+            MouseButton::Middle,
+            ElementState::Pressed,
+            false,
+            &binds,
+            &mut queue,
+        );
+        assert!(state.weapon_input.is_firing());
+        route_mouse_wheel_with_bindings(
+            &mut state,
+            MouseScrollDelta::LineDelta(0.0, 1.0),
+            false,
+            &binds,
+            &mut queue,
+        );
+        assert_eq!(state.weapon_input.peek().cycle, 1);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn numpad_plus_binding_is_not_swallowed_by_sensitivity_shortcut() {
+        let mut binds = Keybinds::default();
+        binds
+            .bind(
+                BindingAction::Client(crate::config::keybinds::Action::DropBomb),
+                Binding::Keyboard(KeyCode::NumpadAdd),
+            )
+            .unwrap();
+        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        let commands = translate_keyboard_input(
+            &mut state,
+            &binds,
+            InputContext::Game,
+            Some(KeyCode::NumpadAdd),
+            &Key::Character("+".into()),
+            ElementState::Pressed,
+            false,
+        );
+
+        assert_eq!(
+            commands,
+            vec![ClientCommand::GameCommand {
+                name: "drop".into(),
+                args: String::new(),
+            }]
+        );
+        assert_eq!(state.sensitivity, 3.0);
     }
 }

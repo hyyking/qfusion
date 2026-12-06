@@ -1,6 +1,6 @@
-//! User configuration paths, audio settings, and configurable character key bindings.
+//! User configuration paths, audio settings, and configurable input bindings.
 //!
-//! [`crate::config::keybinds`] loads TOML character bindings and translates typed characters into
+//! [`crate::config::keybinds`] loads TOML keyboard, mouse, and wheel bindings and translates inputs into
 //! [`crate::command::ClientCommand`] values.  [`crate::config::paths`] derives the platform-specific
 //! QFusion configuration directory and the HUD, audio, and keybind file locations.
 

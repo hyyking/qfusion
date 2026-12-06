@@ -140,10 +140,12 @@ pub(super) fn install(world: &mut World) {
 }
 
 pub(super) fn shots(world: &World) -> Vec<Projectile> {
-    projectile_views(world)
-        .into_iter()
-        .map(|view| view.projectile)
-        .collect()
+    let Some(mut query) = world.try_query_filtered::<&Shot, With<ShotAssets>>() else {
+        return Vec::new();
+    };
+    let mut shots: Vec<_> = query.iter(world).map(|shot| shot.0.clone()).collect();
+    shots.sort_unstable_by_key(|shot| shot.id);
+    shots
 }
 
 pub(super) fn projectile_views(world: &World) -> Vec<ProjectileView> {

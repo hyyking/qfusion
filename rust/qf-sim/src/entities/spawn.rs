@@ -16,7 +16,7 @@ use qf_content::bsp::entities::Entity as LumpEntity;
 use super::components::{
     Classname, Enabled, EntityAssets, EntitySkin, EntityVisible, Level, LumpIndex, MoverSoundComp,
     Occupants, Outbox, PendingTouches, PickupItem, Placement, Player, Registry, SimRng,
-    SpeakerComp, Think, ThinkKind, Timing, TouchKind, UseKind, Volume,
+    SpeakerComp, TargetName, Think, ThinkKind, Timing, TouchKind, UseKind, Volume,
 };
 use super::parse::{
     atof, atoi, class_is, freed_at_spawn, links_of, movedir, passes_spawn_filter, placement_of,
@@ -81,7 +81,7 @@ pub(super) fn spawn_all_into<M: BrushModels + ?Sized>(
     world.init_resource::<super::timers::DueTimers>();
     world.insert_resource(super::timers::TimerClock(Some(0)));
     world.insert_resource(super::components::CombatPolicy {
-        team_based: filter.team_based,
+        suppress_teammate_stun: !filter.teammate_stun(),
         ..Default::default()
     });
     world.init_resource::<Player>();
@@ -109,16 +109,18 @@ pub(super) fn spawn_all_into<M: BrushModels + ?Sized>(
     for (index, entity) in lump.iter().enumerate() {
         let references = qf_content::assets::entity_models::models_for_entity(entity);
         let spawned = match entity.get("classname") {
-            Some(classname) if alive[index] => Some(
-                world
-                    .spawn((
-                        LumpIndex(index),
-                        Classname(classname.to_ascii_lowercase()),
-                        links_of(entity),
-                        placement_of(entity),
-                    ))
-                    .id(),
-            ),
+            Some(classname) if alive[index] => {
+                let mut spawned = world.spawn((
+                    LumpIndex(index),
+                    Classname(classname.to_ascii_lowercase()),
+                    links_of(entity),
+                    placement_of(entity),
+                ));
+                if let Some(name) = entity.get("targetname") {
+                    spawned.insert(TargetName(name.to_owned()));
+                }
+                Some(spawned.id())
+            }
             _ => None,
         };
         if !references.is_empty() {
@@ -263,7 +265,9 @@ impl<M: BrushModels + ?Sized> Spawner<'_, M> {
                 spectator_only: spawnflags & SPAWNFLAG_TELEPORTER_SPECTATOR != 0,
             }),
             "target_speaker" => match crate::sound::Speaker::from_entity(self.index, self.entity) {
-                Ok(Some(speaker)) => {
+                Ok(Some(mut speaker)) => {
+                    // ECS targeting owns the inbound name on TargetName.
+                    speaker.targetname = None;
                     let mut entity = self.world.entity_mut(self.ecs);
                     entity.insert(SpeakerComp(speaker));
                     if self.entity.get("targetname").is_some() {

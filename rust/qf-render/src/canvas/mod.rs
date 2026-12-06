@@ -245,6 +245,8 @@ pub struct HudQuad {
     pub team_colors: Option<[[f32; 4]; 2]>,
     /// Blend preset or custom factors.
     pub blend: HudBlend,
+    /// Preserve source-image aspect ratio inside the destination bounds.
+    pub preserve_aspect: bool,
 }
 
 impl HudQuad {
@@ -347,6 +349,12 @@ pub struct StyledText {
 pub struct HudModelDraw {
     /// Ordered model asset names, resolved by the HUD model renderer.
     pub models: Vec<String>,
+    /// Optional skin name applied to IQM models.
+    pub skin: Option<String>,
+    /// Optional player animation configuration used to select an IQM frame lazily.
+    pub animation_config: Option<String>,
+    /// Elapsed preview animation time in seconds.
+    pub animation_time_seconds: f32,
     /// Optional shader name replacing the models' normal shader.
     pub shader_override: Option<String>,
     /// X coordinate in screen pixels supplied to the HUD model renderer.
@@ -359,6 +367,8 @@ pub struct HudModelDraw {
     pub h: f32,
     /// Model yaw in degrees.
     pub yaw_degrees: f32,
+    /// MD3 or IQM animation frame to render.
+    pub frame: usize,
 }
 
 /// A CPU-side HUD draw command.
@@ -448,6 +458,31 @@ impl Canvas {
         );
     }
 
+    /// Appends an image quad fitted inside its bounds without distorting its aspect ratio.
+    pub fn draw_pic_fit(
+        &mut self,
+        shader: impl Into<String>,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        color: [f32; 4],
+    ) {
+        self.commands.push(HudDrawCmd::Pic(HudQuad {
+            shader: shader.into(),
+            x,
+            y,
+            w,
+            h,
+            uv: [0.0, 0.0, 1.0, 1.0],
+            rotation: 0.0,
+            color,
+            team_colors: None,
+            blend: HudBlend::Alpha,
+            preserve_aspect: true,
+        }));
+    }
+
     /// Appends a configurable picture quad command.
     ///
     /// `uv` is `[u0, v0, u1, v1]` in normalized texture coordinates and
@@ -479,6 +514,7 @@ impl Canvas {
             color,
             team_colors,
             blend,
+            preserve_aspect: false,
         }));
     }
 
@@ -856,12 +892,16 @@ mod tests {
     fn model_draws_are_retained_until_canvas_clear() {
         let draw = HudModelDraw {
             models: vec!["models/test/base.md3".into()],
+            skin: None,
+            animation_config: None,
+            animation_time_seconds: 0.0,
             shader_override: None,
             x: 1.0,
             y: 2.0,
             w: 3.0,
             h: 4.0,
             yaw_degrees: 45.0,
+            frame: 0,
         };
         let mut canvas = Canvas::default();
         canvas.draw_model(draw.clone());

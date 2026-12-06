@@ -226,3 +226,42 @@ fn failed_reload_keeps_the_active_script_and_is_bounded() {
     );
     assert_eq!(host.script_hash(), original_hash);
 }
+
+#[test]
+fn reload_preserves_frozen_settings_and_spawn_policy() {
+    let source = r#"
+        fn cvar_schema() {
+            [#{key:"mode_duel",type:"bool",unit:"flag","default":false}]
+        }
+        fn spawn_filter(s) {
+            #{mode_tag:"reload",team_based:true,spawn_pickups:false,max_players_in_team:2,
+              map_category:if s.mode_duel { "duel" } else { "team" }}
+        }
+        fn init(g) { this.version = 1; }
+        fn tick(g) {}
+    "#;
+    let mut host = host(source);
+    let effective = EffectiveSettings::resolve(
+        host.settings_schema().unwrap(),
+        false,
+        crate::settings::MatchSettings::new(),
+    )
+    .unwrap();
+    host.spawn_filter_with_settings(&effective).unwrap();
+    let mut access = NoopAccess;
+    let mut context = GametypeContext::new(&mut access);
+    host.init(&mut context).unwrap();
+    let original = host.script_hash();
+
+    let changed_schema = source.replace("\"default\":false", "\"default\":true");
+    let error = host.reload(&mut context, &changed_schema).unwrap_err();
+    assert!(error.to_string().contains("frozen startup settings"));
+    let changed_policy = source.replace("max_players_in_team:2", "max_players_in_team:1");
+    let error = host.reload(&mut context, &changed_policy).unwrap_err();
+    assert!(error.to_string().contains("frozen spawn policy"));
+    assert_eq!(host.script_hash(), original);
+
+    let compatible = source.replace("this.version = 1", "this.version = 2");
+    host.reload(&mut context, &compatible).unwrap();
+    assert_ne!(host.script_hash(), original);
+}

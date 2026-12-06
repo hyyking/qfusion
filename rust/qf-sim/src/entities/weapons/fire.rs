@@ -247,7 +247,7 @@ pub(in crate::entities) fn step_weapon_state_and_fire(
         &Walker,
         &mut Inventory,
         &mut WeaponCmd,
-        &Noclip,
+        Has<Noclip>,
         &mut FiringLaser,
         &mut LastFiredWeapon,
     )>,
@@ -277,7 +277,7 @@ pub(in crate::entities) fn step_weapon_state_and_fire(
             continue;
         }
         let Some(weapon) = advance_shooter_weapon(&mut inventory, &mut command.0, dt_ms) else {
-            update_laser_state(&mut firing_laser, &command, &inventory, noclip.0);
+            update_laser_state(&mut firing_laser, &command, &inventory, noclip);
             continue;
         };
         if !target_order_ready {
@@ -310,6 +310,6 @@ pub(in crate::entities) fn step_weapon_state_and_fire(
         if last_fired.0 != Some(weapon) {
             last_fired.0 = Some(weapon);
         }
-        update_laser_state(&mut firing_laser, &command, &inventory, noclip.0);
+        update_laser_state(&mut firing_laser, &command, &inventory, noclip);
     }
 }

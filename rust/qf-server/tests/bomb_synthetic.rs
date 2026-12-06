@@ -1,12 +1,16 @@
 mod common;
 
-use common::{Harness, bomb_map, entity, model, origin_entity, test_match, walk, world_models};
+use common::{
+    Harness, bomb_map, entity, model, origin_entity, test_match, test_match_with_settings, walk,
+    world_models,
+};
 use qf_math::Vec3;
 use qf_protocol::{GametypeHudWire, NetGameEvent};
 use qf_server::{
     ServerResult,
     bot::{BotContext, BotDecision, BotProgram},
     gametype::{BOMB_SCRIPT, ScriptValue},
+    settings::MatchSettings,
 };
 use qf_sim::{
     combat::{PlayerInput, Team, WeaponId},
@@ -386,14 +390,6 @@ fn a_jump_pad_speed_above_the_plant_limit_keeps_the_bomb_carried() {
 fn round_state_resets_and_role_swap_keeps_mapped_spawn_pools_through_round_seventeen() {
     let fast_script = BOMB_SCRIPT
         .replace(
-            "cvar_float(g, \"g_bomb_roundtime\", 60.0)",
-            "cvar_float(g, \"g_bomb_roundtime\", 0.008)",
-        )
-        .replace(
-            "cvar_float(g, \"g_countdown_time\", 5.0)",
-            "cvar_float(g, \"g_countdown_time\", 0.008)",
-        )
-        .replace(
             "now - this.state_since >= 5000",
             "now - this.state_since >= 8",
         )
@@ -457,7 +453,17 @@ fn round_state_resets_and_role_swap_keeps_mapped_spawn_pools_through_round_seven
         point(4_940.0, 4_940.0, 440.0),
         point(5_060.0, 5_060.0, 560.0),
     );
-    let mut h = Harness::new(test_match(&fast_script, &map, &models, world, 15));
+    let mut settings = MatchSettings::new();
+    settings.set("g_bomb_roundtime", "0.008").unwrap();
+    settings.set("g_countdown_time", "0.008").unwrap();
+    let mut h = Harness::new(test_match_with_settings(
+        &fast_script,
+        &map,
+        &models,
+        world,
+        15,
+        settings,
+    ));
     h.add_human(0, "alpha-one", Team::Alpha);
     h.add_human(1, "alpha-two", Team::Alpha);
     h.add_human(2, "beta-one", Team::Beta);
@@ -1167,24 +1173,8 @@ impl BotProgram for RoundEndCarrierProbe {
     }
 }
 
-fn round_end_script(timeout_round: bool) -> String {
-    let mut script = BOMB_SCRIPT
-        .replace(
-            "round: ms(cvar_float(g, \"g_bomb_roundtime\", 60.0)),",
-            "round: 60000,",
-        )
-        .replace(
-            "time_limit: ms(cvar_float(g, \"g_timelimit\", 0.0) * 60.0),",
-            "time_limit: 12000,",
-        );
-    if timeout_round {
-        script = script.replace("round: 60000,", "round: 160,");
-    }
-    script
-}
-
 fn round_end_tracking_harness(
-    script: &str,
+    timeout_round: bool,
     seed: u64,
 ) -> (Harness, BTreeMap<u8, RoundEndObservations>, u8, u8) {
     let entities = bomb_map(
@@ -1195,12 +1185,18 @@ fn round_end_tracking_harness(
     );
     let world =
         common::SyntheticWorld::with_wall(point(400.0, -100.0, 0.0), point(450.0, 150.0, 180.0));
-    let mut h = Harness::new(test_match(
-        script,
+    let mut settings = MatchSettings::new();
+    settings.set("g_timelimit", "0.2").unwrap();
+    if timeout_round {
+        settings.set("g_bomb_roundtime", "0.16").unwrap();
+    }
+    let mut h = Harness::new(test_match_with_settings(
+        BOMB_SCRIPT,
         &entities,
         &world_models(false),
         world,
         seed,
+        settings,
     ));
     let mut observations = BTreeMap::new();
     for (slot, name, walk_when_carrying) in [
@@ -1386,7 +1382,7 @@ fn walk_round_end_through_postmatch(
 #[test]
 fn carried_bomb_origin_tracks_walking_carrier_through_elimination_finished_post_and_postmatch() {
     let (mut h, observations, hidden_enemy, visible_enemy) =
-        round_end_tracking_harness(&round_end_script(false), 0xD3F3);
+        round_end_tracking_harness(false, 0xD3F3);
     assert_eq!(h.bomb_hud(0).round_state, "round");
 
     assert!(h.command(hidden_enemy, "suicide", ""));
@@ -1411,7 +1407,7 @@ fn carried_bomb_origin_tracks_walking_carrier_through_elimination_finished_post_
 #[test]
 fn carried_bomb_origin_tracks_walking_carrier_through_timeout_finished_post_and_postmatch() {
     let (mut h, observations, hidden_enemy, visible_enemy) =
-        round_end_tracking_harness(&round_end_script(true), 0xD3F4);
+        round_end_tracking_harness(true, 0xD3F4);
     assert_eq!(h.bomb_hud(0).round_state, "round");
 
     let mut round_finished = None;

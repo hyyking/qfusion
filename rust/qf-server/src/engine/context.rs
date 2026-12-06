@@ -9,24 +9,22 @@ use qf_math::Vec3;
 use qf_protocol::{NetGameEvent, SlotId};
 use qf_sim::{
     combat::{Team, WeaponId},
-    entities::{FiredSimTimer, MoverWorld, PlayerRead, SimTimerSpec, TimerId},
+    entities::{FiredSimTimer, MovementRestriction, MoverWorld, PlayerRead, SimTimerSpec, TimerId},
     movement::{
         bsp_world::BspWorld,
-        pmove::{
-            CONTENTS_SOLID, PMFEAT_DASH, PMFEAT_JUMP, PMFEAT_WALLJUMP, PmTrace, PmoveStats,
-            PmoveWorld,
-        },
+        pmove::{CONTENTS_SOLID, PLAYER_STAND_MAXS, PLAYER_STAND_MINS, PmTrace, PmoveWorld},
         walk::WalkCommand,
     },
     rng::Rng,
     sim::Sim,
 };
 
-use super::{GameModels, GameWorld};
+use super::{GameModels, GameWorld, SlotKind, awards::WeaponComboTracker, facade::SlotRecord};
 use crate::{
     ServerError, ServerResult,
     bot::{BotAccess, BotContext, BotDecision},
-    gametype::{GametypeAccess, GametypeContext, ScriptValue},
+    gametype::{GametypeAccess, GametypeContext, ScriptValue, movement_restriction},
+    settings::{CvarValue, EffectiveSettings},
 };
 
 const MAX_COORDINATE: f64 = 1.0e9;
@@ -56,17 +54,22 @@ pub(crate) struct GameAccess<'a> {
     pub(crate) models: &'a dyn GameModels,
     pub(crate) catalog: &'a crate::gametype::EntityCatalog,
     pub(crate) rng: &'a mut Rng,
-    pub(crate) cvars: &'a BTreeMap<String, String>,
+    pub(crate) settings: &'a EffectiveSettings,
     pub(crate) due_timers: &'a mut Vec<FiredSimTimer>,
     pub(crate) emitted: &'a mut Vec<NetGameEvent>,
     pub(crate) slot_revisions: &'a mut [u64; qf_protocol::types::MAX_SLOTS as usize],
     pub(crate) kill_candidates: &'a mut Vec<(u8, Option<u8>, WeaponId)>,
+    pub(crate) weapon_combos: &'a mut WeaponComboTracker,
     pub(crate) attribution: Option<DamageAttribution>,
-    pub(crate) movement_locked: &'a mut bool,
+    pub(crate) movement_restriction: &'a mut Option<MovementRestriction>,
     pub(crate) read_only: bool,
     pub(crate) viewer_slot: Option<u8>,
     pub(crate) disallow_player_spatial: bool,
     pub(crate) team_based: bool,
+    pub(crate) team_limit: &'a mut usize,
+    pub(crate) declared_team_limit: usize,
+    pub(crate) team_change_rejected: &'a mut bool,
+    pub(crate) slots: &'a BTreeMap<u8, SlotRecord>,
     pub(crate) in_init: bool,
     pub(crate) objective_sites: &'a mut Vec<(String, Vec3)>,
 }
@@ -79,10 +82,7 @@ impl<'a> GameAccess<'a> {
     }
 
     fn set_movement_locked(&mut self, locked: bool) {
-        if *self.movement_locked == locked {
-            return;
-        }
-        *self.movement_locked = locked;
+        *self.movement_restriction = locked.then_some(MovementRestriction::LEGACY);
     }
 
     fn ensure_mutable(&self, name: &str) -> ServerResult<()> {
@@ -191,8 +191,19 @@ impl<'a> GameAccess<'a> {
         *revision = revision.wrapping_add(1);
     }
 
-    fn set_team(&mut self, slot: u8, team: Team) -> ServerResult<()> {
-        if self.player(slot)?.is_some_and(|player| player.team != team) {
+    fn set_team(&mut self, slot: u8, team: Team) -> ServerResult<bool> {
+        let Some(previous_team) = self.player(slot)?.map(|player| player.team) else {
+            return Ok(false);
+        };
+        if !team_available(self.sim, self.team_based, *self.team_limit, slot, team)? {
+            *self.team_change_rejected = true;
+            self.emitted.push(NetGameEvent::Announcement {
+                text: team_full_message(team).into(),
+            });
+            return Ok(false);
+        }
+        *self.team_change_rejected = false;
+        if previous_team != team {
             self.bump_slot_revision(slot);
         }
         let _ = self
@@ -204,7 +215,7 @@ impl<'a> GameAccess<'a> {
                     player.alive = false;
                 }
             });
-        Ok(())
+        Ok(true)
     }
 
     fn set_float(&mut self, slot: u8, value: f32, health: bool) -> ServerResult<()> {
@@ -229,14 +240,51 @@ impl<'a> GameAccess<'a> {
         {
             let applied =
                 (health_before - health_after).max(0.0) + (armor_before - armor_after).max(0.0);
-            self.emit_damage_feedback(slot, applied)?;
+            self.emit_damage_feedback(slot, applied, false)?;
         }
         Ok(())
     }
 
-    fn emit_damage_feedback(&mut self, victim: u8, applied_damage: f32) -> ServerResult<()> {
+    fn emit_damage_feedback(
+        &mut self,
+        victim: u8,
+        applied_damage: f32,
+        killed: bool,
+    ) -> ServerResult<()> {
         if !applied_damage.is_finite() || applied_damage <= 0.0 {
+            if killed {
+                self.weapon_combos.clear_target(victim);
+            }
             return Ok(());
+        }
+        let mut combo_award = None;
+        let mut tracked_hit = false;
+        if let Some(attribution) = self.attribution
+            && let Some(attacker) = attribution.attacker
+            && attacker != victim
+        {
+            let time_ms = self.time_ms();
+            let attacker_player = self.player(attacker)?;
+            let victim_player = self.player(victim)?;
+            let valid_hit = match (attacker_player, victim_player) {
+                (Some(attacker_player), Some(victim_player)) => {
+                    let teammates = self.team_based
+                        && attacker_player.team == victim_player.team
+                        && attacker_player.team.is_playing();
+                    !teammates
+                }
+                _ => false,
+            };
+            if valid_hit {
+                tracked_hit = true;
+                combo_award = self
+                    .weapon_combos
+                    .record_hit(attacker, victim, attribution.weapon, time_ms, killed)
+                    .map(|classification| (attacker, classification));
+            }
+        }
+        if killed && !tracked_hit {
+            self.weapon_combos.clear_target(victim);
         }
         let victim_id = SlotId::new(victim).map_err(|error| ServerError::new(error.to_string()))?;
         if let Ok(event) = NetGameEvent::victim_damage_feedback(victim_id, applied_damage) {
@@ -261,6 +309,14 @@ impl<'a> GameAccess<'a> {
         {
             self.emitted.push(event);
         }
+        if let Some((attacker, classification)) = combo_award {
+            let player =
+                SlotId::new(attacker).map_err(|error| ServerError::new(error.to_string()))?;
+            self.emitted.push(NetGameEvent::Award {
+                player,
+                classification,
+            });
+        }
         Ok(())
     }
 
@@ -280,6 +336,7 @@ impl<'a> GameAccess<'a> {
                     .map(|v| self.slot(v, "victim"))
                     .transpose()?
                     .ok_or_else(|| ServerError::new("killed event requires victim"))?;
+                self.weapon_combos.clear_target(victim);
                 let attacker = fields
                     .get("attacker")
                     .map(|v| expect_int(v, "attacker"))
@@ -320,37 +377,44 @@ impl<'a> GameAccess<'a> {
     }
 }
 
-pub(crate) fn set_player_movement_locked(
-    sim: &mut Sim,
-    unlocked_stats: &mut BTreeMap<u8, PmoveStats>,
+pub(crate) fn team_available(
+    sim: &Sim,
+    team_based: bool,
+    limit: usize,
     slot: u8,
-    locked: bool,
-) {
-    let Some(player) = sim.map().player(slot) else {
-        return;
-    };
-    let stats = if locked {
-        let std::collections::btree_map::Entry::Vacant(entry) = unlocked_stats.entry(slot) else {
-            return;
-        };
-        let mut stats = player.state.stats;
-        entry.insert(stats);
-        stats.features &= !(PMFEAT_JUMP | PMFEAT_DASH | PMFEAT_WALLJUMP);
-        stats.max_speed = 100;
-        stats.dash_speed = 0;
-        stats
-    } else {
-        let Some(mut stats) = unlocked_stats.remove(&slot) else {
-            return;
-        };
-        stats.knockback = player.state.stats.knockback;
-        stats.stun = player.state.stats.stun;
-        stats
-    };
-    let mut player = player.clone();
-    player.state.stats = stats;
-    sim.map_mut().set_player_preserving_teleport(slot, player);
+    team: Team,
+) -> ServerResult<bool> {
+    if !team_based || !team.is_playing() || limit == 0 {
+        return Ok(true);
+    }
+    if sim
+        .map()
+        .try_player_read(slot)?
+        .is_some_and(|player| player.team == team)
+    {
+        return Ok(true);
+    }
+    let mut count = 0;
+    for candidate in sim.map().iter_player_slots() {
+        if sim
+            .map()
+            .try_player_read(candidate)?
+            .is_some_and(|player| player.team == team)
+        {
+            count += 1;
+        }
+    }
+    Ok(count < limit)
 }
+
+pub(crate) fn team_full_message(team: Team) -> &'static str {
+    match team {
+        Team::Alpha => "Team Alpha is FULL",
+        Team::Beta => "Team Beta is FULL",
+        Team::Spectator => "Team Spectator is FULL",
+    }
+}
+
 impl GametypeAccess for GameAccess<'_> {
     fn set_in_init(&mut self, in_init: bool) {
         self.in_init = in_init;
@@ -379,7 +443,26 @@ impl GametypeAccess for GameAccess<'_> {
             }
             "cvar" => {
                 let key = expect_string(&args[0], "key")?;
-                String(self.cvars.get(&key).cloned().unwrap_or_default())
+                String(
+                    self.settings
+                        .legacy()
+                        .get(&key)
+                        .cloned()
+                        .unwrap_or_default(),
+                )
+            }
+            "setting" => {
+                let key = expect_string(&args[0], "key")?;
+                match self.settings.get(&key) {
+                    Some(CvarValue::Bool(value)) => Bool(value),
+                    Some(CvarValue::Integer(value)) => Int(value),
+                    Some(CvarValue::Float(value)) => Float(value),
+                    None => {
+                        return Err(ServerError::new(format!(
+                            "unknown declared startup setting `{key}`"
+                        )));
+                    }
+                }
             }
             "entities_by_classname" | "entities_by_targetname" => {
                 let key = expect_string(&args[0], "name")?;
@@ -398,11 +481,17 @@ impl GametypeAccess for GameAccess<'_> {
                 )
             }
             "explosives" => Array(self.catalog.explosives(&expect_string(&args[0], "target")?)),
-            "trace" => {
+            "trace" | "trace_standing" => {
                 let start = expect_vec3(&args[0], "start")?;
                 let end = expect_vec3(&args[1], "end")?;
-                let mins = expect_vec3(&args[2], "mins")?;
-                let maxs = expect_vec3(&args[3], "maxs")?;
+                let (mins, maxs) = if name == "trace_standing" {
+                    (PLAYER_STAND_MINS, PLAYER_STAND_MAXS)
+                } else {
+                    (
+                        expect_vec3(&args[2], "mins")?,
+                        expect_vec3(&args[3], "maxs")?,
+                    )
+                };
                 validate_bounds(mins, maxs)?;
                 let trace = self.spatial_trace(start, end, mins, maxs);
                 let mut fields = BTreeMap::new();
@@ -414,6 +503,13 @@ impl GametypeAccess for GameAccess<'_> {
                 fields.insert("normal".into(), vec3_value(trace.plane_normal));
                 fields.insert("start_solid".into(), Bool(trace.start_solid));
                 Map(fields)
+            }
+            "standing_bounds" => {
+                let origin = expect_vec3(&args[0], "origin")?;
+                Map(BTreeMap::from([
+                    ("mins".into(), vec3_value(origin + PLAYER_STAND_MINS)),
+                    ("maxs".into(), vec3_value(origin + PLAYER_STAND_MAXS)),
+                ]))
             }
             "los" => {
                 let start = expect_vec3(&args[0], "start")?;
@@ -478,15 +574,29 @@ impl GametypeAccess for GameAccess<'_> {
                     })
                     .collect(),
             ),
-            "team" | "alive" | "is_spectator" => {
+            "team" | "alive" | "is_spectator" | "is_bot" => {
                 let slot = self.slot(&args[0], "id")?;
                 let player = self.player(slot)?;
                 match name {
                     "team" => Int(player.map_or(2, |player| player.team.index() as i64)),
                     "alive" => Bool(player.is_some_and(|player| player.alive)),
                     "is_spectator" => Bool(player.is_none_or(|player| player.team.is_spectator())),
+                    "is_bot" => Bool(
+                        self.slots
+                            .get(&slot)
+                            .is_some_and(|record| record.kind == SlotKind::Bot),
+                    ),
                     _ => unreachable!(),
                 }
+            }
+            "can_join_team" => {
+                let slot = self.slot(&args[0], "id")?;
+                let team = Team::from_index(expect_int(&args[1], "team")?)
+                    .ok_or_else(|| ServerError::new("team must be 0..=2"))?;
+                Bool(
+                    self.player(slot)?.is_some()
+                        && team_available(self.sim, self.team_based, *self.team_limit, slot, team)?,
+                )
             }
             "origin" | "velocity" | "forward" | "health" | "armor" => {
                 let slot = self.slot(&args[0], "id")?;
@@ -562,17 +672,39 @@ impl GametypeAccess for GameAccess<'_> {
                 }
                 Unit
             }
-            "set_team" => {
+            "set_team" | "try_set_team" => {
                 let slot = self.slot(&args[0], "id")?;
                 let team = Team::from_index(expect_int(&args[1], "team")?)
                     .ok_or_else(|| ServerError::new("team must be 0..=2"))?;
-                self.set_team(slot, team)?;
+                let accepted = self.set_team(slot, team)?;
+                if name == "try_set_team" {
+                    Bool(accepted)
+                } else {
+                    Unit
+                }
+            }
+            "set_team_limit" => {
+                if !self.in_init {
+                    return Err(ServerError::new(
+                        "`g.set_team_limit` is only available in init",
+                    ));
+                }
+                let requested = usize::try_from(expect_int(&args[0], "limit")?)
+                    .ok()
+                    .filter(|limit| *limit <= 64)
+                    .ok_or_else(|| ServerError::new("team limit must be in 0..=64"))?;
+                *self.team_limit = match (self.declared_team_limit, requested) {
+                    (declared, 0) => declared,
+                    (0, requested) => requested,
+                    (declared, requested) => declared.min(requested),
+                };
                 Unit
             }
             "spawn_at" => {
                 let slot = self.slot(&args[0], "id")?;
                 let origin = expect_vec3(&args[1], "origin")?;
                 let yaw = expect_number(&args[2], "yaw")? as f32;
+                self.weapon_combos.clear_target(slot);
                 self.sim.map_mut().reset_player_weapon_reactions(slot);
                 self.sim.set_alive(slot, true);
                 if self.player(slot)?.is_some() {
@@ -588,6 +720,7 @@ impl GametypeAccess for GameAccess<'_> {
                 if self.player(slot)?.is_some_and(|player| player.alive) {
                     self.bump_slot_revision(slot);
                 }
+                self.weapon_combos.clear_target(slot);
                 self.sim.set_alive(slot, false);
                 Unit
             }
@@ -628,7 +761,7 @@ impl GametypeAccess for GameAccess<'_> {
                         },
                     )
                     .unwrap_or(0.0);
-                self.emit_damage_feedback(slot, applied_damage)?;
+                self.emit_damage_feedback(slot, applied_damage, killed)?;
                 if killed {
                     self.bump_slot_revision(slot);
                     let attribution = self.attribution.unwrap_or(DamageAttribution {
@@ -704,6 +837,10 @@ impl GametypeAccess for GameAccess<'_> {
             "set_movement_locked" => {
                 let locked = expect_bool(&args[0], "locked")?;
                 self.set_movement_locked(locked);
+                Unit
+            }
+            "set_movement_restriction" => {
+                *self.movement_restriction = Some(movement_restriction(&args[0])?);
                 Unit
             }
             "set_stat" => {
@@ -824,6 +961,8 @@ fn is_mutating(name: &str) -> bool {
         name,
         "register_objective_site"
             | "set_team"
+            | "try_set_team"
+            | "set_team_limit"
             | "spawn_at"
             | "ghost"
             | "set_noclip"
@@ -835,6 +974,7 @@ fn is_mutating(name: &str) -> bool {
             | "select_weapon"
             | "set_infinite_ammo"
             | "set_movement_locked"
+            | "set_movement_restriction"
             | "set_stat"
             | "set_world_model"
             | "clear_world_model"
@@ -855,7 +995,7 @@ fn validate_gametype_args(name: &str, args: &[ScriptValue]) -> ServerResult<()> 
         ("now" | "players" | "clear_timers" | "take_due_timers" | "reset_movers", []) => true,
         ("rand", [Int(n)]) => *n > 0,
         (
-            "cvar" | "entities_by_classname" | "entities_by_targetname" | "explosives",
+            "cvar" | "setting" | "entities_by_classname" | "entities_by_targetname" | "explosives",
             [String(_)],
         ) => true,
         ("trace", [_, _, _, _])
@@ -863,19 +1003,19 @@ fn validate_gametype_args(name: &str, args: &[ScriptValue]) -> ServerResult<()> 
         | ("radius_damage", [_, _, _, _])
         | ("set_world_model", [_, _, _, _])
         | ("schedule_timer", [Int(_), Int(_), String(_), Int(_)]) => true,
-        ("los", [_, _])
+        ("los" | "trace_standing", [_, _])
         | ("stat", [_, String(_)])
-        | ("set_team", [_, Int(_)])
+        | ("set_team" | "try_set_team" | "can_join_team", [_, Int(_)])
         | ("set_noclip" | "set_infinite_ammo", [_, Bool(_)])
         | ("set_health" | "set_armor" | "apply_damage", [_, _])
         | ("select_weapon", [_, String(_)])
         | ("set_stat", [_, String(_), Int(_)])
         | ("cancel_timer" | "destroy_mover" | "use_entity", [Int(_)])
         | ("emit", [String(_), Map(_)]) => true,
-        ("in_world", [_])
+        ("in_world" | "standing_bounds", [_])
         | (
-            "team" | "alive" | "is_spectator" | "origin" | "velocity" | "forward" | "health"
-            | "armor" | "ghost" | "clear_weapons" | "clear_world_model",
+            "team" | "alive" | "is_spectator" | "is_bot" | "origin" | "velocity" | "forward"
+            | "health" | "armor" | "ghost" | "clear_weapons" | "clear_world_model",
             [_],
         ) => true,
 
@@ -883,6 +1023,11 @@ fn validate_gametype_args(name: &str, args: &[ScriptValue]) -> ServerResult<()> 
         ("spawn_at", [_, _, _]) | ("give_weapon", [_, String(_), Int(_)]) => true,
         ("register_objective_site", [String(_), _]) => true,
         ("set_movement_locked", [Bool(_)]) => true,
+        ("set_team_limit", [Int(limit)]) => (0..=64).contains(limit),
+        ("set_movement_restriction", [value]) => {
+            movement_restriction(value)?;
+            true
+        }
         _ => false,
     };
     if !valid {
@@ -899,6 +1044,7 @@ fn validate_gametype_result(name: &str, value: &ScriptValue) -> ServerResult<()>
         "now" | "rand" | "stat" | "schedule_timer" => matches!(value, Int(_)),
         "team" => matches!(value, Int(value) if (0..=2).contains(value)),
         "cvar" => matches!(value, String(_)),
+        "setting" => matches!(value, Bool(_) | Int(_) | Float(_)),
         "entities_by_classname"
         | "entities_by_targetname"
         | "explosives"
@@ -906,13 +1052,16 @@ fn validate_gametype_result(name: &str, value: &ScriptValue) -> ServerResult<()>
         | "radius_damage"
         | "take_due_timers"
         | "players" => matches!(value, Array(_)),
-        "trace" => matches!(value, Map(_)),
-        "los" | "in_world" | "box_overlaps" | "alive" | "is_spectator" | "cancel_timer"
-        | "destroy_mover" | "apply_damage" => matches!(value, Bool(_)),
+        "trace" | "trace_standing" | "standing_bounds" => matches!(value, Map(_)),
+        "los" | "in_world" | "box_overlaps" | "alive" | "is_spectator" | "is_bot"
+        | "can_join_team" | "try_set_team" | "cancel_timer" | "destroy_mover" | "apply_damage" => {
+            matches!(value, Bool(_))
+        }
         "origin" | "velocity" | "forward" => matches!(value, Array(values) if values.len() == 3),
         "health" | "armor" => matches!(value, Float(_) | Int(_)),
         "register_objective_site"
         | "set_team"
+        | "set_team_limit"
         | "spawn_at"
         | "ghost"
         | "set_noclip"
@@ -923,6 +1072,7 @@ fn validate_gametype_result(name: &str, value: &ScriptValue) -> ServerResult<()>
         | "select_weapon"
         | "set_infinite_ammo"
         | "set_movement_locked"
+        | "set_movement_restriction"
         | "set_stat"
         | "set_world_model"
         | "clear_world_model"

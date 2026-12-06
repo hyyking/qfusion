@@ -7,7 +7,7 @@ use super::super::components::{Alive, Damageable, Hitbox, Slot};
 use super::super::player_read::{PlayerRead, PlayerReadError, PlayerRow, indexed_player};
 use super::{
     Armor, Health, MaxHealth, MovementLock, Noclip, PlayerStats, SLOT_CAPACITY, SlotIndex, TeamC,
-    Walker, default_walker, entity_of, refresh_noclip_players, registered_players, spawn,
+    Walker, default_walker, entity_of, registered_players, spawn,
 };
 pub(crate) fn add_roster_player(world: &mut World, team: Team) -> usize {
     if !world.contains_resource::<MovementLock>() {
@@ -35,9 +35,10 @@ pub(crate) fn add_roster_player(world: &mut World, team: Team) -> usize {
         Armor(0.0),
         Inventory::default(),
         PlayerStats::default(),
-        Noclip(team.is_spectator()),
     ));
-    refresh_noclip_players(world);
+    if team.is_spectator() {
+        world.entity_mut(entity).insert(Noclip);
+    }
     usize::from(slot)
 }
 
@@ -103,7 +104,7 @@ pub(crate) fn with_player_mut<R>(
     if player.team.is_spectator() {
         player.alive = false;
     }
-    let current_noclip = world.get::<Noclip>(entity).is_some_and(|noclip| noclip.0);
+    let current_noclip = world.get::<Noclip>(entity).is_some();
     let desired_noclip = if player.team.is_spectator() {
         true
     } else if previous_team.is_spectator() {
@@ -114,11 +115,12 @@ pub(crate) fn with_player_mut<R>(
     let damageable = player.alive && !desired_noclip && !player.team.is_spectator();
     {
         let mut entity_mut = world.entity_mut(entity);
-        if entity_mut
-            .get::<Noclip>()
-            .is_none_or(|value| value.0 != desired_noclip)
-        {
-            entity_mut.insert(Noclip(desired_noclip));
+        if current_noclip != desired_noclip {
+            if desired_noclip {
+                entity_mut.insert(Noclip);
+            } else {
+                entity_mut.remove::<Noclip>();
+            }
         }
         if entity_mut
             .get::<TeamC>()
@@ -212,7 +214,6 @@ pub(crate) fn with_player_mut<R>(
             seq.0 = seq.0.wrapping_add(1);
         }
     }
-    refresh_noclip_players(world);
     Some(result)
 }
 pub(crate) fn movement_locked(world: &World) -> Option<bool> {

@@ -20,11 +20,16 @@ use super::components::{Alive, Damageable, Hitbox, Knockback, Slot, WeaponReacti
 pub(super) use super::components::{Health, MaxHealth};
 
 mod collision;
+mod restriction;
+#[cfg(test)]
+mod restriction_tests;
 mod roster_state;
 mod systems;
 #[cfg(test)]
 mod tests;
 
+pub use restriction::MovementRestriction;
+pub(super) use restriction::{RestrictedMovement, set_restriction};
 pub(super) use roster_state::{
     add_roster_player, get_player, movement_locked, player_count, roster_entity,
     roster_player_read, with_player_mut,
@@ -41,7 +46,8 @@ pub(super) struct Walker(pub WalkPlayer);
 
 /// Free flight without collision or touches (spectators), instead of `pmove`.
 #[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Noclip(pub bool);
+#[component(storage = "SparseSet")]
+pub(super) struct Noclip;
 
 /// What the last tick fed to and got back from `pmove`.
 #[derive(Component, Clone, Debug, Default)]
@@ -65,7 +71,6 @@ struct PlayerDefaultsBundle {
     cmd: Cmd,
     knockback: Knockback,
     weapon_reaction: WeaponReaction,
-    noclip: Noclip,
     last_tick: LastTick,
     inventory: Inventory,
     weapon_cmd: super::weapons::WeaponCmd,
@@ -84,7 +89,6 @@ impl PlayerDefaultsBundle {
             cmd: Cmd::default(),
             knockback: Knockback::default(),
             weapon_reaction: WeaponReaction::default(),
-            noclip: Noclip::default(),
             last_tick: LastTick::default(),
             inventory: Inventory::default(),
             weapon_cmd: super::weapons::WeaponCmd::default(),
@@ -125,9 +129,6 @@ impl SlotIndex {
             })
     }
 }
-
-#[derive(Resource, Debug, Default)]
-pub(super) struct HasNoclipPlayers(pub bool);
 
 pub(super) const SLOT_CAPACITY: usize = 64;
 pub(super) type SlotOrder = [Option<Entity>; SLOT_CAPACITY];
@@ -243,7 +244,7 @@ fn spawn_with_teleport(world: &mut World, slot: u8, player: WalkPlayer, bump_tel
     } else if !world.entity(entity).contains::<UnlockedStats>() {
         world.entity_mut(entity).insert(UnlockedStats::default());
     }
-    refresh_noclip_players(world);
+    restriction::reapply_after_spawn(world, entity);
 }
 pub(super) fn despawn(world: &mut World, slot: u8) -> bool {
     let entity = entity_of(world, slot);
@@ -253,9 +254,6 @@ pub(super) fn despawn(world: &mut World, slot: u8) -> bool {
         && let Some(entry) = index.0.get_mut(usize::from(slot))
     {
         *entry = None;
-    }
-    if removed {
-        refresh_noclip_players(world);
     }
     removed
 }
@@ -303,11 +301,6 @@ fn apply_locked_stats(stats: &mut PmoveStats) {
     stats.jump_speed = 0;
     stats.dash_speed = 0;
 }
-pub(super) fn refresh_noclip_players(world: &mut World) {
-    let has_noclip = world.query::<&Noclip>().iter(world).any(|noclip| noclip.0);
-    world.insert_resource(HasNoclipPlayers(has_noclip));
-}
-
 pub(super) fn entity_of(world: &mut World, slot: u8) -> Option<Entity> {
     if let Some(entity) = world
         .get_resource::<SlotIndex>()

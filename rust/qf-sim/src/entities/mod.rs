@@ -58,7 +58,8 @@ pub use events::{Destination, MoverPose, Occupant, SpawnWarning, TriggerEvent, V
 pub use map_entities::MapEntities;
 pub use movers::{MoverWorld, PushedPlayer};
 pub use player_read::{PlayerRead, PlayerReadError};
-pub use spawn_filter::MapSpawnFilter;
+pub use players::MovementRestriction;
+pub use spawn_filter::{MapCategory, MapSpawnFilter};
 
 pub use replication::{NetKey, NetPlayerRep, NetScope, ReplicationDelta};
 pub use timers::{FiredSimTimer, SimTimerSpec, TimerId};

@@ -270,6 +270,35 @@ impl App {
         }
     }
 
+    /// Save a pending keybinding change; retain it for retry if saving fails.
+    pub(crate) fn save_keybinds(&mut self) {
+        if !self.keybinds_dirty {
+            return;
+        }
+        let Some(path) = self.keybinds_settings_path.as_deref() else {
+            tracing::warn!("key bindings not saved: configuration directory unavailable");
+            self.set_command_notice("KEY BINDINGS NOT SAVED: NO CONFIGURATION DIRECTORY");
+            return;
+        };
+        match self.keybinds.save(path) {
+            Ok(()) => {
+                self.keybinds_dirty = false;
+                if self
+                    .command_notice
+                    .as_deref()
+                    .is_some_and(|notice| notice.starts_with("KEY BINDINGS NOT SAVED:"))
+                {
+                    self.command_notice = None;
+                    self.refresh_window_title();
+                }
+            }
+            Err(error) => {
+                tracing::error!(path = %path.display(), %error, "key bindings not saved");
+                self.set_command_notice(format!("KEY BINDINGS NOT SAVED: {error}"));
+            }
+        }
+    }
+
     /// Open a schema-driven gametype options page when the server declares options.
     pub(crate) fn open_option_menu(&mut self, id: LoadoutMenuId) {
         let Some(active) = self.session.active() else {
@@ -340,6 +369,12 @@ impl App {
                 if page == FrontendPage::Settings {
                     self.frontend.settings_from_game = !self.frontend_visible;
                 }
+                if self.frontend_visible
+                    && self.renderer.is_some()
+                    && matches!(page, FrontendPage::LocalMaps | FrontendPage::PlayerModels)
+                {
+                    self.refresh_frontend_assets();
+                }
                 self.lobby_menu_open = false;
                 self.team_menu_open = false;
                 self.last_lobby_context = None;
@@ -371,6 +406,9 @@ impl App {
                 } else {
                     crate::session::GametypeKind::Freeplay
                 };
+                if self.frontend_visible && self.renderer.is_some() {
+                    self.refresh_frontend_assets();
+                }
                 self.frontend.page = FrontendPage::LocalMaps;
                 self.frontend.start_catalog();
                 self.rebuild_frontend(false);
@@ -391,7 +429,23 @@ impl App {
                     self.frontend_error("The selected map is no longer available");
                 }
             }
+            FrontendCommand::ChoosePlayerModel(index) => {
+                let choice = self.frontend.player_models.get(index).cloned();
+                if let Some(choice) = choice {
+                    self.frontend.selected_player_model = Some(choice);
+                    self.frontend.page = FrontendPage::Settings;
+                    self.frontend.error = None;
+                    self.player_animator = None;
+                    self.player_animation_unavailable = false;
+                    self.rebuild_frontend(false);
+                } else {
+                    self.frontend_error("The selected player model is no longer available");
+                }
+            }
             FrontendCommand::RescanMaps => {
+                if self.frontend_visible && self.renderer.is_some() {
+                    self.refresh_frontend_assets();
+                }
                 self.frontend.start_catalog();
                 self.start_font_lookup();
                 self.rebuild_frontend(false);
@@ -400,6 +454,14 @@ impl App {
                 self.frontend.bots =
                     (i16::from(self.frontend.bots) + i16::from(delta)).clamp(0, 63) as u8;
                 self.rebuild_frontend(true);
+            }
+            FrontendCommand::SetBots(bots) => {
+                self.frontend.bots = bots.min(63);
+                self.ui
+                    .menu
+                    .set_slider_value(ClientCommand::Frontend(FrontendCommand::SetBots(
+                        self.frontend.bots,
+                    )));
             }
             FrontendCommand::ToggleDownloads => {
                 self.frontend.no_downloads = !self.frontend.no_downloads;
@@ -440,6 +502,8 @@ impl App {
             match command {
                 ClientCommand::ResumeGame => {
                     self.save_audio_settings();
+                    self.save_keybinds();
+                    self.binding_capture = None;
                     self.ui.close_menu();
                     self.lobby_menu_open = false;
                     self.team_menu_open = false;
@@ -448,14 +512,17 @@ impl App {
                     self.set_mouse_grab(true);
                 }
                 ClientCommand::Quit => {
+                    self.save_keybinds();
                     self.request_exit(event_loop);
                     break;
                 }
                 ClientCommand::Disconnect => {
+                    self.save_keybinds();
                     self.return_to_menu();
                     break;
                 }
                 ClientCommand::Frontend(command) => {
+                    self.save_keybinds();
                     let was_frontend = self.frontend_visible;
                     self.apply_frontend_command(command);
                     if was_frontend && !self.frontend_visible {
@@ -465,6 +532,8 @@ impl App {
                 ClientCommand::Unavailable(reason) => self.set_command_notice(reason),
                 ClientCommand::BackToPause if self.settings_submenu => {
                     self.save_audio_settings();
+                    self.save_keybinds();
+                    self.binding_capture = None;
                     self.settings_submenu = false;
                     self.frontend.page = FrontendPage::Settings;
                     self.rebuild_frontend(false);
@@ -473,11 +542,15 @@ impl App {
                     if self.frontend_visible =>
                 {
                     self.save_audio_settings();
+                    self.save_keybinds();
+                    self.binding_capture = None;
                     self.frontend.page = FrontendPage::Settings;
                     self.rebuild_frontend(false);
                 }
                 ClientCommand::OpenPauseMenu | ClientCommand::BackToPause => {
                     self.save_audio_settings();
+                    self.save_keybinds();
+                    self.binding_capture = None;
                     self.open_in_game_menu();
                 }
                 ClientCommand::OpenHudSettings => {
@@ -501,6 +574,37 @@ impl App {
                     self.last_lobby_context = None;
                     self.input.on_ui_transition(true);
                     self.set_mouse_grab(false);
+                }
+                ClientCommand::OpenKeybindings => {
+                    self.settings_submenu = self.settings_visible();
+                    self.binding_capture = None;
+                    self.ui.open_keybindings(&self.keybinds);
+                    self.ui.menu.set_dim_background(!self.frontend_visible);
+                    self.lobby_menu_open = false;
+                    self.team_menu_open = false;
+                    self.last_lobby_context = None;
+                    self.input.on_ui_transition(true);
+                    self.set_mouse_grab(false);
+                }
+                ClientCommand::BeginKeybindingCapture(action) => {
+                    self.binding_capture = Some(action);
+                    self.set_command_notice(format!(
+                        "PRESS A KEY, MOUSE BUTTON OR WHEEL FOR {} - ESC TO CANCEL",
+                        action.label()
+                    ));
+                }
+                ClientCommand::ResetKeybindings => {
+                    self.binding_capture = None;
+                    self.keybinds.reset();
+                    self.input.clear_gameplay_inputs();
+                    self.keybinds_dirty = true;
+                    self.save_keybinds();
+                    self.ui.refresh_keybindings(selected, &self.keybinds);
+                    self.ui.menu.set_dim_background(!self.frontend_visible);
+                    if !self.keybinds_dirty {
+                        self.command_notice = None;
+                        self.refresh_window_title();
+                    }
                 }
                 ClientCommand::OpenTeamMenu => {
                     if let Some(snapshot) = self.current_snapshot() {
@@ -570,7 +674,9 @@ impl App {
                         self.input.sensitivity = value;
                         self.options.sensitivity = value;
                         if self.settings_visible() {
-                            self.rebuild_frontend(true);
+                            self.ui
+                                .menu
+                                .set_slider_value(ClientCommand::SetSensitivity(value));
                         }
                     } else {
                         self.set_command_notice("INVALID SENSITIVITY");
@@ -584,7 +690,7 @@ impl App {
                             renderer.set_fov_x(value);
                         }
                         if self.settings_visible() {
-                            self.rebuild_frontend(true);
+                            self.ui.menu.set_slider_value(ClientCommand::SetFov(value));
                         }
                     } else {
                         self.set_command_notice("INVALID FIELD OF VIEW");
@@ -843,5 +949,9 @@ mod tests {
         app.frontend.bots = 0;
         app.apply_frontend_command(FrontendCommand::AdjustBots(-1));
         assert_eq!(app.frontend.bots, 0);
+        app.apply_frontend_command(FrontendCommand::SetBots(64));
+        assert_eq!(app.frontend.bots, 63);
+        app.apply_frontend_command(FrontendCommand::SetBots(7));
+        assert_eq!(app.frontend.bots, 7);
     }
 }

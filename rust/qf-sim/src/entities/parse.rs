@@ -4,8 +4,8 @@ use qf_math::{Angles, Vec3};
 
 use qf_content::bsp::entities::Entity;
 
-use super::MapSpawnFilter;
 use super::components::{Links, Placement};
+use super::{MapCategory, MapSpawnFilter};
 
 pub(super) fn class_is(entity: &Entity, classname: &str) -> bool {
     entity
@@ -29,12 +29,12 @@ pub(super) fn passes_spawn_filter(entity: &Entity, filter: &MapSpawnFilter) -> b
         list.split([',', ' '])
             .any(|name| !name.is_empty() && name.eq_ignore_ascii_case(&filter.mode_tag))
     };
-    let duel = filter.team_based && filter.max_players_in_team == 1;
-    let team = filter.team_based && filter.max_players_in_team != 1;
-    if (!filter.team_based && flag("notfree"))
-        || (duel && (flag("notduel") || flag("notfree")))
-        || (team && flag("notteam"))
-    {
+    let excluded = match filter.map_category() {
+        MapCategory::FreeForAll => flag("notfree"),
+        MapCategory::Duel => flag("notduel") || flag("notfree"),
+        MapCategory::Team => flag("notteam"),
+    };
+    if excluded {
         return false;
     }
     entity.get("gametype").is_none_or(matches) && !entity.get("not_gametype").is_some_and(matches)
@@ -79,7 +79,6 @@ pub(super) fn placement_of(entity: &Entity) -> Placement {
 pub(super) fn links_of(entity: &Entity) -> Links {
     let text = |key| entity.get(key).map(str::to_owned);
     Links {
-        targetname: text("targetname"),
         target: text("target"),
         killtarget: text("killtarget"),
         message: text("message"),

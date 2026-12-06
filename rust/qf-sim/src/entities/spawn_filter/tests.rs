@@ -9,6 +9,8 @@ fn free_for_all_uses_generic_dm_policy_and_spawns_pickups() {
             team_based: false,
             max_players_in_team: 0,
             spawn_pickups: true,
+            map_category: None,
+            teammate_stun: None,
         }
     );
 }
@@ -22,6 +24,8 @@ fn new_filter_defaults_team_capacity_to_unlimited() {
             team_based: true,
             max_players_in_team: 0,
             spawn_pickups: false,
+            map_category: None,
+            teammate_stun: None,
         }
     );
 }

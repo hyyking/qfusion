@@ -8,8 +8,7 @@ impl Impl {
                     self.apply_add(slot, name, team, None)?
                 }
                 QueuedOperation::AddBot { slot, name, bot } => {
-                    let team = self.choose_any_team(slot).unwrap_or(Team::Spectator);
-                    self.apply_add(slot, name, team, Some(bot))?
+                    self.apply_add(slot, name, Team::Spectator, Some(bot))?
                 }
                 QueuedOperation::Remove { slot } => self.apply_remove(slot)?,
                 QueuedOperation::Rename { slot, name } => {
@@ -34,9 +33,13 @@ impl Impl {
                     self.command_results.push_back((result_id, accepted));
                 }
                 QueuedOperation::StartMatch => {
+                    let previous_teams = self.roster_teams();
                     self.with_gametype_access(None, false, |program, context| {
                         program.start_match(context)
-                    })?
+                    })?;
+                    if previous_teams != self.roster_teams() {
+                        self.notify_roster_changed(true)?;
+                    }
                 }
             }
         }
@@ -53,8 +56,16 @@ impl Impl {
         if self.slots.contains_key(&slot) {
             return Err(ServerError::new("slot is already occupied"));
         }
-        let rejected_initial_team =
-            self.filter.team_based && team.is_playing() && self.team_full(team);
+        self.weapon_combos.forget_player(slot);
+        let is_bot = bot.is_some();
+        let rejected_initial_team = !is_bot
+            && !team_available(
+                &self.sim,
+                self.filter.team_based,
+                self.team_limit,
+                slot,
+                team,
+            )?;
         let effective_team = if rejected_initial_team {
             Team::Spectator
         } else {
@@ -73,14 +84,15 @@ impl Impl {
         });
         player.rules.fall_damage = true;
         self.sim.add_player(slot, player);
-        if self.movement_locked {
-            set_player_movement_locked(&mut self.sim, &mut self.unlocked_stats, slot, true);
+        if let Some(restriction) = self.movement_restriction {
+            self.sim
+                .map_mut()
+                .set_player_movement_restriction(slot, Some(restriction));
         }
         let _ = self
             .sim
             .map_mut()
             .with_player_mut(usize::from(slot), |player| player.team = effective_team);
-        let is_bot = bot.is_some();
         let bot_rng = bot
             .as_ref()
             .map(|_| Rng::substream(self.config.seed, u64::from(slot), BOT_RNG_PURPOSE));
@@ -98,6 +110,29 @@ impl Impl {
                 last_cmd_seq: None,
             },
         );
+        if is_bot {
+            let selected = self.choose_any_team(slot)?.unwrap_or(Team::Spectator);
+            let selected = if team_available(
+                &self.sim,
+                self.filter.team_based,
+                self.team_limit,
+                slot,
+                selected,
+            )? {
+                selected
+            } else {
+                Team::Spectator
+            };
+            let _ = self
+                .sim
+                .map_mut()
+                .with_player_mut(usize::from(slot), |player| {
+                    player.team = selected;
+                    if selected.is_playing() {
+                        player.alive = true;
+                    }
+                });
+        }
         self.with_gametype_access(None, false, |program, context| {
             program.on_player_joined(context, slot)
         })?;
@@ -106,19 +141,10 @@ impl Impl {
                 text: team_full_message(team).into(),
             });
         }
+        self.notify_roster_changed(false)?;
         if is_bot {
-            let hud_values = self.with_gametype_access_for(
-                Some(slot),
-                None,
-                true,
-                false,
-                |program, context| program.hud(context, slot),
-            )?;
-            let can_shoot = self.sim.map().try_player_read(slot)?.is_some_and(|player| {
-                hud_bool(&hud_values, "can_shoot")
-                    && authoritative_can_shoot(player.team, player.alive, self.sim.noclip(slot))
-            });
-            let fallback = self.bot_init_snapshot(slot, can_shoot)?;
+            let (actions, _) = self.sample_player_actions(slot)?;
+            let fallback = self.bot_init_snapshot(slot, actions)?;
             let record = self.slots.get_mut(&slot).expect("inserted slot");
             let mut adapter = BotAdapter::new(
                 &fallback,
@@ -145,11 +171,11 @@ impl Impl {
             program.on_player_left(context, slot)
         })?;
         self.bump_slot_revision(slot);
+        self.weapon_combos.forget_player(slot);
         let _ = self.authorized_active_loops.get_mut().remove(&slot);
         self.sim.remove_player(slot);
-        self.unlocked_stats.remove(&slot);
         self.slots.remove(&slot);
-        self.unready_bots_without_active_human()?;
+        self.notify_roster_changed(true)?;
         Ok(())
     }
 
@@ -164,31 +190,43 @@ impl Impl {
             .slots
             .get(&slot)
             .is_some_and(|record| record.kind == SlotKind::Bot);
-        if is_bot
-            && (name.eq_ignore_ascii_case("ready") || name.eq_ignore_ascii_case("toggleready"))
-        {
-            let has_active_human = self.slots.iter().any(|(&human_slot, record)| {
-                record.kind == SlotKind::Human
+        let ready_command = name.eq_ignore_ascii_case("ready");
+        let toggle_ready = name.eq_ignore_ascii_case("toggleready");
+        if ready_command || toggle_ready {
+            let explicit = self.with_gametype_access_for(
+                Some(slot),
+                None,
+                true,
+                false,
+                |program, context| program.action_permissions(context, slot),
+            )?;
+            if let Some(actions) = explicit {
+                let can_ready = actions.can_ready
                     && self
-                        .sim
-                        .map()
-                        .get_player(usize::from(human_slot))
-                        .is_some_and(|player| matches!(player.team, Team::Alpha | Team::Beta))
-            });
-            if !has_active_human {
+                        .live_roster_player(slot)
+                        .is_some_and(|player| player.team.is_playing());
+                if !can_ready && (ready_command || !actions.ready) {
+                    return Ok(false);
+                }
+            } else if is_bot && !self.roster_policy_owned && !self.has_active_human() {
                 return Ok(false);
             }
         }
 
-        let capped_team_mode = self.filter.team_based && self.filter.max_players_in_team > 0;
+        let capped_team_mode = self.filter.team_based && self.team_limit > 0;
         if name == "join"
             && (args.trim().eq_ignore_ascii_case("any")
                 || (capped_team_mode && args.trim().is_empty()))
         {
-            let Some(team) = self.choose_any_team(slot) else {
+            let Some(team) = self.choose_any_team(slot)? else {
                 return Ok(false);
             };
-            args = if team == Team::Alpha { "alpha" } else { "beta" }.to_owned();
+            args = match team {
+                Team::Alpha => "alpha",
+                Team::Beta => "beta",
+                Team::Spectator => "spectator",
+            }
+            .to_owned();
         }
 
         if capped_team_mode {
@@ -204,12 +242,13 @@ impl Impl {
                 None
             };
             if let Some(target) = target
-                && self
-                    .sim
-                    .map()
-                    .get_player(usize::from(slot))
-                    .is_some_and(|player| player.team != target)
-                && self.team_full(target)
+                && !team_available(
+                    &self.sim,
+                    self.filter.team_based,
+                    self.team_limit,
+                    slot,
+                    target,
+                )?
             {
                 self.events.push(NetGameEvent::Announcement {
                     text: team_full_message(target).into(),
@@ -218,25 +257,43 @@ impl Impl {
             }
         }
 
+        let previous_teams = self.roster_teams();
+        self.team_change_rejected = false;
         let accepted = self.with_gametype_access(None, false, move |program, context| {
             program.on_command(context, slot, &name, &args)
         })?;
-        if accepted && !is_bot {
+        let accepted = accepted && !self.team_change_rejected;
+        if previous_teams != self.roster_teams() {
+            self.notify_roster_changed(true)?;
+        } else if accepted && !is_bot && !self.has_active_human() && !self.roster_policy_owned {
             self.unready_bots_without_active_human()?;
         }
         Ok(accepted)
     }
 
+    pub(super) fn roster_teams(&self) -> Vec<(u8, Team)> {
+        self.slots
+            .keys()
+            .filter_map(|&slot| {
+                self.live_roster_player(slot)
+                    .map(|player| (slot, player.team))
+            })
+            .collect()
+    }
+
+    pub(super) fn notify_roster_changed(&mut self, legacy_cleanup: bool) -> ServerResult<()> {
+        let handled = self.with_gametype_access(None, false, |program, context| {
+            program.on_roster_changed(context)
+        })?;
+        self.roster_policy_owned = handled;
+        if !handled && legacy_cleanup {
+            self.unready_bots_without_active_human()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn unready_bots_without_active_human(&mut self) -> ServerResult<()> {
-        let has_active_human = self.slots.iter().any(|(&slot, record)| {
-            record.kind == SlotKind::Human
-                && self
-                    .sim
-                    .map()
-                    .get_player(usize::from(slot))
-                    .is_some_and(|player| matches!(player.team, Team::Alpha | Team::Beta))
-        });
-        if has_active_human {
+        if self.has_active_human() {
             return Ok(());
         }
 
@@ -246,6 +303,16 @@ impl Impl {
             .filter_map(|(&slot, record)| (record.kind == SlotKind::Bot).then_some(slot))
             .collect::<Vec<_>>();
         for slot in bot_slots {
+            let explicit = self.with_gametype_access_for(
+                Some(slot),
+                None,
+                true,
+                false,
+                |program, context| program.action_permissions(context, slot),
+            )?;
+            if explicit.is_some() {
+                continue;
+            }
             let hud = self.with_gametype_access_for(
                 Some(slot),
                 None,
@@ -265,7 +332,17 @@ impl Impl {
         Ok(())
     }
 
-    pub(super) fn choose_any_team(&self, joining: u8) -> Option<Team> {
+    pub(super) fn choose_any_team(&mut self, joining: u8) -> ServerResult<Option<Team>> {
+        let selection =
+            self.with_gametype_access_for(Some(joining), None, true, false, |program, context| {
+                program.select_team(context, joining)
+            })?;
+        if let Some(selection) = selection {
+            return Ok(match selection {
+                TeamSelection::Team(team) => Some(team),
+                TeamSelection::Unavailable => None,
+            });
+        }
         let mut counts = [0_usize; 2];
         for &slot in self.slots.keys() {
             let Some(player) = self.sim.map().get_player(usize::from(slot)) else {
@@ -280,9 +357,9 @@ impl Impl {
                 Team::Spectator => {}
             }
         }
-        let cap = self.filter.max_players_in_team as usize;
+        let cap = self.team_limit;
         let available = [cap == 0 || counts[0] < cap, cap == 0 || counts[1] < cap];
-        match available {
+        Ok(match available {
             [false, false] => None,
             [true, false] => Some(Team::Alpha),
             [false, true] => Some(Team::Beta),
@@ -291,36 +368,12 @@ impl Impl {
             } else {
                 Team::Alpha
             }),
-        }
-    }
-
-    pub(super) fn team_count(&self, team: Team) -> usize {
-        self.slots
-            .keys()
-            .filter_map(|&slot| self.sim.map().get_player(usize::from(slot)))
-            .filter(|player| player.team == team)
-            .count()
-    }
-
-    pub(super) fn team_full(&self, team: Team) -> bool {
-        if !self.filter.team_based {
-            return false;
-        }
-        let cap = self.filter.max_players_in_team as usize;
-        cap > 0 && self.team_count(team) >= cap
+        })
     }
 
     pub(crate) fn take_join_feedback(&mut self, slot: u8) -> Option<&'static str> {
         self.initial_team_rejections
             .remove(&slot)
             .map(team_full_message)
-    }
-}
-
-fn team_full_message(team: Team) -> &'static str {
-    match team {
-        Team::Alpha => "Team Alpha is FULL",
-        Team::Beta => "Team Beta is FULL",
-        Team::Spectator => "Team Spectator is FULL",
     }
 }

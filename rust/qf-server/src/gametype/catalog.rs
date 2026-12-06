@@ -63,6 +63,13 @@ pub(crate) struct Impl {
     entries: Vec<Entry>,
     by_classname: BTreeMap<String, Vec<usize>>,
     by_targetname: BTreeMap<String, Vec<usize>>,
+    pickup_landmarks: Vec<PickupLandmark>,
+    capture_indicator_origins: Vec<Vec3>,
+}
+
+pub(crate) struct PickupLandmark {
+    pub(crate) classname: String,
+    pub(crate) origin: Vec3,
 }
 
 impl Impl {
@@ -70,6 +77,8 @@ impl Impl {
         let mut entries = Vec::with_capacity(entities.len());
         let mut by_classname: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         let mut by_targetname: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut pickup_landmarks = Vec::new();
+        let mut capture_indicator_origins = Vec::new();
 
         for (index, entity) in entities.iter().enumerate() {
             let mut property_lookup = BTreeMap::new();
@@ -109,6 +118,24 @@ impl Impl {
                     mins: Vec3::from_array(model.mins),
                     maxs: Vec3::from_array(model.maxs),
                 });
+            if let Some(classname) = property_lookup.get("classname") {
+                if (classname.starts_with("item_")
+                    || classname.starts_with("weapon_")
+                    || classname.starts_with("ammo_"))
+                    && let Some(origin) =
+                        origin.or_else(|| world_bounds.map(|bounds| bounds.center()))
+                {
+                    pickup_landmarks.push(PickupLandmark {
+                        classname: classname.clone(),
+                        origin,
+                    });
+                }
+                if classname == "misc_capture_area_indicator"
+                    && let Some(origin) = origin
+                {
+                    capture_indicator_origins.push(origin);
+                }
+            }
             entries.push(Entry {
                 index,
                 properties: entity.properties.clone(),
@@ -124,6 +151,8 @@ impl Impl {
             entries,
             by_classname,
             by_targetname,
+            pickup_landmarks,
+            capture_indicator_origins,
         }
     }
 
@@ -191,6 +220,16 @@ impl super::EntityCatalog {
 
     pub fn entries(&self) -> &[Entry] {
         self.inner.entries()
+    }
+
+    /// Case-sensitive authored pickup landmarks in lump order, independent of live pickups.
+    pub(crate) fn pickup_landmarks(&self) -> &[PickupLandmark] {
+        &self.inner.pickup_landmarks
+    }
+
+    /// Exact capture-indicator class matches with an explicit authored origin.
+    pub(crate) fn capture_indicator_origins(&self) -> &[Vec3] {
+        &self.inner.capture_indicator_origins
     }
 
     pub fn len(&self) -> usize {
