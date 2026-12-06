@@ -16,6 +16,8 @@ The protocol is new and custom; it is not compatible with legacy Qfusion/Warsow 
 - **Roster visual state:** an authorized `PlayerRosterPose` carries visual-only `held_weapon: Option<WeaponId>`, `weapon_phase: Option<WeaponState>` (`Ready`, `Firing`, `Reloading`, `SwitchingUp`, `SwitchingDown`), and `crouch: bool`. `crouch` is true only for an exact crouched collision-bound match; transition bounds are not treated as fully crouched. Enemy inventories remain absent; a visible pose never regains its inventory for privacy reasons.
 - **Presentation clock:** `SessionSnapshot.presentation_time` carries the displayed fixed `tick`, its fractional position and the newer `source_tick`; it is presentation metadata, not a teleport or inventory reveal.
 
+The match freezes each recipient's local state, HUD, redacted roster and visible projectiles. Snapshot assembly borrows only that recipient's current and baseline views; mover, visibility and dynamic-model deltas remain separately shareable across peers. A baseline predating a recipient contributes no local or HUD comparison and empty roster/projectile views. Current local, roster and projectile views are required; a current HUD may legitimately be absent. Frozen history and pinned baseline frames remain unchanged.
+
 ## QFNP v5 wire envelope
 
 The protocol constants in `qf-protocol/src/types.rs` are authoritative:

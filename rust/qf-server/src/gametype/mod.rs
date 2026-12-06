@@ -199,11 +199,6 @@ pub(crate) trait GametypeAccess {
 }
 
 impl<'a> GametypeContext<'a> {
-    #[cfg(test)]
-    pub(crate) fn new(access: &'a mut dyn GametypeAccess) -> Self {
-        Self::with_viewer(access, None, false)
-    }
-
     pub(crate) fn with_viewer(
         access: &'a mut dyn GametypeAccess,
         viewer_slot: Option<u8>,

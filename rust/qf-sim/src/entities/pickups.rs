@@ -2,7 +2,7 @@ use bevy_ecs::prelude::*;
 
 use crate::combat::Inventory;
 use crate::combat::pickups::{
-    PickupEvent, apply_item_parts, item_bounds, player_touch_bounds, respawn_if_due,
+    ItemReceiverMut, PickupState, available, item_bounds, player_touch_bounds, respawn_if_due,
 };
 
 use super::components::{
@@ -36,7 +36,7 @@ pub(super) fn respawn_pickups(
     let now_ms = u64::try_from(level.time_ms.max(0)).unwrap_or(0);
     scratch.clear();
     for (entity, lump, _, pickup, _) in &pickups {
-        if pickup.state != crate::combat::pickups::PickupState::Disabled {
+        if pickup.state != PickupState::Disabled {
             scratch.push((lump.0, entity));
         }
     }
@@ -60,16 +60,18 @@ pub(super) fn touch_pickups(
     mut outbox: ResMut<Outbox>,
     mut player_scratch: Local<Vec<(u8, Entity)>>,
     mut pickup_scratch: Local<Vec<(usize, Entity)>>,
-    mut players: Query<(
-        Entity,
-        &Slot,
-        &Damageable,
-        &Hitbox,
-        &mut Health,
-        &mut Armor,
-        &mut Inventory,
-        &mut PlayerStats,
-    )>,
+    mut players: Query<
+        (
+            Entity,
+            &Slot,
+            &Damageable,
+            &Hitbox,
+            &mut Health,
+            &mut Armor,
+            &mut Inventory,
+        ),
+        With<PlayerStats>,
+    >,
     mut pickups: Query<
         (
             Entity,
@@ -87,7 +89,7 @@ pub(super) fn touch_pickups(
     profiling::scope!("qf-sim::schedule::pickups_touch");
     let now_ms = u64::try_from(level.time_ms.max(0)).unwrap_or(0);
     player_scratch.clear();
-    for (entity, slot, damageable, _, _, _, _, _) in &players {
+    for (entity, slot, damageable, _, _, _, _) in &players {
         if damageable.0 {
             player_scratch.push((slot.0, entity));
         }
@@ -96,14 +98,14 @@ pub(super) fn touch_pickups(
 
     pickup_scratch.clear();
     for (entity, lump, _, pickup, _) in &pickups {
-        if pickup.state != crate::combat::pickups::PickupState::Disabled {
+        if pickup.state != PickupState::Disabled {
             pickup_scratch.push((lump.0, entity));
         }
     }
     pickup_scratch.sort_unstable_by_key(|&(lump, entity)| (lump, entity));
 
     for &(slot, player_entity) in player_scratch.iter() {
-        let Ok((_, _, _, hitbox, mut health, mut armor, mut inventory, mut stats)) =
+        let Ok((_, _, _, hitbox, mut health, mut armor, mut inventory)) =
             players.get_mut(player_entity)
         else {
             continue;
@@ -115,35 +117,21 @@ pub(super) fn touch_pickups(
             else {
                 continue;
             };
-            if pickup.state != crate::combat::pickups::PickupState::Available
-                || !player_bounds.intersects(&item_bounds(placement.origin))
+            let item = pickup.item;
+            let Some(available) = available(item, &mut pickup.state) else {
+                continue;
+            };
+            if !player_bounds.intersects(&item_bounds(placement.origin)) {
+                continue;
+            }
+
+            let mut receiver = ItemReceiverMut::new(&mut health.0, &mut armor.0, &mut inventory);
+            if let Some(event) =
+                available.try_collect(&mut receiver, now_ms, lump, usize::from(slot))
             {
-                continue;
+                visible.0 = false;
+                outbox.pickups.push((event, placement.origin));
             }
-
-            let taken = apply_item_parts(
-                &mut health.0,
-                &mut armor.0,
-                &mut inventory,
-                &mut stats.0,
-                pickup.item.def(),
-            );
-            if !taken {
-                continue;
-            }
-
-            let def = pickup.item.def();
-            pickup.state =
-                crate::combat::pickups::PickupState::RespawnAt(now_ms + u64::from(def.respawn_ms));
-            visible.0 = false;
-            outbox.pickups.push((
-                PickupEvent::PickedUp {
-                    pickup: lump,
-                    item: pickup.item,
-                    player: usize::from(slot),
-                },
-                placement.origin,
-            ));
         }
     }
 }

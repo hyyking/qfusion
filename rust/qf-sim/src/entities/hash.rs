@@ -201,15 +201,18 @@ pub(super) fn state_hash(world: &World) -> u64 {
     hash_types::outbox(&mut hash, world.resource::<Outbox>());
     hash.bool(super::players::movement_locked(world).unwrap_or(false));
     if let Some(mut players) = world.try_query::<(Entity, &super::components::Slot)>() {
-        hash.u64(players.iter(world).count() as u64);
-        for slot in 0..=u8::MAX {
-            let Some(entity) = players
-                .iter(world)
-                .find_map(|(entity, indexed)| (indexed.0 == slot).then_some(entity))
-            else {
+        let mut first_by_slot = [None; u8::MAX as usize + 1];
+        let mut count = 0_u64;
+        for (entity, slot) in players.iter(world) {
+            count += 1;
+            first_by_slot[usize::from(slot.0)].get_or_insert(entity);
+        }
+        hash.u64(count);
+        for (slot, entity) in first_by_slot.into_iter().enumerate() {
+            let Some(entity) = entity else {
                 continue;
             };
-            hash.u8(slot);
+            hash.u8(slot as u8);
             hash.component(world, entity, hash_types::command);
             hash.component(world, entity, hash_types::walker);
             hash.component(world, entity, hash_types::hitbox);
@@ -363,29 +366,4 @@ fn hash_timers(world: &World, hash: &mut Fnv) {
     }
 }
 #[cfg(test)]
-mod tests {
-    use super::Fnv;
-
-    #[test]
-    fn binary_hash_is_deterministic() {
-        let encode = || {
-            let mut hash = Fnv::new();
-            hash.str("objective");
-            hash.slice(&[1_i64, 2, 3], Fnv::i64_ref);
-            hash.vec2([12.5, -3.25]);
-            hash.0
-        };
-        assert_eq!(encode(), encode());
-    }
-
-    #[test]
-    fn signed_zero_has_canonical_float_bits() {
-        let mut positive = Fnv::new();
-        positive.f32_bits(0.0);
-        positive.f64_bits(0.0);
-        let mut negative = Fnv::new();
-        negative.f32_bits(-0.0);
-        negative.f64_bits(-0.0);
-        assert_eq!(positive.0, negative.0);
-    }
-}
+mod tests;

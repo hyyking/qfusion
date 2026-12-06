@@ -5,11 +5,12 @@ use std::sync::Arc;
 
 use qf_content::bsp::{Bsp, Model, entities::Entity};
 use qf_protocol::{
-    GametypeHudWire, GametypeOptionDef, LocalPlayerSnap, PlayerRosterEntry, ServerFlags, SlotId,
+    GametypeHudWire, GametypeOptionDef, LocalPlayerSnap, NetGameEvent, PlayerRosterEntry,
+    ServerFlags, SlotId,
 };
 use qf_sim::{
-    combat::{KnockbackScales, PlayerInput, Team},
-    entities::ReplicationDelta,
+    combat::{KnockbackScales, PlayerInput, Projectile, Team},
+    entities::{DynamicModelView, MoverPose, ReplicationDelta},
     movement::walk::WalkCommand,
 };
 
@@ -31,6 +32,12 @@ impl std::fmt::Display for ServerError {
 }
 
 impl std::error::Error for ServerError {}
+
+impl From<qf_sim::entities::PlayerReadError> for ServerError {
+    fn from(error: qf_sim::entities::PlayerReadError) -> Self {
+        Self::new(error.to_string())
+    }
+}
 
 pub type ServerResult<T> = Result<T, ServerError>;
 
@@ -63,8 +70,127 @@ pub struct PublishedFrame {
     pub projectile_views: Arc<Vec<(SlotId, Vec<qf_sim::combat::Projectile>)>>,
 }
 
+/// The world-wide publication fields that can be shared between recipients.
+#[derive(Clone, Copy)]
+pub(crate) struct SnapshotWorld<'a> {
+    pub(crate) movers: &'a [MoverPose],
+    pub(crate) lump_visibility: &'a [(u16, bool)],
+    pub(crate) dynamic_models: &'a [DynamicModelView],
+}
+
+/// A borrowed, already-authorized current view and independently selected base.
+#[derive(Clone, Copy)]
+pub(crate) struct RecipientSnapshot<'a> {
+    pub(crate) server_tick: u32,
+    pub(crate) local_player: &'a LocalPlayerSnap,
+    pub(crate) hud: Option<&'a GametypeHudWire>,
+    pub(crate) roster: &'a [PlayerRosterEntry],
+    pub(crate) projectiles: &'a [Projectile],
+    pub(crate) base: Option<RecipientSnapshotBase<'a>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RecipientSnapshotBase<'a> {
+    pub(crate) server_tick: u32,
+    pub(crate) local_player: Option<&'a LocalPlayerSnap>,
+    pub(crate) hud: Option<&'a GametypeHudWire>,
+    pub(crate) roster: &'a [PlayerRosterEntry],
+    pub(crate) projectiles: &'a [Projectile],
+}
+
+impl RecipientSnapshot<'_> {
+    pub(crate) fn without_base(self) -> Self {
+        Self { base: None, ..self }
+    }
+}
+
+impl PublishedFrame {
+    pub(crate) fn snapshot_world(&self) -> SnapshotWorld<'_> {
+        SnapshotWorld {
+            movers: &self.replication.movers,
+            lump_visibility: &self.replication.lump_visibility,
+            dynamic_models: &self.replication.dynamic_models,
+        }
+    }
+
+    pub(crate) fn snapshot_for_recipient<'a>(
+        &'a self,
+        base: Option<&'a PublishedFrame>,
+        slot: SlotId,
+    ) -> ServerResult<RecipientSnapshot<'a>> {
+        let local_player = recipient_value(&self.locals, slot)
+            .ok_or_else(|| ServerError::new("published frame has no local player for peer"))?;
+        let hud = recipient_value(&self.hud, slot);
+        let roster = recipient_value(self.roster_views.as_slice(), slot)
+            .map(Vec::as_slice)
+            .ok_or_else(|| ServerError::new("published frame has no recipient roster view"))?;
+        let projectiles = recipient_value(self.projectile_views.as_slice(), slot)
+            .map(Vec::as_slice)
+            .ok_or_else(|| ServerError::new("published frame has no recipient projectile view"))?;
+        // A base can predate the recipient or lack individual fields independently.
+        let base = base.map(|frame| RecipientSnapshotBase {
+            server_tick: frame.server_tick,
+            local_player: recipient_value(&frame.locals, slot),
+            hud: recipient_base_hud(&frame.hud, slot, hud),
+            roster: recipient_value(frame.roster_views.as_slice(), slot)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            projectiles: recipient_value(frame.projectile_views.as_slice(), slot)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+        });
+        Ok(RecipientSnapshot {
+            server_tick: self.server_tick,
+            local_player,
+            hud,
+            roster,
+            projectiles,
+            base,
+        })
+    }
+}
+
+fn recipient_value<T>(values: &[(SlotId, T)], slot: SlotId) -> Option<&T> {
+    values
+        .iter()
+        .find(|(owner, _)| *owner == slot)
+        .map(|(_, value)| value)
+}
+
+fn recipient_base_hud<'a>(
+    values: &'a [(SlotId, GametypeHudWire)],
+    slot: SlotId,
+    current: Option<&GametypeHudWire>,
+) -> Option<&'a GametypeHudWire> {
+    let mut first = None;
+    for (owner, old) in values {
+        if *owner == slot {
+            // The old comparison accepted any matching HUD for a duplicated slot.
+            if current.is_some_and(|current| current == old) {
+                return Some(old);
+            }
+            if first.is_none() {
+                first = Some(old);
+            }
+        }
+    }
+    first
+}
+
 pub struct ServerMatch {
     inner: facade::Impl,
+}
+
+/// A pending delivery borrows this match boundary: transport can obtain only a recipient's view.
+pub(crate) struct NetworkEvents<'a> {
+    game: &'a facade::Impl,
+    events: Vec<NetGameEvent>,
+}
+
+impl NetworkEvents<'_> {
+    pub(crate) fn for_recipient(&self, slot: SlotId) -> Vec<NetGameEvent> {
+        self.game.filter_events_for_recipient(slot, &self.events)
+    }
 }
 
 impl ServerMatch {
@@ -131,8 +257,8 @@ impl ServerMatch {
         self.inner.add_human(slot, name, team)
     }
 
-    pub(crate) fn take_initial_team_rejection(&mut self, slot: SlotId) -> Option<Team> {
-        self.inner.take_initial_team_rejection(slot.as_u8())
+    pub(crate) fn take_join_feedback(&mut self, slot: SlotId) -> Option<&'static str> {
+        self.inner.take_join_feedback(slot.as_u8())
     }
 
     pub fn add_bot(
@@ -196,16 +322,22 @@ impl ServerMatch {
         self.inner.option_values(slot)
     }
 
-    pub fn drain_events(&mut self) -> Vec<qf_protocol::NetGameEvent> {
+    pub fn drain_events(&mut self) -> Vec<NetGameEvent> {
         self.inner.drain_events()
     }
 
-    pub(crate) fn filter_events_for_recipient(
-        &self,
-        slot: SlotId,
-        events: &[qf_protocol::NetGameEvent],
-    ) -> Vec<qf_protocol::NetGameEvent> {
-        self.inner.filter_events_for_recipient(slot, events)
+    pub(crate) fn drain_network_events(&mut self) -> Option<NetworkEvents<'_>> {
+        let mut events = self.drain_events();
+        events.retain(|event| {
+            !matches!(
+                event,
+                NetGameEvent::Weapon(qf_sim::combat::WeaponEvent::Damage { .. })
+            )
+        });
+        (!events.is_empty()).then_some(NetworkEvents {
+            game: &self.inner,
+            events,
+        })
     }
 
     pub fn state_hash(&self) -> u64 {

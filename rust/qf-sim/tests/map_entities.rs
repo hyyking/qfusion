@@ -1,4 +1,4 @@
-//! Map entities driven through the fixed-tick `ModeSimulation`, plus the real wbomb1 lump.
+//! Public map spawning, triggers, pickups, movers, and fixed-tick behavior on real maps.
 
 use std::time::Duration;
 
@@ -7,41 +7,31 @@ use qf_content::bsp::{Bsp, read_pk3_entry};
 use qf_math::Vec3;
 use qf_sim::entities::{BrushModels, MapEntities, TriggerEvent};
 use qf_sim::movement::player::NoclipPlayer;
-use qf_sim::movement::pmove::{PmTrace, PmoveWorld};
 use qf_sim::movement::walk::{ModeSimulation, MovementMode, WalkCommand};
 
-struct Boxes(Vec<(Vec3, Vec3)>);
+use support::{boxes::Boxes, empty::EmptyWorld, entity::ent};
 
-impl BrushModels for Boxes {
-    fn model_bounds(&self, index: usize) -> Option<(Vec3, Vec3)> {
-        self.0.get(index).copied()
-    }
-
-    fn box_touches_model(&self, index: usize, origin: Vec3, mins: Vec3, maxs: Vec3) -> bool {
-        let (lo, hi) = self.0[index];
-        (0..3).all(|a| mins[a] <= hi[a] + origin[a] && maxs[a] >= lo[a] + origin[a])
-    }
+#[path = "support"]
+mod support {
+    pub(super) mod boxes;
+    pub(super) mod empty;
+    pub(super) mod entity;
 }
 
-struct EmptyWorld;
+#[path = "map_entities/movers.rs"]
+mod movers;
+#[path = "map_entities/pickups.rs"]
+mod pickups;
+#[path = "map_entities/spawning.rs"]
+mod spawning;
+#[path = "map_entities/triggers.rs"]
+mod triggers;
 
-impl PmoveWorld for EmptyWorld {
-    fn trace(&self, _: Vec3, _: Vec3, _: Vec3, end: Vec3, _: u32) -> PmTrace {
-        PmTrace::miss(end)
-    }
-
-    fn point_contents(&self, _: Vec3) -> u32 {
-        0
-    }
-}
-
-fn ent(properties: &[(&str, &str)]) -> Entity {
-    Entity {
-        properties: properties
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-            .collect(),
-    }
+fn room() -> Boxes {
+    Boxes(vec![
+        (Vec3::ZERO, Vec3::ZERO),
+        (Vec3::new(-64.0, -64.0, -8.0), Vec3::new(64.0, 64.0, 8.0)),
+    ])
 }
 
 fn walking_sim(position: [f32; 3], entities: MapEntities) -> ModeSimulation {

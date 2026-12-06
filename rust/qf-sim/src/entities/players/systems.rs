@@ -43,33 +43,19 @@ pub(crate) fn step_noclip_players(
     locked: Res<MovementLock>,
     slot_index: Res<SlotIndex>,
     mut fault: ResMut<Fault>,
-    mut scratch: Local<Vec<(u8, Entity)>>,
-    mut players: Query<(Entity, &Cmd, &Noclip, &mut Walker, &mut LastTick)>,
+    mut players: Query<(&Cmd, &Noclip, &mut Walker, &mut LastTick)>,
 ) {
     if locked.0 {
         return;
     }
-    scratch.clear();
-    for (slot, entity) in slot_index.0.iter().copied().enumerate() {
-        let Some(entity) = entity else {
-            continue;
-        };
-        if players
-            .get(entity)
-            .is_ok_and(|(_, _, noclip, _, _)| noclip.0)
-        {
-            scratch.push((slot as u8, entity));
-        }
-    }
-    if scratch.is_empty() {
-        return;
-    }
     profiling::scope!("qf-sim::schedule::noclip");
-    for &(slot, entity) in scratch.iter() {
-        let Ok((_, cmd, _, mut walker, mut last_tick)) = players.get_mut(entity) else {
+    for entity in slot_index.0.iter().flatten().copied() {
+        let Ok((cmd, noclip, mut walker, mut last_tick)) = players.get_mut(entity) else {
             continue;
         };
-        let _ = slot;
+        if !noclip.0 {
+            continue;
+        }
         let mut flier = walker.0.to_noclip();
         let step = flier.step(PlayerCommand {
             forward: cmd.0.forward,

@@ -1,6 +1,8 @@
 // Cross-Area5 prerequisite: Area5's UI/render-side network consumer is outside
 // this area-4-only checkout; the virtual peers below are real qf_protocol endpoints.
 mod common;
+#[path = "virtual_net/legacy.rs"]
+mod legacy;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::net::SocketAddr;

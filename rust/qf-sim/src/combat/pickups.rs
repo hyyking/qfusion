@@ -85,6 +85,59 @@ pub enum PickupEvent {
     },
 }
 
+pub(crate) struct ItemReceiverMut<'a> {
+    health: &'a mut f32,
+    armor: &'a mut f32,
+    inventory: &'a mut Inventory,
+}
+
+impl<'a> ItemReceiverMut<'a> {
+    pub(crate) fn new(
+        health: &'a mut f32,
+        armor: &'a mut f32,
+        inventory: &'a mut Inventory,
+    ) -> Self {
+        Self {
+            health,
+            armor,
+            inventory,
+        }
+    }
+}
+
+pub(crate) struct AvailablePickup<'a> {
+    item: ItemId,
+    state: &'a mut PickupState,
+}
+
+pub(crate) fn available(item: ItemId, state: &mut PickupState) -> Option<AvailablePickup<'_>> {
+    if *state != PickupState::Available {
+        return None;
+    }
+    Some(AvailablePickup { item, state })
+}
+
+impl AvailablePickup<'_> {
+    pub(crate) fn try_collect(
+        self,
+        into: &mut ItemReceiverMut<'_>,
+        now_ms: u64,
+        pickup_key: usize,
+        player_slot: usize,
+    ) -> Option<PickupEvent> {
+        let def = self.item.def();
+        if !into.apply(def) {
+            return None;
+        }
+        *self.state = PickupState::RespawnAt(now_ms + u64::from(def.respawn_ms));
+        Some(PickupEvent::PickedUp {
+            pickup: pickup_key,
+            item: self.item,
+            player: player_slot,
+        })
+    }
+}
+
 /// Standalone collection of map pickups and their runtime respawn state.
 ///
 /// It can be constructed from a map entity lump and advanced with explicit
@@ -166,22 +219,18 @@ impl Pickups {
             return events;
         }
         let player_bounds = player_touch_bounds(player.origin);
+        let mut receiver =
+            ItemReceiverMut::new(&mut player.health, &mut player.armor, &mut player.inventory);
         for (index, pickup) in self.items.iter_mut().enumerate() {
-            if pickup.state != PickupState::Available {
+            let Some(available) = available(pickup.item, &mut pickup.state) else {
                 continue;
-            }
+            };
             let item_bounds = item_bounds(pickup.origin);
             if !player_bounds.intersects(&item_bounds) {
                 continue;
             }
-            let def = pickup.item.def();
-            if apply_item(player, def) {
-                pickup.state = PickupState::RespawnAt(now_ms + u64::from(def.respawn_ms));
-                events.push(PickupEvent::PickedUp {
-                    pickup: index,
-                    item: pickup.item,
-                    player: player_id,
-                });
+            if let Some(event) = available.try_collect(&mut receiver, now_ms, index, player_id) {
+                events.push(event);
             }
         }
         events
@@ -243,7 +292,7 @@ pub fn respawn_if_due(
 /// ammo items add the weapon's normal pickup amount, armor respects its tier
 /// ceilings, normal health items stop at 100, ignore-max health items can reach
 /// 200, and powerups gain the table's quantity plus one second.  The `stats`
-/// parameter is retained for the ECS-facing API and is not changed here.
+/// parameter is retained for compatibility and is not changed here.
 pub fn apply_item_parts(
     health: &mut f32,
     armor: &mut f32,
@@ -252,42 +301,48 @@ pub fn apply_item_parts(
     def: &ItemDef,
 ) -> bool {
     let _ = stats;
-    match def.kind {
-        ItemKind::Weapon(weapon) => inventory.pickup_weapon(weapon),
-        ItemKind::Ammo(weapon) => inventory.add_ammo(weapon, weapon.def().ammo_pickup),
-        ItemKind::Armor => {
-            let pickup_max = def.max as f32;
-            if *armor >= pickup_max {
-                return false;
+    ItemReceiverMut::new(health, armor, inventory).apply(def)
+}
+
+impl ItemReceiverMut<'_> {
+    fn apply(&mut self, def: &ItemDef) -> bool {
+        match def.kind {
+            ItemKind::Weapon(weapon) => self.inventory.pickup_weapon(weapon),
+            ItemKind::Ammo(weapon) => self.inventory.add_ammo(weapon, weapon.def().ammo_pickup),
+            ItemKind::Armor => {
+                let pickup_max = def.max as f32;
+                if *self.armor >= pickup_max {
+                    return false;
+                }
+                let tier_max = armor_tier_max(*self.armor);
+                let ceiling = if tier_max == 0.0 {
+                    pickup_max
+                } else {
+                    tier_max.max(pickup_max)
+                };
+                let new = (*self.armor + def.quantity as f32).min(ceiling);
+                if new <= *self.armor {
+                    return false;
+                }
+                *self.armor = new;
+                true
             }
-            let tier_max = armor_tier_max(*armor);
-            let ceiling = if tier_max == 0.0 {
-                pickup_max
-            } else {
-                tier_max.max(pickup_max)
-            };
-            let new = (*armor + def.quantity as f32).min(ceiling);
-            if new <= *armor {
-                return false;
+            ItemKind::Health { ignore_max } => {
+                if !ignore_max && *self.health >= START_HEALTH {
+                    return false;
+                }
+                let limit = if ignore_max {
+                    MAX_HEALTH_IGNORING_LIMIT
+                } else {
+                    START_HEALTH
+                };
+                *self.health = (*self.health + def.quantity as f32).min(limit);
+                true
             }
-            *armor = new;
-            true
-        }
-        ItemKind::Health { ignore_max } => {
-            if !ignore_max && *health >= START_HEALTH {
-                return false;
+            ItemKind::Powerup(powerup) => {
+                self.inventory.add_powerup(powerup, def.quantity + 1);
+                true
             }
-            let limit = if ignore_max {
-                MAX_HEALTH_IGNORING_LIMIT
-            } else {
-                START_HEALTH
-            };
-            *health = (*health + def.quantity as f32).min(limit);
-            true
-        }
-        ItemKind::Powerup(powerup) => {
-            inventory.add_powerup(powerup, def.quantity + 1);
-            true
         }
     }
 }
@@ -295,196 +350,7 @@ pub fn apply_item_parts(
 /// Applies an item to the player; returns false when the player gains nothing,
 /// in which case the item stays in the world (`G_PickupItem`).
 pub fn apply_item(player: &mut Player, def: &ItemDef) -> bool {
-    apply_item_parts(
-        &mut player.health,
-        &mut player.armor,
-        &mut player.inventory,
-        &mut player.stats,
-        def,
-    )
+    ItemReceiverMut::new(&mut player.health, &mut player.armor, &mut player.inventory).apply(def)
 }
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::combat::player::Team;
-    use crate::combat::weapons::WeaponId;
-
-    fn ent(pairs: &[(&str, &str)]) -> Entity {
-        Entity {
-            properties: pairs
-                .iter()
-                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-                .collect(),
-        }
-    }
-
-    fn player_at(origin: Vec3) -> Player {
-        let mut player = Player::new(Team::Alpha);
-        player.alive = true;
-        player.health = 100.0;
-        player.origin = origin;
-        player
-    }
-
-    fn lump() -> Vec<Entity> {
-        vec![
-            ent(&[("classname", "worldspawn")]),
-            ent(&[("classname", "weapon_rocketlauncher"), ("origin", "0 0 0")]),
-            ent(&[("classname", "item_armor_ya"), ("origin", "500 0 0")]),
-            ent(&[
-                ("classname", "ammo_rocketlauncher_weak"),
-                ("origin", "0 0 0"),
-            ]),
-            ent(&[("classname", "item_ammopack")]),
-        ]
-    }
-
-    #[test]
-    fn spawns_items_and_reports_unsupported() {
-        let (pickups, unsupported) = Pickups::from_entities(&lump());
-        assert_eq!(pickups.all().len(), 2);
-        assert_eq!(pickups.all()[0].entity, 1);
-        assert_eq!(unsupported.len(), 2);
-        assert_eq!(unsupported["item_ammopack"], 1);
-    }
-
-    #[test]
-    fn touch_collects_and_respawns() {
-        let (mut pickups, _) = Pickups::from_entities(&lump());
-        let mut player = player_at(Vec3::new(10.0, 0.0, 24.0));
-        let events = pickups.touch(1_000, 0, &mut player);
-        assert_eq!(events.len(), 1);
-        assert!(player.inventory.owns(WeaponId::RocketLauncher));
-        assert_eq!(player.inventory.ammo(WeaponId::RocketLauncher), 10);
-        assert_eq!(pickups.all()[0].state, PickupState::RespawnAt(6_000));
-
-        assert!(pickups.touch(1_008, 0, &mut player).is_empty(), "taken");
-        assert!(pickups.update(5_999).is_empty());
-        let events = pickups.update(6_000);
-        assert!(matches!(
-            events[..],
-            [PickupEvent::Respawned { pickup: 0, .. }]
-        ));
-        assert_eq!(pickups.all()[0].state, PickupState::Available);
-    }
-
-    #[test]
-    fn far_or_dead_players_collect_nothing() {
-        let (mut pickups, _) = Pickups::from_entities(&lump());
-        let mut far = player_at(Vec3::new(100.0, 0.0, 24.0));
-        assert!(pickups.touch(0, 0, &mut far).is_empty());
-        let mut dead = player_at(Vec3::new(0.0, 0.0, 24.0));
-        dead.alive = false;
-        assert!(pickups.touch(0, 0, &mut dead).is_empty());
-    }
-
-    #[test]
-    fn full_players_leave_items_in_the_world() {
-        let (mut pickups, _) = Pickups::from_entities(&lump());
-        let mut player = player_at(Vec3::new(0.0, 0.0, 24.0));
-        player.inventory.give_weapon(WeaponId::RocketLauncher, 10);
-        assert!(pickups.touch(0, 0, &mut player).is_empty());
-        assert_eq!(pickups.all()[0].state, PickupState::Available);
-    }
-
-    #[test]
-    fn armor_follows_legacy_tiers() {
-        let ya = item_by_classname("item_armor_ya").unwrap().def();
-        let ga = item_by_classname("item_armor_ga").unwrap().def();
-        let shard = item_by_classname("item_armor_shard").unwrap().def();
-        let mut player = player_at(Vec3::ZERO);
-        assert!(apply_item(&mut player, ya));
-        assert_eq!(player.armor, 75.0);
-        assert!(apply_item(&mut player, ya));
-        assert_eq!(player.armor, 125.0, "capped at the yellow ceiling");
-        assert!(!apply_item(&mut player, ya));
-        assert!(!apply_item(&mut player, ga), "green is capped at 100");
-        assert!(apply_item(&mut player, shard));
-        assert_eq!(player.armor, 130.0);
-    }
-
-    #[test]
-    fn health_respects_limits() {
-        let medium = item_by_classname("item_health_medium").unwrap().def();
-        let small = item_by_classname("item_health_small").unwrap().def();
-        let mega = item_by_classname("item_health_mega").unwrap().def();
-        let mut player = player_at(Vec3::ZERO);
-        player.health = 90.0;
-        assert!(apply_item(&mut player, medium));
-        assert_eq!(player.health, 100.0);
-        assert!(!apply_item(&mut player, medium));
-        assert!(apply_item(&mut player, small));
-        assert_eq!(player.health, 105.0);
-        assert!(apply_item(&mut player, mega));
-        assert_eq!(player.health, 200.0);
-    }
-
-    #[test]
-    fn powerups_add_seconds() {
-        let quad = item_by_classname("item_quad").unwrap().def();
-        let mut player = player_at(Vec3::ZERO);
-        assert!(apply_item(&mut player, quad));
-        assert_eq!(
-            player
-                .inventory
-                .powerup_seconds(crate::combat::items::Powerup::Quad),
-            31
-        );
-    }
-    #[test]
-    fn touch_bounds_cover_item_and_player_origins() {
-        let item = item_bounds(Vec3::new(10.0, 20.0, 30.0));
-        assert!(item.intersects(&player_touch_bounds(Vec3::new(10.0, 20.0, 30.0))));
-        assert!(!item.intersects(&player_touch_bounds(Vec3::new(100.0, 20.0, 30.0))));
-    }
-
-    #[test]
-    fn apply_item_parts_updates_individual_components() {
-        let mut health = 90.0;
-        let mut armor = 0.0;
-        let mut inventory = Inventory::default();
-        let mut stats = BTreeMap::from([("score".to_owned(), 7)]);
-
-        assert!(apply_item_parts(
-            &mut health,
-            &mut armor,
-            &mut inventory,
-            &mut stats,
-            item_by_classname("item_health_medium").unwrap().def(),
-        ));
-        assert_eq!(health, 100.0);
-
-        assert!(apply_item_parts(
-            &mut health,
-            &mut armor,
-            &mut inventory,
-            &mut stats,
-            item_by_classname("item_armor_ya").unwrap().def(),
-        ));
-        assert_eq!(armor, 75.0);
-
-        assert!(apply_item_parts(
-            &mut health,
-            &mut armor,
-            &mut inventory,
-            &mut stats,
-            item_by_classname("weapon_rocketlauncher").unwrap().def(),
-        ));
-        assert!(inventory.owns(WeaponId::RocketLauncher));
-        assert_eq!(stats["score"], 7);
-    }
-
-    #[test]
-    fn respawn_state_transitions_at_the_due_time() {
-        let item = item_by_classname("weapon_rocketlauncher").unwrap();
-        let mut state = PickupState::RespawnAt(100);
-        assert_eq!(respawn_if_due(&mut state, 7, item, 99), None);
-        assert_eq!(state, PickupState::RespawnAt(100));
-        assert_eq!(
-            respawn_if_due(&mut state, 7, item, 100),
-            Some(PickupEvent::Respawned { pickup: 7, item })
-        );
-        assert_eq!(state, PickupState::Available);
-        assert_eq!(respawn_if_due(&mut state, 7, item, 100), None);
-    }
-}
+mod tests;

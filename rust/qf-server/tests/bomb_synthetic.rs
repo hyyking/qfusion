@@ -623,6 +623,35 @@ fn early_round_friendly_fire_is_reflected_by_spawn_protection() {
 }
 
 #[test]
+fn human_only_carrier_uses_verified_prestep_hud_with_poststep_position() {
+    let script = r#"
+        fn spawn_filter() { #{mode_tag: "human-carrier", team_based: true, spawn_pickups: false, max_players_in_team: 0} }
+        fn init(g) { g.set_movement_locked(false); }
+        fn tick(g) { }
+        fn on_player_joined(g, id) { g.spawn_at(id, [0.0, 0.0, 24.0], 0.0); }
+        fn hud(g, id) {
+            #{gametype: "bomb", match_state: "playing", bomb: "carried",
+              carrying: true, bomb_origin: g.origin(id), can_shoot: false}
+        }
+    "#;
+    let mut h = Harness::new(test_match(
+        script,
+        &common::simple_map(),
+        &world_models(false),
+        common::SyntheticWorld::default(),
+        0xC411,
+    ));
+    h.add_human(0, "carrier", Team::Alpha);
+    h.tick();
+    let before = h.local(0).pmove.origin;
+    for _ in 0..8 {
+        h.tick_with(&[(0, walk(0.0, 1.0), PlayerInput::default())]);
+        assert_eq!(h.bomb_hud(0).bomb_origin, Some(h.local(0).pmove.origin));
+    }
+    assert_ne!(h.local(0).pmove.origin, before);
+}
+
+#[test]
 fn carried_bomb_origin_is_hidden_from_occluded_enemies_but_public_when_dropped() {
     let entities = bomb_map(
         &[point(0.0, 0.0, 24.0), point(0.0, 200.0, 24.0)],

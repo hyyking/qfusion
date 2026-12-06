@@ -4,9 +4,10 @@ use crate::combat::Inventory;
 use crate::combat::player::{Player as PlayerView, START_HEALTH, Team};
 
 use super::super::components::{Alive, Damageable, Hitbox, Slot};
+use super::super::player_read::{PlayerRead, PlayerReadError, PlayerRow, indexed_player};
 use super::{
     Armor, Health, MaxHealth, MovementLock, Noclip, PlayerStats, SLOT_CAPACITY, SlotIndex, TeamC,
-    Walker, default_walker, entity_of, refresh_noclip_players, spawn,
+    Walker, default_walker, entity_of, refresh_noclip_players, registered_players, spawn,
 };
 pub(crate) fn add_roster_player(world: &mut World, team: Team) -> usize {
     if !world.contains_resource::<MovementLock>() {
@@ -41,49 +42,49 @@ pub(crate) fn add_roster_player(world: &mut World, team: Team) -> usize {
 }
 
 pub(crate) fn player_count(world: &World) -> usize {
-    world.get_resource::<SlotIndex>().map_or(0, |index| {
-        index
-            .0
-            .iter()
-            .enumerate()
-            .filter(|(slot, entity)| {
-                entity.is_some_and(|entity| {
-                    world
-                        .get::<Slot>(entity)
-                        .is_some_and(|indexed| usize::from(indexed.0) == *slot)
-                })
-            })
-            .count()
-    })
+    registered_players(world).count()
 }
 
 pub(crate) fn roster_entity(world: &World, slot: usize) -> Option<Entity> {
-    let entity = world
-        .get_resource::<SlotIndex>()?
-        .0
-        .get(slot)
-        .copied()
-        .flatten()?;
-    world
-        .get::<Slot>(entity)
-        .is_some_and(|indexed| usize::from(indexed.0) == slot)
-        .then_some(entity)
+    match indexed_player(world, u8::try_from(slot).ok()?) {
+        Ok(entity) => entity.map(|entity| entity.id()),
+        Err(PlayerReadError::OutOfRange { .. }) => None,
+        Err(error) => {
+            tracing::error!(%error, "invalid roster index");
+            None
+        }
+    }
+}
+
+fn roster_components(world: &World, slot: usize) -> Option<(PlayerRead<'_>, &PlayerStats)> {
+    let entity = roster_entity(world, slot)?;
+    let Ok((row, stats)) = world
+        .entity(entity)
+        .get_components::<(PlayerRow, &PlayerStats)>()
+    else {
+        tracing::error!(slot, "roster player is missing required components");
+        return None;
+    };
+    Some((PlayerRead::from(row), stats))
+}
+
+pub(crate) fn roster_player_read(world: &World, slot: usize) -> Option<PlayerRead<'_>> {
+    roster_components(world, slot).map(|(player, _)| player)
 }
 
 pub(crate) fn get_player(world: &World, slot: usize) -> Option<PlayerView> {
-    let entity = roster_entity(world, slot)?;
-    let walker = &world.get::<Walker>(entity)?.0;
+    let (read, stats) = roster_components(world, slot)?;
     Some(PlayerView {
-        team: world.get::<TeamC>(entity)?.0,
-        alive: world.get::<Alive>(entity)?.0,
-        health: world.get::<Health>(entity)?.0,
-        armor: world.get::<Armor>(entity)?.0,
-        origin: walker.state.origin,
-        velocity: walker.state.velocity,
-        yaw: walker.view_angles.yaw,
-        pitch: walker.view_angles.pitch,
-        inventory: world.get::<Inventory>(entity)?.clone(),
-        stats: world.get::<PlayerStats>(entity)?.0.clone(),
+        team: read.team,
+        alive: read.alive,
+        health: read.health,
+        armor: read.armor,
+        origin: read.movement.state.origin,
+        velocity: read.movement.state.velocity,
+        yaw: read.movement.view_angles.yaw,
+        pitch: read.movement.view_angles.pitch,
+        inventory: read.inventory.clone(),
+        stats: stats.0.clone(),
     })
 }
 

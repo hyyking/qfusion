@@ -39,6 +39,7 @@ mod mover_tests;
 mod movers;
 mod parse;
 mod pickups;
+mod player_read;
 #[cfg(test)]
 mod player_tests;
 mod players;
@@ -56,6 +57,7 @@ pub use brush_models::BrushModels;
 pub use events::{Destination, MoverPose, Occupant, SpawnWarning, TriggerEvent, Victim};
 pub use map_entities::MapEntities;
 pub use movers::{MoverWorld, PushedPlayer};
+pub use player_read::{PlayerRead, PlayerReadError};
 pub use spawn_filter::MapSpawnFilter;
 
 pub use replication::{NetKey, NetPlayerRep, NetScope, ReplicationDelta};
@@ -141,22 +143,3 @@ pub const SUPPORTED_TARGETS: &[&str] = &[
 fn is_inert(classname: &str) -> bool {
     classname == "worldspawn" || SUPPORTED_TARGETS.contains(&classname)
 }
-
-#[cfg(test)]
-use super::movement::player::StepError;
-#[cfg(test)]
-use super::movement::pmove::{
-    PMF_ON_GROUND, PMF_TIME_TELEPORT, PmEvent, PmType, PmoveState, PredictedEvent, TouchContext,
-};
-#[cfg(test)]
-use super::movement::walk::{WalkCommand, WalkPlayer};
-#[cfg(test)]
-use bevy_ecs::prelude::World;
-#[cfg(test)]
-use brush_models::sweep_box;
-#[cfg(test)]
-use parse::atof;
-#[cfg(test)]
-use qf_content::bsp::entities::Entity;
-#[cfg(test)]
-use qf_math::Vec3;

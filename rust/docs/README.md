@@ -96,7 +96,11 @@ The checked-in client parser generates `qf-client --help`. With no launch target
 
 `qf-server --help` documents `<MAP>`, `--bind`, `--entry`, `--game-dir`, `--gametype {bomb,freeplay}`, `--gametype-script`, `--bots`, `--enemy`, `--bot-script`, `--max-clients`, `--snapshot-hz`, `--password`, `--pure`, `--no-pure`, `--cheats`, `--instagib`, `--g-knockback-scale`, `--g-self-knockback`, `--http-bind`, `--no-http-content`, `--content-base-url`, `--exit-on-disconnect`, `--idle-timeout-ms`, `--start-match`, `--trace` and `--trace-ticks`. `qf-swarm --help` lists its client-count, duration and expected-rejection options.
 
-Useful test commands (run serially with the isolated target directory above):
+## Tests
+
+Put scenarios that exercise the public engine API in the [server integration tests](../qf-server/tests/) or [simulation integration tests](../qf-sim/tests/). Cargo builds these as external callers, so they use the same API as the rest of the engine. Keep unit tests that inspect private state in a separate child module behind `#[cfg(test)]`; don't expose an engine field or ship a fixture just to make a test external.
+
+To run one integration target, use `cargo test --locked -p qf-sim --test replication_delta`, for example. Other useful commands (run serially with the isolated target directory above):
 
 ```powershell
 cargo test --locked -p qf-protocol

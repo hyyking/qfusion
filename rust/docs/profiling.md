@@ -35,6 +35,12 @@ cargo run --locked -p qf-server --release --features profile -- '<basewsw>\map_w
 
 Server simulation is fixed at 125 Hz. Snapshot cadence is configurable via `--snapshot-hz`; it is not the simulation step rate.
 
+With `profile`, `qf-server::match::pre_step_bots` covers pre-step bot preparation,
+`qf-server::match::publish_metadata` covers post-step match metadata, and
+`qf-server::net::snapshot_assembly` covers a due recipient's snapshot assembly
+and encoding. The first two are within the match tick; snapshot assembly runs
+during transmission polling. Trace durations include instrumentation overhead.
+
 ## Repeatable measurements and tests
 
 The current standalone opt-in measurement harnesses are in `qf-protocol/tests/codec_bench.rs` and `qf-server/tests/net_perf.rs`. They are ignored tests and must be run serially against an isolated target directory. In PowerShell:

@@ -3,45 +3,38 @@ use qf_protocol::{
     DynamicModelSnap, EntityVisibilityWire, InventoryWire, PlayerRosterEntry, SlotId,
     SnapshotPacket, SpawnCount,
 };
-use qf_sim::entities::{DynamicModelView, MoverPose, ReplicationDelta};
+use qf_sim::{
+    combat::Projectile,
+    entities::{DynamicModelView, MoverPose},
+};
 
-use crate::{PublishedFrame, ServerError, ServerResult};
+use crate::{
+    ServerError, ServerResult,
+    engine::{RecipientSnapshot, SnapshotWorld},
+};
 
-pub(crate) fn build_snapshot_with_replication(
-    frame: &PublishedFrame,
-    base: Option<&PublishedFrame>,
-    slot: SlotId,
+pub(crate) fn build_snapshot(
+    recipient: RecipientSnapshot<'_>,
     spawn_count: SpawnCount,
     acked_cmd_seq: u32,
     replication: ReplicationChanges,
     allow_pinned_base: bool,
 ) -> ServerResult<SnapshotPacket> {
-    if let Some(base) = base
-        && (!qf_protocol::sequence_is_newer(frame.server_tick, base.server_tick)
-            || (!allow_pinned_base && frame.server_tick.wrapping_sub(base.server_tick) > 256))
+    if let Some(base) = recipient.base
+        && (!qf_protocol::sequence_is_newer(recipient.server_tick, base.server_tick)
+            || (!allow_pinned_base && recipient.server_tick.wrapping_sub(base.server_tick) > 256))
     {
         return Err(ServerError::new(
             "snapshot base is outside the publication window",
         ));
     }
 
-    let mut local_player = frame
-        .locals
-        .iter()
-        .find(|(owner, _)| *owner == slot)
-        .map(|(_, local)| (*local).clone())
-        .ok_or_else(|| ServerError::new("published frame has no local player for peer"))?;
-    let current_hud = frame
-        .hud
-        .iter()
-        .find(|(owner, _)| *owner == slot)
-        .map(|(_, hud)| hud);
-    let gametype_hud = current_hud.and_then(|hud| {
-        let unchanged = base.is_some_and(|base| {
-            base.hud
-                .iter()
-                .any(|(owner, old)| *owner == slot && old == hud)
-        });
+    let mut local_player = (*recipient.local_player).clone();
+    let gametype_hud = recipient.hud.and_then(|hud| {
+        let unchanged = recipient
+            .base
+            .and_then(|base| base.hud)
+            .is_some_and(|old| old == hud);
         if unchanged {
             None
         } else {
@@ -49,16 +42,17 @@ pub(crate) fn build_snapshot_with_replication(
         }
     });
 
-    if let Some(base) = base
-        && base
-            .locals
-            .iter()
-            .find(|(owner, _)| *owner == slot)
-            .is_some_and(|(_, old)| old.inventory == local_player.inventory)
+    if recipient
+        .base
+        .and_then(|base| base.local_player)
+        .is_some_and(|old| old.inventory == local_player.inventory)
     {
         local_player.inventory = InventoryWire::Unchanged;
     }
-    let (roster_upserts, roster_removed) = roster_changes(frame, base, slot)?;
+    let (roster_upserts, roster_removed) = roster_changes(
+        recipient.roster,
+        recipient.base.map_or(&[][..], |base| base.roster),
+    );
     let ReplicationChanges {
         movers,
         movers_removed,
@@ -66,12 +60,15 @@ pub(crate) fn build_snapshot_with_replication(
         dynamic_models_upserted,
         dynamic_models_removed,
     } = replication;
-    let (projectiles_upserted, projectiles_removed) = projectile_changes(frame, base, slot)?;
+    let (projectiles_upserted, projectiles_removed) = projectile_changes(
+        recipient.projectiles,
+        recipient.base.map_or(&[][..], |base| base.projectiles),
+    );
 
     Ok(SnapshotPacket {
         spawn_count,
-        server_tick: frame.server_tick,
-        base_tick: base.map(|value| value.server_tick),
+        server_tick: recipient.server_tick,
+        base_tick: recipient.base.map(|base| base.server_tick),
         acked_cmd_seq,
         local_player,
         roster_upserts,
@@ -87,15 +84,10 @@ pub(crate) fn build_snapshot_with_replication(
     })
 }
 
-pub(crate) fn highest_lump_count(frame: &PublishedFrame) -> ServerResult<u16> {
-    let highest_visibility = frame
-        .replication
-        .lump_visibility
-        .iter()
-        .map(|(index, _)| *index)
-        .max();
+pub(crate) fn highest_lump_count(world: SnapshotWorld<'_>) -> ServerResult<u16> {
+    let highest_visibility = world.lump_visibility.iter().map(|(index, _)| *index).max();
     let mut highest = highest_visibility;
-    for mover in &frame.replication.movers {
+    for mover in world.movers {
         let index = u16::try_from(mover.entity)
             .map_err(|_| ServerError::new("mover entity index exceeds snapshot wire format"))?;
         highest = Some(highest.map_or(index, |previous| previous.max(index)));
@@ -109,32 +101,16 @@ pub(crate) fn highest_lump_count(frame: &PublishedFrame) -> ServerResult<u16> {
 }
 // Published frame vectors retain their map-key ordering, avoiding per-peer temporary maps.
 fn roster_changes(
-    frame: &PublishedFrame,
-    base: Option<&PublishedFrame>,
-    slot: SlotId,
-) -> ServerResult<(Vec<PlayerRosterEntry>, Vec<SlotId>)> {
-    let current = frame
-        .roster_views
-        .iter()
-        .find(|(owner, _)| *owner == slot)
-        .map(|(_, roster)| roster.as_slice())
-        .ok_or_else(|| ServerError::new("published frame has no recipient roster view"))?;
-    let previous = base.map(|base| {
-        base.roster_views
-            .iter()
-            .find(|(owner, _)| *owner == slot)
-            .map(|(_, roster)| roster.as_slice())
-            .unwrap_or(&[])
-    });
+    current: &[PlayerRosterEntry],
+    previous: &[PlayerRosterEntry],
+) -> (Vec<PlayerRosterEntry>, Vec<SlotId>) {
     let upserts = current
         .iter()
         .filter_map(|entry| {
-            let old = previous.and_then(|roster| {
-                roster
-                    .binary_search_by_key(&entry.slot.as_u8(), |old| old.slot.as_u8())
-                    .ok()
-                    .map(|index| &roster[index])
-            });
+            let old = previous
+                .binary_search_by_key(&entry.slot.as_u8(), |old| old.slot.as_u8())
+                .ok()
+                .map(|index| &previous[index]);
             if old.is_some_and(|old| old == entry) {
                 return None;
             }
@@ -153,8 +129,7 @@ fn roster_changes(
         })
         .collect();
     let removed = previous
-        .into_iter()
-        .flatten()
+        .iter()
         .filter(|entry| {
             current
                 .binary_search_by_key(&entry.slot.as_u8(), |current| current.slot.as_u8())
@@ -162,28 +137,12 @@ fn roster_changes(
         })
         .map(|entry| entry.slot)
         .collect();
-    Ok((upserts, removed))
+    (upserts, removed)
 }
 fn projectile_changes(
-    frame: &PublishedFrame,
-    base: Option<&PublishedFrame>,
-    slot: SlotId,
-) -> ServerResult<(Vec<qf_sim::combat::Projectile>, Vec<u32>)> {
-    let current = frame
-        .projectile_views
-        .iter()
-        .find(|(owner, _)| *owner == slot)
-        .map(|(_, projectiles)| projectiles.as_slice())
-        .ok_or_else(|| ServerError::new("published frame has no recipient projectile view"))?;
-    let previous = base
-        .map(|base| {
-            base.projectile_views
-                .iter()
-                .find(|(owner, _)| *owner == slot)
-                .map(|(_, projectiles)| projectiles.as_slice())
-                .unwrap_or(&[])
-        })
-        .unwrap_or(&[]);
+    current: &[Projectile],
+    previous: &[Projectile],
+) -> (Vec<Projectile>, Vec<u32>) {
     let upserted = current
         .iter()
         .filter(|item| {
@@ -202,7 +161,7 @@ fn projectile_changes(
         })
         .map(|item| item.id)
         .collect();
-    Ok((upserted, removed))
+    (upserted, removed)
 }
 #[derive(Clone)]
 pub(crate) struct ReplicationChanges {
@@ -214,11 +173,11 @@ pub(crate) struct ReplicationChanges {
 }
 
 pub(crate) fn replication_changes(
-    current: &ReplicationDelta,
-    base: Option<&ReplicationDelta>,
+    current: SnapshotWorld<'_>,
+    base: Option<SnapshotWorld<'_>>,
     lump_count: u16,
 ) -> ServerResult<ReplicationChanges> {
-    let base_movers = base.map_or(&[][..], |base| base.movers.as_slice());
+    let base_movers = base.map_or(&[][..], |base| base.movers);
     let movers = current
         .movers
         .iter()
@@ -301,7 +260,7 @@ pub(crate) fn replication_changes(
         EntityVisibilityWire::Delta(changes)
     } else {
         let mut bits = vec![0_u8; usize::from(lump_count).div_ceil(8)];
-        for (index, visible) in &current.lump_visibility {
+        for (index, visible) in current.lump_visibility {
             if *visible {
                 bits[usize::from(*index) / 8] |= 1 << (*index % 8);
             }
@@ -309,12 +268,12 @@ pub(crate) fn replication_changes(
         EntityVisibilityWire::FullBitset { lump_count, bits }
     };
 
-    let base_models = base.map_or(&[][..], |base| base.dynamic_models.as_slice());
+    let base_models = base.map_or(&[][..], |base| base.dynamic_models);
     for model in current.dynamic_models.iter().chain(base_models) {
         dynamic_model_path(model)?;
     }
     let mut dynamic_models_upserted = Vec::new();
-    for model in &current.dynamic_models {
+    for model in current.dynamic_models {
         let old = base_models
             .binary_search_by_key(&model.id, |candidate| candidate.id)
             .ok()

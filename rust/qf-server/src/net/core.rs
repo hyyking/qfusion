@@ -81,23 +81,6 @@ fn legacy_hello_nonce(bytes: &[u8]) -> Option<u64> {
     Some(client_nonce)
 }
 
-#[cfg(test)]
-fn legacy_v2_hello_nonce(bytes: &[u8]) -> Option<u64> {
-    if bytes.get(4).copied() == Some(LEGACY_PROTOCOL_VERSION) {
-        legacy_hello_nonce(bytes)
-    } else {
-        None
-    }
-}
-
-#[cfg(test)]
-fn legacy_v2_version_mismatch_datagram(
-    client_nonce: u64,
-    max_reply_len: usize,
-) -> Result<Option<BoundedDatagram>, ProtocolError> {
-    legacy_version_mismatch_datagram(LEGACY_PROTOCOL_VERSION, client_nonce, max_reply_len)
-}
-
 fn legacy_version_mismatch_datagram(
     legacy_version: u8,
     client_nonce: u64,
@@ -386,7 +369,7 @@ pub(crate) struct Impl {
     poll_cursor: Option<SocketAddr>,
     next_command_id: u64,
     pending_command_replies: BTreeMap<u64, (SocketAddr, SlotId, bool)>,
-    pending_initial_team_feedback: VecDeque<(SocketAddr, SlotId, Team)>,
+    pending_initial_team_feedback: VecDeque<(SocketAddr, SlotId)>,
     replication_snapshot_cache: Option<ReplicationSnapshotCache>,
 }
 
@@ -416,7 +399,7 @@ impl Impl {
         };
         let _configured_bind = config.bind;
         let initial_frame = game.frame(None)?;
-        let lump_count = super::snapshot::highest_lump_count(&initial_frame)?;
+        let lump_count = super::snapshot::highest_lump_count(initial_frame.snapshot_world())?;
         let mut frames = VecDeque::new();
         frames.push_back(Arc::new(initial_frame));
         let slots = (0..max_clients)
@@ -723,23 +706,16 @@ impl Impl {
             }
         }
         let pending_initial_team_feedback = std::mem::take(&mut self.pending_initial_team_feedback);
-        for (addr, slot, requested_team) in pending_initial_team_feedback {
+        for (addr, slot) in pending_initial_team_feedback {
             let peer_active = self
                 .peer(addr)
                 .is_some_and(|peer| peer.slot == slot && peer.is_active());
-            if peer_active && let Some(rejected_team) = self.game.take_initial_team_rejection(slot)
-            {
-                let team_name = match rejected_team {
-                    Team::Alpha => "Alpha",
-                    Team::Beta => "Beta",
-                    Team::Spectator => "Spectator",
-                };
-                debug_assert_eq!(rejected_team, requested_team);
+            if peer_active && let Some(text) = self.game.take_join_feedback(slot) {
                 self.queue_peer_message(
                     addr,
                     S2CReliable::ServerPrint {
                         kind: PrintKind::CommandError,
-                        text: format!("Team {team_name} is FULL"),
+                        text: text.into(),
                     },
                 )?;
             }
@@ -753,7 +729,7 @@ impl Impl {
         }
         self.lump_count = self
             .lump_count
-            .max(super::snapshot::highest_lump_count(&frame)?);
+            .max(super::snapshot::highest_lump_count(frame.snapshot_world())?);
         self.frames.push_back(Arc::new(frame));
         while self.frames.len() > 257 {
             self.frames.pop_front();
@@ -793,21 +769,13 @@ impl Impl {
             }
         }
         let tick = self.frames.back().map_or(0, |frame| frame.server_tick);
-        let mut events = self.game.drain_events();
-        // Damage events are simulation-side inputs, not wire events.
-        events.retain(|event| {
-            !matches!(
-                event,
-                qf_protocol::NetGameEvent::Weapon(qf_sim::combat::WeaponEvent::Damage { .. })
-            )
-        });
-        if !events.is_empty() {
+        if let Some(events) = self.game.drain_network_events() {
             for slot in &mut self.slots {
                 if let ServerSlot::Human(peer) = slot
                     && peer.is_active()
                     && !peer.reliable_overflowed
                 {
-                    let visible = self.game.filter_events_for_recipient(peer.slot, &events);
+                    let visible = events.for_recipient(peer.slot);
                     if visible.is_empty() {
                         continue;
                     }
@@ -1050,234 +1018,4 @@ fn protocol_error(error: impl std::fmt::Display) -> ServerError {
 }
 
 #[cfg(test)]
-mod legacy_v2_version_mismatch_tests {
-    use super::{
-        LEGACY_PROTOCOL_V3, LEGACY_PROTOCOL_V4, LEGACY_PROTOCOL_VERSION, MAX_DATAGRAM,
-        legacy_hello_nonce, legacy_v2_hello_nonce, legacy_v2_version_mismatch_datagram,
-        legacy_version_mismatch_datagram,
-    };
-    use qf_protocol::codec::{PacketHeader, PacketKind, decode_header};
-    use qf_protocol::messages::handshake::{HandshakeMsg, RejectReason, decode_handshake};
-    use qf_protocol::{ProtocolError, encode_handshake_datagram, types::HEADER_LEN};
-
-    fn legacy_hello(name: &str) -> ([u8; MAX_DATAGRAM], usize) {
-        let mut bytes = [0_u8; MAX_DATAGRAM];
-        let length = encode_handshake_datagram(
-            PacketHeader {
-                kind: PacketKind::Handshake,
-                payload_len: 0,
-                sequence: 0,
-                ack: 0,
-                ack_bits: 0,
-                session_token: 0,
-                tick: 0,
-            },
-            &HandshakeMsg::Hello {
-                client_nonce: 0x1020_3040_5060_7080,
-                version: LEGACY_PROTOCOL_VERSION,
-                name: name.into(),
-            },
-            &mut bytes,
-        )
-        .unwrap();
-        bytes[4] = LEGACY_PROTOCOL_VERSION;
-        (bytes, length)
-    }
-
-    #[test]
-    fn legacy_hello_gets_readable_version_rejection_without_amplification() {
-        let (request, request_len) = legacy_hello("legacy-client-name-long-enough");
-        let nonce = legacy_v2_hello_nonce(&request[..request_len]).unwrap();
-        let reply = legacy_v2_version_mismatch_datagram(nonce, request_len)
-            .unwrap()
-            .unwrap();
-        let bytes = reply.as_slice();
-        assert!(bytes.len() <= request_len);
-        assert!(bytes.len() <= MAX_DATAGRAM);
-        assert_eq!(
-            usize::from(u16::from_be_bytes([bytes[6], bytes[7]])),
-            bytes.len() - HEADER_LEN
-        );
-        let (short_request, short_request_len) = legacy_hello("player");
-        let short_nonce = legacy_v2_hello_nonce(&short_request[..short_request_len]).unwrap();
-        let short_reply = legacy_v2_version_mismatch_datagram(short_nonce, short_request_len)
-            .unwrap()
-            .unwrap();
-        assert_eq!(short_reply.as_slice().len(), short_request_len);
-        assert_eq!(
-            decode_handshake(&short_reply.as_slice()[HEADER_LEN..]).unwrap(),
-            HandshakeMsg::ConnectRejected {
-                client_nonce: short_nonce,
-                reason: RejectReason::VersionMismatch,
-                message: "Use v5".into(),
-            }
-        );
-        assert_eq!(bytes[4], LEGACY_PROTOCOL_VERSION);
-        assert_eq!(
-            decode_header(bytes),
-            Err(ProtocolError::UnsupportedVersion(LEGACY_PROTOCOL_VERSION))
-        );
-        assert_eq!(
-            decode_handshake(&bytes[HEADER_LEN..]).unwrap(),
-            HandshakeMsg::ConnectRejected {
-                client_nonce: nonce,
-                reason: RejectReason::VersionMismatch,
-                message: "Server requires QFNP v5".into(),
-            }
-        );
-
-        let (mut malformed, malformed_len) = legacy_hello("bad-length");
-        malformed[HEADER_LEN + 10..HEADER_LEN + 12].copy_from_slice(&0_u16.to_be_bytes());
-        assert!(legacy_v2_hello_nonce(&malformed[..malformed_len]).is_none());
-        let (mut invalid_token, invalid_token_len) = legacy_hello("valid-name");
-        invalid_token[20..24].copy_from_slice(&1_u32.to_be_bytes());
-        assert!(legacy_v2_hello_nonce(&invalid_token[..invalid_token_len]).is_none());
-    }
-
-    #[test]
-    fn legacy_v3_and_v4_hellos_get_v5_version_rejection() {
-        let (request, request_len) = legacy_hello("v3-client-name-long-enough");
-        for version in [LEGACY_PROTOCOL_V3, LEGACY_PROTOCOL_V4] {
-            let mut request = request;
-            request[4] = version;
-            request[HEADER_LEN + 9] = version;
-            let nonce = legacy_hello_nonce(&request[..request_len]).unwrap();
-            let reply = legacy_version_mismatch_datagram(version, nonce, request_len)
-                .unwrap()
-                .unwrap();
-            assert!(reply.as_slice().len() <= request_len);
-            assert_eq!(reply.as_slice()[4], version);
-            assert_eq!(
-                decode_handshake(&reply.as_slice()[HEADER_LEN..]).unwrap(),
-                HandshakeMsg::ConnectRejected {
-                    client_nonce: nonce,
-                    reason: RejectReason::VersionMismatch,
-                    message: "Server requires QFNP v5".into(),
-                }
-            );
-        }
-    }
-}
-
-#[cfg(test)]
-mod content_url_tests {
-    use super::{builtin_content_url_for_peer_with_route, content_http_url_for_peer};
-    use std::net::{IpAddr, SocketAddr};
-
-    fn addr(value: &str) -> SocketAddr {
-        value.parse().unwrap()
-    }
-
-    #[test]
-    fn wildcard_udp_does_not_expose_explicit_loopback_http_to_remote_peers() {
-        let http_listener = addr("127.0.0.2:40123");
-        assert_eq!(
-            content_http_url_for_peer(None, Some(http_listener), addr("127.0.0.1:27960")),
-            Some("http://127.0.0.2:40123".into())
-        );
-        assert_eq!(
-            content_http_url_for_peer(None, Some(http_listener), addr("192.0.2.10:27960")),
-            None
-        );
-        assert_eq!(
-            content_http_url_for_peer(None, Some(http_listener), addr("[2001:db8::2]:27960")),
-            None
-        );
-        assert_eq!(
-            builtin_content_url_for_peer_with_route(
-                addr("[::1]:40123"),
-                addr("[::1]:27960"),
-                |_| panic!("explicit loopback listeners do not use route discovery"),
-            )
-            .as_deref(),
-            Some("http://[::1]:40123")
-        );
-    }
-
-    #[test]
-    fn wildcard_listener_uses_the_peer_specific_route() {
-        let listener = addr("0.0.0.0:40123");
-        let first_peer = addr("198.51.100.10:27960");
-        let second_peer = addr("203.0.113.20:27960");
-        let first_url = builtin_content_url_for_peer_with_route(listener, first_peer, |peer| {
-            assert_eq!(peer, first_peer);
-            Some("192.0.2.10".parse::<IpAddr>().unwrap())
-        });
-        let second_url = builtin_content_url_for_peer_with_route(listener, second_peer, |peer| {
-            assert_eq!(peer, second_peer);
-            Some("192.0.2.20".parse::<IpAddr>().unwrap())
-        });
-        assert_eq!(first_url.as_deref(), Some("http://192.0.2.10:40123"));
-        assert_eq!(second_url.as_deref(), Some("http://192.0.2.20:40123"));
-    }
-
-    #[test]
-    fn external_url_is_advertised_verbatim() {
-        let url = "http://content.example.invalid/qf/paks/?channel=stable";
-        assert_eq!(
-            content_http_url_for_peer(Some(url), None, addr("203.0.113.20:27960")),
-            Some(url.to_owned())
-        );
-    }
-
-    #[test]
-    fn builtin_listener_advertisement_supports_ipv4_and_ipv6() {
-        assert_eq!(
-            builtin_content_url_for_peer_with_route(
-                addr("0.0.0.0:40123"),
-                addr("198.51.100.10:27960"),
-                |_| Some("192.0.2.10".parse().unwrap()),
-            )
-            .as_deref(),
-            Some("http://192.0.2.10:40123")
-        );
-        assert_eq!(
-            builtin_content_url_for_peer_with_route(
-                addr("[::]:40123"),
-                addr("[2001:db8::10]:27960"),
-                |_| Some("2001:db8::20".parse().unwrap()),
-            )
-            .as_deref(),
-            Some("http://[2001:db8::20]:40123")
-        );
-        assert_eq!(
-            builtin_content_url_for_peer_with_route(
-                addr("[::]:40123"),
-                addr("[::1]:27960"),
-                |_| None,
-            )
-            .as_deref(),
-            Some("http://[::1]:40123")
-        );
-        assert_eq!(
-            builtin_content_url_for_peer_with_route(
-                addr("0.0.0.0:40123"),
-                addr("127.0.0.1:27960"),
-                |_| None,
-            )
-            .as_deref(),
-            Some("http://127.0.0.1:40123")
-        );
-    }
-
-    #[test]
-    fn explicit_unicast_listener_requires_matching_peer_family() {
-        assert_eq!(
-            builtin_content_url_for_peer_with_route(
-                addr("192.0.2.10:40123"),
-                addr("198.51.100.20:27960"),
-                |_| panic!("route lookup is unnecessary for a unicast listener"),
-            )
-            .as_deref(),
-            Some("http://192.0.2.10:40123")
-        );
-        assert_eq!(
-            builtin_content_url_for_peer_with_route(
-                addr("192.0.2.10:40123"),
-                addr("[2001:db8::20]:27960"),
-                |_| panic!("a different address family cannot reach this listener"),
-            ),
-            None
-        );
-    }
-}
+mod content_url_tests;

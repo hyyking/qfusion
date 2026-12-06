@@ -186,7 +186,7 @@ impl MapEntities {
         amount: f32,
         cause: DamageCause,
     ) -> Option<DamageRequest> {
-        let player = players::get_player(&self.world, victim)?;
+        let player = players::roster_player_read(&self.world, victim)?;
         let damageable = players::roster_entity(&self.world, victim)
             .and_then(|entity| self.world.get::<components::Damageable>(entity))
             .is_some_and(|damageable| damageable.0);
@@ -252,7 +252,7 @@ impl MapEntities {
                             return Vec::new();
                         };
                         let victim = usize::from(slot);
-                        if players::get_player(&self.world, victim).is_none() {
+                        if players::roster_player_read(&self.world, victim).is_none() {
                             return Vec::new();
                         }
                         victim
@@ -264,7 +264,7 @@ impl MapEntities {
             _ => return Vec::new(),
         };
         let amount = if lethal {
-            players::get_player(&self.world, victim)
+            players::roster_player_read(&self.world, victim)
                 .map_or(1.0, |player| player.health + player.armor + 1.0)
         } else {
             amount
@@ -289,7 +289,7 @@ impl MapEntities {
                 }
             }
         }
-        for slot in self.player_slots() {
+        for slot in self.iter_player_slots() {
             let Some(outcome) = self.last_outcome(slot) else {
                 continue;
             };

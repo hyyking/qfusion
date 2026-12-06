@@ -1,6 +1,6 @@
 mod common;
 
-use common::{Harness, simple_map, test_match, world_models};
+use common::{Harness, empty_match, simple_map, test_match, world_models};
 use qf_protocol::ServerFlags;
 use qf_server::gametype::RhaiGametypeHost;
 use qf_server::{ServerConfig, ServerMatch};
@@ -162,4 +162,31 @@ fn only_the_public_with_world_boundary_is_needed_for_test_games() {
     assert_eq!(h.game.published_tick(), 0);
     h.tick();
     assert_eq!(h.game.published_tick(), 1);
+}
+
+#[test]
+fn draining_outgoing_events_does_not_change_state_hash() {
+    let source = r#"
+            fn spawn_filter() { #{mode_tag: "hash-test", team_based: false, spawn_pickups: false, max_players_in_team: 0} }
+            fn init(g) { }
+            fn tick(g) { g.emit("announcement", #{ text: "outbound" }); }
+        "#;
+    let mut game = empty_match(source, 1, 1);
+    game.tick(&[]).unwrap();
+    let before = game.state_hash();
+    assert!(!game.drain_events().is_empty());
+    assert_eq!(game.state_hash(), before);
+}
+
+#[test]
+fn compile_requires_actual_required_hook_arities_and_hashes_source() {
+    assert!(
+        RhaiGametypeHost::compile("fn spawn_filter() { #{} } fn init() {} fn tick(g) {}").is_err()
+    );
+    let source = "fn spawn_filter() { #{mode_tag: \"x\", team_based: false, spawn_pickups: true, max_players_in_team: 0} } fn init(g) {} fn tick(g) {}";
+    let host = RhaiGametypeHost::compile(source).unwrap();
+    assert_eq!(
+        host.script_hash().0,
+        qf_content::sha256::sha256_bytes(source.as_bytes())
+    );
 }

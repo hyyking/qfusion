@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+mod empty_world;
+
 use std::sync::Arc;
 
 use qf_content::bsp::{Model, entities::Entity};
@@ -290,6 +292,27 @@ pub fn test_match(
         Box::new(game_type),
     )
     .expect("synthetic map and gametype should initialize")
+}
+
+pub fn empty_match(script: &str, seed: u64, max_clients: u8) -> ServerMatch {
+    let world = Arc::new(empty_world::EmptyWorld);
+    ServerMatch::with_world(
+        ServerConfig {
+            seed,
+            max_clients,
+            flags: ServerFlags {
+                pure: false,
+                cheats: false,
+                instagib: false,
+            },
+        },
+        world.clone(),
+        world,
+        &[],
+        &[],
+        Box::new(RhaiGametypeHost::compile(script).unwrap()),
+    )
+    .unwrap()
 }
 
 pub struct Harness {

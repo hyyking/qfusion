@@ -1,5 +1,11 @@
 use super::*;
 
+#[derive(Clone, Copy, Default)]
+struct WirePlayerTrace {
+    valid_origin: Option<bool>,
+    lookahead_eye: Option<Vec3>,
+}
+
 impl Impl {
     pub(super) fn are_teammates(&self, left: Team, right: Team) -> bool {
         self.filter.team_based && left == right && left.is_playing()
@@ -443,9 +449,9 @@ impl Impl {
     ) -> Option<VisibilityIdentity> {
         Some(VisibilityIdentity {
             revision: self.slot_revisions[usize::from(slot)],
-            team: projection.player.team,
+            team: projection.team,
             kind: self.slots.get(&slot)?.kind,
-            alive: projection.player.alive,
+            alive: projection.alive,
             noclip: projection.noclip,
             teleport_seq: self.sim.player_teleport_seq(slot).unwrap_or(0),
         })
@@ -499,15 +505,14 @@ impl Impl {
                     let target_slot = entry.slot.as_u8();
                     let target = players.get(&target_slot);
                     let same_slot = target_slot == recipient_slot;
-                    let same_team = target.is_some_and(|target| {
-                        self.are_teammates(recipient.player.team, target.player.team)
-                    });
+                    let same_team = target
+                        .is_some_and(|target| self.are_teammates(recipient.team, target.team));
                     let key = usize::from(recipient_slot) * qf_protocol::types::MAX_SLOTS as usize
                         + usize::from(target_slot);
                     let enemy_pair = !same_slot
                         && entry.alive
-                        && recipient.player.alive
-                        && !recipient.player.team.is_spectator()
+                        && recipient.alive
+                        && !recipient.team.is_spectator()
                         && !same_team;
                     let visible_enemy = if enemy_pair {
                         match (recipient_identity, identities.get(&target_slot).copied()) {
@@ -539,9 +544,8 @@ impl Impl {
                         holds[key] = None;
                         false
                     };
-                    let authorized = !same_slot
-                        && entry.alive
-                        && (recipient.player.team.is_spectator() || same_team);
+                    let authorized =
+                        !same_slot && entry.alive && (recipient.team.is_spectator() || same_team);
                     let strict_visible_enemy = enemy_pair && strict_player_los[key];
                     if authorized || visible_enemy {
                         if !same_slot
@@ -557,7 +561,7 @@ impl Impl {
                         && !strict_visible_enemy
                         && !same_slot
                         && !same_team
-                        && !recipient.player.team.is_spectator()
+                        && !recipient.team.is_spectator()
                     {
                         projected.is_carrier = false;
                     }
@@ -580,10 +584,10 @@ impl Impl {
             let left = &players[&left_slot];
             for &right_slot in slots.iter().skip(index + 1) {
                 let right = &players[&right_slot];
-                let visible = left.player.team.is_spectator()
-                    || right.player.team.is_spectator()
-                    || self.are_teammates(left.player.team, right.player.team)
-                    || self.trace_los(left.walk.eye_position(), right.walk.eye_position(), movers);
+                let visible = left.team.is_spectator()
+                    || right.team.is_spectator()
+                    || self.are_teammates(left.team, right.team)
+                    || self.trace_los(left.eye_position(), right.eye_position(), movers);
                 result[usize::from(left_slot) * width + usize::from(right_slot)] = visible;
                 result[usize::from(right_slot) * width + usize::from(left_slot)] = visible;
             }
@@ -598,52 +602,78 @@ impl Impl {
     ) -> ([bool; PLAYER_LOS_CELLS], [bool; PLAYER_LOS_CELLS]) {
         let mut current = [false; PLAYER_LOS_CELLS];
         let mut lookahead = [false; PLAYER_LOS_CELLS];
+        let mut traces = [WirePlayerTrace::default(); qf_protocol::types::MAX_SLOTS as usize];
         let width = qf_protocol::types::MAX_SLOTS as usize;
         for (&viewer_slot, viewer) in players {
-            if !viewer.player.alive || viewer.player.team.is_spectator() {
+            if !viewer.alive || viewer.team.is_spectator() {
                 continue;
             }
+            let viewer_id = SlotId::new(viewer_slot).expect("valid wire visibility viewer slot");
             for (&target_slot, target) in players {
                 if viewer_slot == target_slot
-                    || !target.player.alive
-                    || self.are_teammates(viewer.player.team, target.player.team)
+                    || !target.alive
+                    || self.are_teammates(viewer.team, target.team)
                 {
                     continue;
                 }
-                let key = usize::from(viewer_slot) * width + usize::from(target_slot);
-                (current[key], lookahead[key]) = self.wire_pair_visibility(viewer, target, movers);
+                let target_id =
+                    SlotId::new(target_slot).expect("valid wire visibility target slot");
+                let key = viewer_id.as_usize() * width + target_id.as_usize();
+                (current[key], lookahead[key]) = self.wire_pair_visibility(
+                    viewer,
+                    target,
+                    movers,
+                    &mut traces,
+                    viewer_id,
+                    target_id,
+                );
             }
         }
         (current, lookahead)
     }
 
-    pub(super) fn wire_pair_visibility(
+    fn wire_pair_visibility(
         &self,
         viewer: &PlayerProjection,
         target: &PlayerProjection,
         movers: &[qf_sim::entities::MoverPose],
+        traces: &mut [WirePlayerTrace; qf_protocol::types::MAX_SLOTS as usize],
+        viewer_id: SlotId,
+        target_id: SlotId,
     ) -> (bool, bool) {
-        let viewer_eye = viewer.walk.eye_position();
-        let target_eye = target.walk.eye_position();
+        let viewer_eye = viewer.eye_position();
+        let target_eye = target.eye_position();
         if self.trace_los(viewer_eye, target_eye, movers) {
             return (true, false);
         }
-        if !self.valid_trace_origin(viewer_eye, movers)
-            || !self.valid_trace_origin(target_eye, movers)
+        if !*traces[viewer_id.as_usize()]
+            .valid_origin
+            .get_or_insert_with(|| self.valid_trace_origin(viewer_eye, movers))
+            || !*traces[target_id.as_usize()]
+                .valid_origin
+                .get_or_insert_with(|| self.valid_trace_origin(target_eye, movers))
         {
             return (false, false);
         }
 
         // The slow path is capped at seven hull traces and five lookahead rays.
-        let target_samples = Self::wire_hull_sample_points(&target.walk);
+        let target_samples = Self::wire_hull_sample_points(&target.pmove);
         for point in target_samples {
             if self.trace_los(viewer_eye, point, movers) {
                 return (true, false);
             }
         }
 
-        let viewer_future = self.clamped_lookahead(viewer_eye, viewer.walk.state.velocity, movers);
-        let target_future = self.clamped_lookahead(target_eye, target.walk.state.velocity, movers);
+        let viewer_future = *traces[viewer_id.as_usize()]
+            .lookahead_eye
+            .get_or_insert_with(|| {
+                self.clamped_lookahead(viewer_eye, viewer.pmove.velocity, movers)
+            });
+        let target_future = *traces[target_id.as_usize()]
+            .lookahead_eye
+            .get_or_insert_with(|| {
+                self.clamped_lookahead(target_eye, target.pmove.velocity, movers)
+            });
         let viewer_offset = viewer_future - viewer_eye;
         let target_offset = target_future - target_eye;
         if viewer_offset.length_squared() <= f32::EPSILON
@@ -660,10 +690,10 @@ impl Impl {
         (false, lookahead_visible)
     }
 
-    pub(super) fn wire_hull_sample_points(walk: &WalkPlayer) -> [Vec3; 7] {
-        let origin = walk.state.origin;
-        let mins = walk.state.mins;
-        let maxs = walk.state.maxs;
+    pub(super) fn wire_hull_sample_points(pmove: &PmoveState) -> [Vec3; 7] {
+        let origin = pmove.origin;
+        let mins = pmove.mins;
+        let maxs = pmove.maxs;
         let mid_z = (mins[2] + maxs[2]) * 0.5;
         [
             origin + Vec3::new(0.0, 0.0, mins[2] + 2.0),
@@ -790,12 +820,12 @@ impl Impl {
                 let visible = projectiles
                     .iter()
                     .filter(|projectile| {
-                        if recipient.player.team.is_spectator()
+                        if recipient.team.is_spectator()
                             || projectile.owner == usize::from(recipient_slot)
                         {
                             return true;
                         }
-                        self.trace_los(recipient.walk.eye_position(), projectile.origin, movers)
+                        self.trace_los(recipient.eye_position(), projectile.origin, movers)
                     })
                     .cloned()
                     .collect();
@@ -804,3 +834,6 @@ impl Impl {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests;

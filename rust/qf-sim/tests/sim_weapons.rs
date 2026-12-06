@@ -3,46 +3,22 @@
 use qf_content::bsp::entities::Entity;
 use qf_math::Vec3;
 use qf_sim::combat::{PlayerInput, WeaponEvent, WeaponId};
-use qf_sim::entities::{BrushModels, MapEntities};
+use qf_sim::entities::MapEntities;
 use qf_sim::movement::player::NoclipPlayer;
-use qf_sim::movement::pmove::{CONTENTS_SOLID, PmTrace, PmoveWorld};
 use qf_sim::movement::walk::{WalkCommand, WalkPlayer};
 use qf_sim::sim::{Sim, SimEvent};
 
-struct Models;
+use support::{empty::EmptyWorld as Models, floor::Floor};
 
-impl BrushModels for Models {
-    fn model_bounds(&self, _: usize) -> Option<(Vec3, Vec3)> {
-        None
-    }
-
-    fn box_touches_model(&self, _: usize, _: Vec3, _: Vec3, _: Vec3) -> bool {
-        false
-    }
+#[path = "support"]
+mod support {
+    pub(super) mod empty;
+    pub(super) mod floor;
+    pub(super) mod weapon_map;
 }
 
-/// An infinite floor at z = 0.
-struct Floor;
-
-impl PmoveWorld for Floor {
-    fn trace(&self, start: Vec3, mins: Vec3, _: Vec3, end: Vec3, _: u32) -> PmTrace {
-        let (from, to) = (start[2] + mins[2], end[2] + mins[2]);
-        if from < 0.0 || to >= 0.0 {
-            return PmTrace::miss(end);
-        }
-        let fraction = from / (from - to);
-        let mut hit = PmTrace::miss(end);
-        hit.fraction = fraction;
-        hit.end_position = start.lerp(end, fraction);
-        hit.plane_normal = Vec3::Z;
-        hit.contents = CONTENTS_SOLID;
-        hit
-    }
-
-    fn point_contents(&self, point: Vec3) -> u32 {
-        if point[2] < 0.0 { CONTENTS_SOLID } else { 0 }
-    }
-}
+#[path = "sim_weapons/map_fire.rs"]
+mod map_fire;
 
 fn sim(weapon: WeaponId, pitch_up: f32) -> Sim {
     let lump = [Entity {

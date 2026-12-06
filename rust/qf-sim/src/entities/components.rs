@@ -229,6 +229,8 @@ pub(super) struct Think {
 #[derive(Resource, Default)]
 pub(super) struct Registry {
     pub by_lump: Vec<Option<Entity>>,
+    /// Sorted, unique visibility keys, including filtered assets and movers.
+    pub visibility_keys: Vec<u16>,
 }
 
 /// `level.time` and `level.gravity`. The only clock of the entity world: `tick` is

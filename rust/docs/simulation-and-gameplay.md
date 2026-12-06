@@ -10,6 +10,13 @@ The server advances the simulation at a fixed 125 Hz (8 ms per tick). The `qf-si
 
 Deterministic step inputs, stable iteration and seeded randomness are used for repeatable simulation. Hash/replay checks and movement trace fixtures cover core behavior; see [movement and collision](./movement-and-collision.md). Rendering, network timing and audio output are not inputs to the server's simulation state.
 
+## Composing and reading ECS players
+
+- **Bundles describe construction, not eligibility.** A tuple is sufficient for a one-off spawn. Fresh players and partially populated players share a named `PlayerDefaultsBundle`: repair inserts only missing defaults and explicitly replaces the movement state and hitbox. It does not reset a live player's inventory, team or health.
+- **Queries describe access; guards check current values.** Weapon systems read health, alive and damageability rather than borrowing them for mutation. A target provides hittable bounds only while alive, damageable and above zero health. Pickups use one collection rule in standalone and ECS play: only an available pickup that actually grants something starts its respawn timer and emits an event. The adapter still owns touch order, visibility and event IDs.
+- **Borrow for inspection; own for history.** [`MapEntities::try_player_read`](../qf-sim/src/entities/map_entities/players_api.rs) returns `Ok(None)` for an empty slot and an error for an invalid slot, stale index or incomplete player. The read borrows movement and inventory; roster stats are separate. Match scripts and input checks can inspect live players without cloning them. The simulation copies the same player fields into its committed replication record; a live edit does not rewrite an already-published tick.
+- **Stream registered slots.** `iter_player_slots` borrows the sparse index, yields ascending slots and skips gaps or entries whose entity generation or `Slot` no longer matches. It does not require the other player components; checked player reads still diagnose incomplete occupants. `player_slots` collects the same stream for callers that need ownership.
+
 ## Map entities and spawn filtering
 
 `MapSpawnFilter` is a generic map-entity selection policy used by `MapEntities::spawn_with_filter`. Its team-based flag also controls whether friendly hits cause stun. The built-in server scripts provide the policy for Bomb and Freeplay. The client has its own presentation map projection after content verification.
@@ -26,11 +33,19 @@ The server's `ServerData` does not transmit an arbitrary custom-script spawn fil
 
 `qf-server::bot` is separate from the gametype host. `BotProgram` has bounded `init_bot`/`tick_bot` hooks and optional event/reload hooks. Its view contains filtered teammate, enemy, pickup, projectile, HUD and objective data plus trace/line-of-sight queries; staged decisions produce movement, weapon input and commands. The bot does not receive mutable simulation or gametype state. A host error or operation-budget exhaustion discards the staged result and falls back to neutral input.
 
+The match refreshes prior bot observations with pre-step HUD and objective data. When no prior observation belongs to a current slot, it skips the bot-specific mover, model and LOS work but still verifies the live carrier against the pre-step HUD. A newly joined bot receives its initial view before its first published observation; a reused slot retains the existing prior-observation behavior. Bot visibility uses strict LOS, independently of wire hull visibility and lookahead.
+
 The server has a built-in practice bot script; `--bots`/`--enemy` request bots and `--bot-script` selects an external bot script. The client does not execute bot code.
 
 ## Network replication and client prediction
 
 QFNP snapshots carry local-player state, roster, mover/projectile/dynamic-model updates, gametype HUD values and visibility. Client prediction/reconciliation is local-player movement only; server rules, damage, objective timing and accepted menu commands remain authoritative. Remote models require a present, non-redacted pose. Visibility deltas and mover poses are applied to presentation, not fed back as rule authority.
+
+Replication reads actual ECS players, projectiles, dynamic models, map registry entries and cached mover poses into sorted committed value maps rather than maintaining shadow entities. Commits retain unchanged stamps and infer removals; same-tick live edits wait for the next commit. After tick exhaustion, deltas are unavailable and the baseline falls back to live state. Filtered, despawned or inactive indexed model/mover keys remain represented by false visibility. The mover pose cache refills and sorts its retained buffer; a mid-walk refresh can allocate a replacement while the previous buffer is borrowed, without restoring stale poses.
+
+Match publication reads live projectiles directly rather than building the renderer's complete `SimView`. Its temporary player projections retain roster membership checks, including `PlayerStats`, but copy only publication fields rather than stats or movement event/touch buffers. Inventory is borrowed within the same live publication boundary and copied where the owned local and roster snapshots need it; committed replication remains a separate input. Directional wire visibility lazily reuses each frozen player's trace-origin validity and clamped-lookahead result within one publication, independently of strict bot LOS.
+
+The transport submits inputs, advances the match and delivers its published output. The match handles damage requests and join feedback; it also decides which events and player fields each recipient may see. A local ECS read does not grant permission to send a player's inventory or position.
 
 Server gameplay events include typed weapon, trigger, pickup, sound, explosion, kill-feed and announcement data. This supports replicated sound events, but not every ambient loop can be reconstructed from snapshots. In particular custom server metadata omits ambient speaker initialization; no custom ambient authority is claimed.
 

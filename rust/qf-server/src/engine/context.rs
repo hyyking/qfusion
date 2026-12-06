@@ -9,7 +9,7 @@ use qf_math::Vec3;
 use qf_protocol::{NetGameEvent, SlotId};
 use qf_sim::{
     combat::{Team, WeaponId},
-    entities::{FiredSimTimer, MoverWorld, SimTimerSpec, TimerId},
+    entities::{FiredSimTimer, MoverWorld, PlayerRead, SimTimerSpec, TimerId},
     movement::{
         bsp_world::BspWorld,
         pmove::{
@@ -103,58 +103,51 @@ impl<'a> GameAccess<'a> {
             .ok_or_else(|| ServerError::new(format!("{field} must be in 0..64")))
     }
 
-    fn player(&self, slot: u8) -> Option<qf_sim::combat::player::Player> {
-        self.sim.map().get_player(usize::from(slot))
+    fn player(&self, slot: u8) -> ServerResult<Option<PlayerRead<'_>>> {
+        Ok(self.sim.map().try_player_read(slot)?)
     }
 
-    fn player_position_visible(&self, target_slot: u8) -> bool {
-        let Some(viewer_slot) = self.viewer_slot else {
-            return true;
-        };
-        if viewer_slot == target_slot {
-            return true;
-        }
-        let Some(viewer) = self.player(viewer_slot) else {
-            return false;
-        };
-        if viewer.team.is_spectator() {
-            return true;
-        }
-        let Some(target) = self.player(target_slot) else {
-            return false;
-        };
-        if self.team_based && viewer.team == target.team && viewer.team.is_playing() {
-            return true;
-        }
-        let Some(viewer_walk) = self.sim.map().player(viewer_slot) else {
-            return false;
-        };
-        let Some(target_walk) = self.sim.map().player(target_slot) else {
-            return false;
-        };
-        self.spatial_trace(
-            viewer_walk.eye_position(),
-            target_walk.eye_position(),
-            Vec3::ZERO,
-            Vec3::ZERO,
-        )
-        .fraction
-            >= 1.0
+    fn position_visible_from(&self, viewer: PlayerRead<'_>, target: PlayerRead<'_>) -> bool {
+        viewer.slot == target.slot
+            || viewer.team.is_spectator()
+            || (self.team_based && viewer.team == target.team && viewer.team.is_playing())
+            || self
+                .spatial_trace(
+                    viewer.movement.eye_position(),
+                    target.movement.eye_position(),
+                    Vec3::ZERO,
+                    Vec3::ZERO,
+                )
+                .fraction
+                >= 1.0
     }
 
-    fn viewer_can_observe_point(&self, viewer_slot: u8, origin: Vec3) -> bool {
-        let Some(viewer) = self.player(viewer_slot) else {
-            return false;
+    fn player_position_visible(&self, target: PlayerRead<'_>) -> ServerResult<bool> {
+        let Some(slot) = self.viewer_slot else {
+            return Ok(true);
         };
-        if viewer.team.is_spectator() {
-            return true;
+        if slot == target.slot {
+            return Ok(true);
         }
-        let Some(viewer_walk) = self.sim.map().player(viewer_slot) else {
-            return false;
+        Ok(self
+            .player(slot)?
+            .is_some_and(|viewer| self.position_visible_from(viewer, target)))
+    }
+
+    fn viewer_can_observe_point(&self, viewer_slot: u8, origin: Vec3) -> ServerResult<bool> {
+        let Some(viewer) = self.player(viewer_slot)? else {
+            return Ok(false);
         };
-        self.spatial_trace(viewer_walk.eye_position(), origin, Vec3::ZERO, Vec3::ZERO)
-            .fraction
-            >= 1.0
+        if viewer.team.is_spectator()
+            || self
+                .spatial_trace(
+                    viewer.movement.eye_position(),
+                    origin,
+                    Vec3::ZERO,
+                    Vec3::ZERO,
+                )
+                .fraction
+                >= 1.0
             || self
                 .objective_sites
                 .iter()
@@ -164,14 +157,18 @@ impl<'a> GameAccess<'a> {
                 .dynamic_models()
                 .iter()
                 .any(|model| (model.origin - origin).length_squared() <= 1.0)
-            || self
-                .sim
-                .map()
-                .player_slots()
-                .into_iter()
-                .filter(|&slot| self.player_position_visible(slot))
-                .filter_map(|slot| self.player(slot))
-                .any(|player| (player.origin - origin).length_squared() <= 1.0)
+        {
+            return Ok(true);
+        }
+        for slot in self.sim.map().iter_player_slots() {
+            if let Some(target) = self.player(slot)?
+                && (target.movement.state.origin - origin).length_squared() <= 1.0
+                && self.position_visible_from(viewer, target)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn time_ms(&self) -> i64 {
@@ -194,8 +191,8 @@ impl<'a> GameAccess<'a> {
         *revision = revision.wrapping_add(1);
     }
 
-    fn set_team(&mut self, slot: u8, team: Team) {
-        if self.player(slot).is_some_and(|player| player.team != team) {
+    fn set_team(&mut self, slot: u8, team: Team) -> ServerResult<()> {
+        if self.player(slot)?.is_some_and(|player| player.team != team) {
             self.bump_slot_revision(slot);
         }
         let _ = self
@@ -207,11 +204,12 @@ impl<'a> GameAccess<'a> {
                     player.alive = false;
                 }
             });
+        Ok(())
     }
 
-    fn set_float(&mut self, slot: u8, value: f32, health: bool) {
+    fn set_float(&mut self, slot: u8, value: f32, health: bool) -> ServerResult<()> {
         let before = self
-            .player(slot)
+            .player(slot)?
             .map(|player| (player.health, player.armor));
         let _ = self
             .sim
@@ -225,27 +223,29 @@ impl<'a> GameAccess<'a> {
             });
         if self.attribution.is_some()
             && let Some(((health_before, armor_before), (health_after, armor_after))) = before.zip(
-                self.player(slot)
+                self.player(slot)?
                     .map(|player| (player.health, player.armor)),
             )
         {
             let applied =
                 (health_before - health_after).max(0.0) + (armor_before - armor_after).max(0.0);
-            self.emit_damage_feedback(slot, applied);
+            self.emit_damage_feedback(slot, applied)?;
         }
+        Ok(())
     }
 
-    fn emit_damage_feedback(&mut self, victim: u8, applied_damage: f32) {
+    fn emit_damage_feedback(&mut self, victim: u8, applied_damage: f32) -> ServerResult<()> {
         if !applied_damage.is_finite() || applied_damage <= 0.0 {
-            return;
+            return Ok(());
         }
-        let Ok(victim_id) = SlotId::new(victim) else {
-            return;
-        };
+        let victim_id = SlotId::new(victim).map_err(|error| ServerError::new(error.to_string()))?;
         if let Ok(event) = NetGameEvent::victim_damage_feedback(victim_id, applied_damage) {
             self.emitted.push(event);
         }
-        if let Some(origin) = self.player(victim).map(|player| player.origin) {
+        if let Some(origin) = self
+            .player(victim)?
+            .map(|player| player.movement.state.origin)
+        {
             self.emitted
                 .push(NetGameEvent::attributed_pain(victim_id, origin));
         } else {
@@ -261,6 +261,7 @@ impl<'a> GameAccess<'a> {
         {
             self.emitted.push(event);
         }
+        Ok(())
     }
 
     fn emit(&mut self, kind: &str, fields: &BTreeMap<String, ScriptValue>) -> ServerResult<()> {
@@ -285,16 +286,14 @@ impl<'a> GameAccess<'a> {
                     .transpose()?
                     .and_then(|value| u8::try_from(value).ok())
                     .filter(|slot| *slot < 64);
-                let weapon = self
-                    .attribution
-                    .map(|attribution| attribution.weapon)
-                    .or_else(|| {
-                        attacker.and_then(|slot| {
-                            self.player(slot)
-                                .and_then(|player| player.inventory.selected())
-                        })
-                    })
-                    .unwrap_or(WeaponId::Gunblade);
+                let weapon = match (self.attribution, attacker) {
+                    (Some(attribution), _) => attribution.weapon,
+                    (None, Some(slot)) => self
+                        .player(slot)?
+                        .and_then(|player| player.inventory.selected())
+                        .unwrap_or(WeaponId::Gunblade),
+                    (None, None) => WeaponId::Gunblade,
+                };
                 if let Some(candidate) = self
                     .kill_candidates
                     .iter_mut()
@@ -327,27 +326,29 @@ pub(crate) fn set_player_movement_locked(
     slot: u8,
     locked: bool,
 ) {
-    let Some(mut player) = sim.map().player(slot).cloned() else {
+    let Some(player) = sim.map().player(slot) else {
         return;
     };
-    if locked {
-        if unlocked_stats.contains_key(&slot) {
-            return;
-        }
-        unlocked_stats.insert(slot, player.state.stats);
-        player.state.stats.features &= !(PMFEAT_JUMP | PMFEAT_DASH | PMFEAT_WALLJUMP);
-        player.state.stats.max_speed = 100;
-        player.state.stats.dash_speed = 0;
-    } else {
-        let Some(stats) = unlocked_stats.remove(&slot) else {
+    let stats = if locked {
+        let std::collections::btree_map::Entry::Vacant(entry) = unlocked_stats.entry(slot) else {
             return;
         };
-        let knockback = player.state.stats.knockback;
-        let stun = player.state.stats.stun;
-        player.state.stats = stats;
-        player.state.stats.knockback = knockback;
-        player.state.stats.stun = stun;
-    }
+        let mut stats = player.state.stats;
+        entry.insert(stats);
+        stats.features &= !(PMFEAT_JUMP | PMFEAT_DASH | PMFEAT_WALLJUMP);
+        stats.max_speed = 100;
+        stats.dash_speed = 0;
+        stats
+    } else {
+        let Some(mut stats) = unlocked_stats.remove(&slot) else {
+            return;
+        };
+        stats.knockback = player.state.stats.knockback;
+        stats.stun = player.state.stats.stun;
+        stats
+    };
+    let mut player = player.clone();
+    player.state.stats = stats;
     sim.map_mut().set_player_preserving_teleport(slot, player);
 }
 impl GametypeAccess for GameAccess<'_> {
@@ -445,25 +446,31 @@ impl GametypeAccess for GameAccess<'_> {
                 if team_id != -1 && team.is_none() {
                     return Err(ServerError::new("team must be -1..=2"));
                 }
-                if self
-                    .viewer_slot
-                    .is_some_and(|viewer| !self.viewer_can_observe_point(viewer, origin))
+                if let Some(viewer) = self.viewer_slot
+                    && !self.viewer_can_observe_point(viewer, origin)?
                 {
                     return Ok(Array(Vec::new()));
                 }
-                let slots = self
-                    .sim
-                    .players_in_los_radius(self.world, self.models, origin, radius, team)
-                    .into_iter()
-                    .filter(|&slot| self.player_position_visible(slot))
-                    .collect::<Vec<_>>();
-                Array(slots.into_iter().map(|slot| Int(i64::from(slot))).collect())
+                let mut visible = Vec::new();
+                for slot in self.sim.map().iter_players_in_los_radius(
+                    self.world,
+                    self.models,
+                    origin,
+                    radius,
+                    team,
+                ) {
+                    if let Some(player) = self.player(slot)?
+                        && self.player_position_visible(player)?
+                    {
+                        visible.push(Int(i64::from(slot)));
+                    }
+                }
+                Array(visible)
             }
             "players" => Array(
                 self.sim
                     .map()
-                    .player_slots()
-                    .into_iter()
+                    .iter_player_slots()
                     .map(|slot| {
                         let mut fields = BTreeMap::new();
                         fields.insert("id".into(), Int(i64::from(slot)));
@@ -471,66 +478,57 @@ impl GametypeAccess for GameAccess<'_> {
                     })
                     .collect(),
             ),
-            "team" | "alive" | "is_spectator" | "origin" | "velocity" | "forward" | "health"
-            | "armor" | "stat" => {
+            "team" | "alive" | "is_spectator" => {
                 let slot = self.slot(&args[0], "id")?;
-                let player = self.player(slot);
+                let player = self.player(slot)?;
                 match name {
                     "team" => Int(player.map_or(2, |player| player.team.index() as i64)),
                     "alive" => Bool(player.is_some_and(|player| player.alive)),
                     "is_spectator" => Bool(player.is_none_or(|player| player.team.is_spectator())),
-                    "origin" => vec3_value(if self.player_position_visible(slot) {
-                        player.as_ref().map_or(Vec3::ZERO, |player| player.origin)
-                    } else {
-                        Vec3::ZERO
-                    }),
-                    "velocity" => vec3_value(if self.player_position_visible(slot) {
-                        player.as_ref().map_or(Vec3::ZERO, |player| player.velocity)
-                    } else {
-                        Vec3::ZERO
-                    }),
-                    "forward" => vec3_value(if self.player_position_visible(slot) {
-                        player
-                            .as_ref()
-                            .map_or(Vec3::ZERO, |player| player.forward())
-                    } else {
-                        Vec3::ZERO
-                    }),
-                    "health" => Float(f64::from(if self.player_position_visible(slot) {
-                        player.map_or(0.0, |player| player.health)
-                    } else {
-                        0.0
-                    })),
-                    "armor" => Float(f64::from(if self.player_position_visible(slot) {
-                        player.map_or(0.0, |player| player.armor)
-                    } else {
-                        0.0
-                    })),
-                    "stat" => {
-                        let key = expect_string(&args[1], "key")?;
-                        let visible = self.viewer_slot.is_none_or(|viewer| {
-                            viewer == slot
-                                || self
-                                    .player(viewer)
-                                    .is_some_and(|viewer_player| viewer_player.team.is_spectator())
-                                || (self.team_based
-                                    && self.player(viewer).zip(player.as_ref()).is_some_and(
-                                        |(viewer_player, target_player)| {
-                                            viewer_player.team.is_playing()
-                                                && viewer_player.team == target_player.team
-                                        },
-                                    ))
-                        });
-                        Int(if visible {
-                            player
-                                .and_then(|player| player.stats.get(&key).copied())
-                                .unwrap_or(0)
-                        } else {
-                            0
-                        })
-                    }
                     _ => unreachable!(),
                 }
+            }
+            "origin" | "velocity" | "forward" | "health" | "armor" => {
+                let slot = self.slot(&args[0], "id")?;
+                let visible = match self.player(slot)? {
+                    Some(player) if self.player_position_visible(player)? => Some(player),
+                    _ => None,
+                };
+                match name {
+                    "origin" => vec3_value(visible.map_or(Vec3::ZERO, |p| p.movement.state.origin)),
+                    "velocity" => {
+                        vec3_value(visible.map_or(Vec3::ZERO, |p| p.movement.state.velocity))
+                    }
+                    "forward" => vec3_value(visible.map_or(Vec3::ZERO, |p| {
+                        let angles = p.movement.view_angles;
+                        qf_math::Angles::new(angles.pitch, angles.yaw, 0.0)
+                            .to_vectors()
+                            .forward
+                    })),
+                    "health" => Float(f64::from(visible.map_or(0.0, |p| p.health))),
+                    "armor" => Float(f64::from(visible.map_or(0.0, |p| p.armor))),
+                    _ => unreachable!(),
+                }
+            }
+            "stat" => {
+                let slot = self.slot(&args[0], "id")?;
+                let key = expect_str(&args[1], "key")?;
+                let target = self.player(slot)?;
+                let visible = match self.viewer_slot {
+                    None => true,
+                    Some(viewer) if viewer == slot => true,
+                    Some(viewer) => self.player(viewer)?.is_some_and(|viewer| {
+                        viewer.team.is_spectator()
+                            || (self.team_based
+                                && viewer.team.is_playing()
+                                && target.is_some_and(|target| viewer.team == target.team))
+                    }),
+                };
+                Int(if visible && target.is_some() {
+                    self.sim.map().try_player_stat(slot, key)?.unwrap_or(0)
+                } else {
+                    0
+                })
             }
             "register_objective_site" => {
                 if !self.in_init {
@@ -568,7 +566,7 @@ impl GametypeAccess for GameAccess<'_> {
                 let slot = self.slot(&args[0], "id")?;
                 let team = Team::from_index(expect_int(&args[1], "team")?)
                     .ok_or_else(|| ServerError::new("team must be 0..=2"))?;
-                self.set_team(slot, team);
+                self.set_team(slot, team)?;
                 Unit
             }
             "spawn_at" => {
@@ -577,7 +575,7 @@ impl GametypeAccess for GameAccess<'_> {
                 let yaw = expect_number(&args[2], "yaw")? as f32;
                 self.sim.map_mut().reset_player_weapon_reactions(slot);
                 self.sim.set_alive(slot, true);
-                if self.player(slot).is_some() {
+                if self.player(slot)?.is_some() {
                     self.bump_slot_revision(slot);
                 }
                 self.sim
@@ -587,7 +585,7 @@ impl GametypeAccess for GameAccess<'_> {
             }
             "ghost" => {
                 let slot = self.slot(&args[0], "id")?;
-                if self.player(slot).is_some_and(|player| player.alive) {
+                if self.player(slot)?.is_some_and(|player| player.alive) {
                     self.bump_slot_revision(slot);
                 }
                 self.sim.set_alive(slot, false);
@@ -605,14 +603,14 @@ impl GametypeAccess for GameAccess<'_> {
             "set_health" | "set_armor" => {
                 let slot = self.slot(&args[0], "id")?;
                 let value = expect_number(&args[1], "amount")? as f32;
-                self.set_float(slot, value, name == "set_health");
+                self.set_float(slot, value, name == "set_health")?;
                 Unit
             }
             "apply_damage" => {
                 let slot = self.slot(&args[0], "id")?;
                 let amount = expect_number(&args[1], "amount")? as f32;
                 let before = self
-                    .player(slot)
+                    .player(slot)?
                     .map(|player| (player.health, player.armor));
                 let killed = self
                     .sim
@@ -620,7 +618,7 @@ impl GametypeAccess for GameAccess<'_> {
                     .unwrap_or(false);
                 let applied_damage = before
                     .zip(
-                        self.player(slot)
+                        self.player(slot)?
                             .map(|player| (player.health, player.armor)),
                     )
                     .map(
@@ -630,7 +628,7 @@ impl GametypeAccess for GameAccess<'_> {
                         },
                     )
                     .unwrap_or(0.0);
-                self.emit_damage_feedback(slot, applied_damage);
+                self.emit_damage_feedback(slot, applied_damage)?;
                 if killed {
                     self.bump_slot_revision(slot);
                     let attribution = self.attribution.unwrap_or(DamageAttribution {
@@ -647,16 +645,16 @@ impl GametypeAccess for GameAccess<'_> {
                 let radius = expect_number(&args[1], "radius")?;
                 let damage = expect_number(&args[2], "damage")?;
                 let falloff = expect_number(&args[3], "falloff")? != 0.0;
-                let hits = self.sim.radius_damage(
-                    self.world,
-                    self.models,
-                    origin,
-                    radius,
-                    damage,
-                    falloff,
-                );
                 Array(
-                    hits.into_iter()
+                    self.sim
+                        .iter_radius_damage(
+                            self.world,
+                            self.models,
+                            origin,
+                            radius,
+                            damage,
+                            falloff,
+                        )
                         .map(|(victim, amount)| {
                             let mut fields = BTreeMap::new();
                             fields.insert("victim".into(), Int(victim as i64));
@@ -972,12 +970,16 @@ fn expect_bool(value: &ScriptValue, field: &str) -> ServerResult<bool> {
     }
 }
 
-fn expect_string(value: &ScriptValue, field: &str) -> ServerResult<String> {
+fn expect_str<'a>(value: &'a ScriptValue, field: &str) -> ServerResult<&'a str> {
     if let ScriptValue::String(value) = value {
-        Ok(value.clone())
+        Ok(value)
     } else {
         Err(ServerError::new(format!("{field} must be a string")))
     }
+}
+
+fn expect_string(value: &ScriptValue, field: &str) -> ServerResult<String> {
+    expect_str(value, field).map(str::to_owned)
 }
 
 fn expect_vec3(value: &ScriptValue, field: &str) -> ServerResult<Vec3> {

@@ -203,11 +203,7 @@ pub(super) fn install(world: &mut World) {
             .in_set(Phase::Timers),
         (
             ApplyDeferred,
-            (
-                super::replication::stamp_projections,
-                super::replication::commit_published_replication,
-            )
-                .chain()
+            super::replication::commit_published_replication
                 .run_if(|run: Res<Run>| run.replication),
         )
             .chain()

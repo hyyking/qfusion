@@ -386,20 +386,30 @@ impl Sim {
         damage: f64,
         falloff: bool,
     ) -> Vec<(usize, f64)> {
-        let world = MoverWorld::new(collision, models, self.map.mover_poses());
-        self.map
-            .player_slots()
-            .into_iter()
-            .filter_map(|slot| {
-                let player = self.map.get_player(usize::from(slot))?;
-                if !player.alive || !player.team.is_playing() {
-                    return None;
-                }
-                let target = player.origin + Vec3::new(0.0, 0.0, 8.0);
-                eval_radius_damage_player(origin, target, radius, damage, falloff, &world)
-                    .map(|amount| (usize::from(slot), amount))
-            })
+        self.iter_radius_damage(collision, models, origin, radius, damage, falloff)
             .collect()
+    }
+
+    /// Streams the same radius-damage evaluations as [`Self::radius_damage`] in slot order.
+    pub fn iter_radius_damage<'a>(
+        &'a self,
+        collision: &'a dyn PmoveWorld,
+        models: &'a dyn BrushModels,
+        origin: Vec3,
+        radius: f64,
+        damage: f64,
+        falloff: bool,
+    ) -> impl Iterator<Item = (usize, f64)> + 'a {
+        let world = MoverWorld::new(collision, models, self.map.mover_poses());
+        self.map.iter_player_slots().filter_map(move |slot| {
+            let player = self.map.roster_player_read(usize::from(slot))?;
+            if !player.alive || !player.team.is_playing() {
+                return None;
+            }
+            let target = player.movement.state.origin + Vec3::new(0.0, 0.0, 8.0);
+            eval_radius_damage_player(origin, target, radius, damage, falloff, &world)
+                .map(|amount| (usize::from(slot), amount))
+        })
     }
 
     /// Applies `amount` of combat damage to the player at `slot`.
@@ -507,8 +517,7 @@ impl Sim {
     pub fn view(&self) -> SimView {
         let players = self
             .map
-            .player_slots()
-            .into_iter()
+            .iter_player_slots()
             .filter_map(|slot| {
                 let player = self.map.player(slot)?;
                 let (eye, view_angles, origin, velocity, ground_entity) = (

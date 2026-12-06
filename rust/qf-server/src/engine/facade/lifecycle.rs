@@ -102,13 +102,8 @@ impl Impl {
             program.on_player_joined(context, slot)
         })?;
         if rejected_initial_team {
-            let team_name = match team {
-                Team::Alpha => "Alpha",
-                Team::Beta => "Beta",
-                Team::Spectator => "Spectator",
-            };
             self.events.push(NetGameEvent::Announcement {
-                text: format!("Team {team_name} is FULL"),
+                text: team_full_message(team).into(),
             });
         }
         if is_bot {
@@ -119,15 +114,11 @@ impl Impl {
                 false,
                 |program, context| program.hud(context, slot),
             )?;
-            let can_shoot = self
-                .sim
-                .map()
-                .get_player(usize::from(slot))
-                .is_some_and(|player| {
-                    hud_bool(&hud_values, "can_shoot")
-                        && authoritative_can_shoot(&player, self.sim.noclip(slot))
-                });
-            let fallback = self.bot_init_snapshot(slot, can_shoot);
+            let can_shoot = self.sim.map().try_player_read(slot)?.is_some_and(|player| {
+                hud_bool(&hud_values, "can_shoot")
+                    && authoritative_can_shoot(player.team, player.alive, self.sim.noclip(slot))
+            });
+            let fallback = self.bot_init_snapshot(slot, can_shoot)?;
             let record = self.slots.get_mut(&slot).expect("inserted slot");
             let mut adapter = BotAdapter::new(
                 &fallback,
@@ -220,13 +211,8 @@ impl Impl {
                     .is_some_and(|player| player.team != target)
                 && self.team_full(target)
             {
-                let team_name = if target == Team::Alpha {
-                    "Alpha"
-                } else {
-                    "Beta"
-                };
                 self.events.push(NetGameEvent::Announcement {
-                    text: format!("Team {team_name} is FULL"),
+                    text: team_full_message(target).into(),
                 });
                 return Ok(false);
             }
@@ -324,7 +310,17 @@ impl Impl {
         cap > 0 && self.team_count(team) >= cap
     }
 
-    pub(crate) fn take_initial_team_rejection(&mut self, slot: u8) -> Option<Team> {
-        self.initial_team_rejections.remove(&slot)
+    pub(crate) fn take_join_feedback(&mut self, slot: u8) -> Option<&'static str> {
+        self.initial_team_rejections
+            .remove(&slot)
+            .map(team_full_message)
+    }
+}
+
+fn team_full_message(team: Team) -> &'static str {
+    match team {
+        Team::Alpha => "Team Alpha is FULL",
+        Team::Beta => "Team Beta is FULL",
+        Team::Spectator => "Team Spectator is FULL",
     }
 }

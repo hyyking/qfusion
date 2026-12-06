@@ -1,6 +1,6 @@
 mod common;
 
-use common::{Harness, bomb_map, test_match, world_models};
+use common::{Harness, bomb_map, empty_match, test_match, world_models};
 use qf_math::Vec3;
 use qf_protocol::{ServerFlags, SlotId};
 use qf_server::{
@@ -784,4 +784,53 @@ fn public_objectives(g, id) { [] }
             .contains("not derived from a static catalog entity"),
         "unexpected init provenance rejection: {error}"
     );
+}
+
+#[test]
+fn published_human_metadata_skips_bot_objective_hook() {
+    let source = r#"
+            fn spawn_filter() { #{mode_tag: "test", team_based: false, spawn_pickups: true, max_players_in_team: 0} }
+            fn init(g) { }
+            fn tick(g) { }
+            fn public_objectives(g, id) {
+                if id == 0 { throw "human objective query"; }
+                []
+            }
+        "#;
+    let mut game = empty_match(source, 1, 2);
+    game.add_human(SlotId::new(0).unwrap(), "human".into(), Team::Alpha)
+        .unwrap();
+    game.add_bot(
+        SlotId::new(1).unwrap(),
+        "bot".into(),
+        Box::new(RhaiBotHost::compile("fn init_bot(b) { } fn tick_bot(b) { }").unwrap()),
+    )
+    .unwrap();
+    game.tick(&[]).unwrap();
+}
+
+#[test]
+fn reused_human_slot_still_refreshes_the_previous_bot_observation() {
+    let source = r#"
+            fn spawn_filter() { #{mode_tag: "reuse-test", team_based: false, spawn_pickups: false, max_players_in_team: 0} }
+            fn init(g) { }
+            fn tick(g) { }
+            fn public_objectives(g, id) {
+                if g.team(id) == 1 { throw "reused human objective"; }
+                []
+            }
+        "#;
+    let mut game = empty_match(source, 1, 1);
+    let slot = SlotId::new(0).unwrap();
+    game.add_bot(
+        slot,
+        "bot".into(),
+        Box::new(RhaiBotHost::compile("fn init_bot(b) { } fn tick_bot(b) { }").unwrap()),
+    )
+    .unwrap();
+    game.tick(&[]).unwrap();
+    game.remove(slot).unwrap();
+    game.add_human(slot, "human".into(), Team::Beta).unwrap();
+    let error = game.tick(&[]).unwrap_err();
+    assert!(error.to_string().contains("reused human objective"));
 }

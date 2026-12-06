@@ -11,13 +11,12 @@ use crate::movement::player::TICK_DURATION;
 use crate::movement::pmove::{MASK_DEADSOLID, MASK_PLAYERSOLID, PmoveWorld, STEP_SIZE};
 
 use super::super::components::{
-    CombatPolicy, Knockback, Level, Outbox, Slot, StunReaction, WeaponReaction,
+    CombatPolicy, Knockback, Outbox, Slot, StunReaction, WeaponReaction,
 };
 use super::super::movers::MoverPoseCache;
 use super::super::players::Walker;
-use super::super::replication::{NetDespawnLog, NetDirty, NetEntity, NetKey, NetScope};
 use super::super::schedule::Borrowed;
-use super::fire::{collision_world, fill_target_bounds, target_active, target_of};
+use super::fire::{collect_target_order, collision_world, fill_target_bounds, target_of};
 use super::{
     ActiveShotCount, HasPendingKnockback, PendingShots, Shot, ShotAssets, ShotQuery, TargetQuery,
 };
@@ -28,9 +27,7 @@ fn team_of(targets: &TargetQuery<'_, '_>, target: CombatTarget) -> Option<crate:
     let CombatTarget::Player(slot) = target;
     targets
         .iter()
-        .find_map(|(_, _, candidate, _, _, _, team, _, _, _)| {
-            (usize::from(candidate.0) == slot).then_some(team.0)
-        })
+        .find_map(|row| (usize::from(row.slot.0) == slot).then_some(row.team.0))
 }
 
 fn is_team_damage(
@@ -91,41 +88,42 @@ pub(super) fn apply_instant_hit(
     let knockback = scaled_knockback(base_knockback, policy.knockback.global());
     match hit.victim {
         Some(target @ CombatTarget::Player(victim)) => {
-            if !target_active(target_order, targets, target) {
-                return;
-            }
             let Some(entity) = target_of(target_order, target) else {
                 return;
             };
             let owner_team = team_of(targets, CombatTarget::Player(owner));
             let victim_team = team_of(targets, target);
             let team_damage = is_team_damage(policy.team_based, owner_team, victim_team);
-            if let Ok((_, _, _, _, _, _, _, impulse, mut reaction, _)) = targets.get_mut(entity) {
-                if knockback > 0.0
-                    && let Some(mut impulse) = impulse
-                {
-                    impulse.0 = knockback_delta(impulse.0, direction, knockback);
+            let Ok(mut row) = targets.get_mut(entity) else {
+                return;
+            };
+            if row.hittable().is_none() {
+                return;
+            }
+            if knockback > 0.0
+                && let Some(mut impulse) = row.knockback
+            {
+                impulse.0 = knockback_delta(impulse.0, direction, knockback);
+                pending_knockback.0 = true;
+            }
+            if victim != owner
+                && !soft_direct_hit(weapon)
+                && let Some(timer) = hard_knockback_timer(knockback)
+            {
+                row.reaction.knockback_timer = Some(timer);
+                pending_knockback.0 = true;
+            }
+            if victim != owner && !team_damage && def.stun > 0.0 {
+                let stun = def.stun as i32;
+                if stun > 0 {
+                    row.reaction
+                        .stun_actions
+                        .push(if direct_stun_is_clamped(weapon) {
+                            StunReaction::Clamp(stun)
+                        } else {
+                            StunReaction::Accumulate(stun)
+                        });
                     pending_knockback.0 = true;
-                }
-                if victim != owner
-                    && !soft_direct_hit(weapon)
-                    && let Some(timer) = hard_knockback_timer(knockback)
-                {
-                    reaction.knockback_timer = Some(timer);
-                    pending_knockback.0 = true;
-                }
-                if victim != owner && !team_damage && def.stun > 0.0 {
-                    let stun = def.stun as i32;
-                    if stun > 0 {
-                        reaction
-                            .stun_actions
-                            .push(if direct_stun_is_clamped(weapon) {
-                                StunReaction::Clamp(stun)
-                            } else {
-                                StunReaction::Accumulate(stun)
-                            });
-                        pending_knockback.0 = true;
-                    }
                 }
             }
             events.push(WeaponEvent::Damage {
@@ -182,16 +180,14 @@ fn splash_hits(
             if skip == Some(target) {
                 return None;
             }
-            let (_, hitbox, _, health, alive, damageable, _, _, _, _) = targets.get(entity).ok()?;
-            if !alive.0 || !damageable.0 || health.0 <= 0.0 {
-                return None;
-            }
+            let row = targets.get(entity).ok()?;
+            let hittable = row.hittable()?;
             Some((
                 slot,
                 entity,
                 SplashTarget {
-                    bounds: qf_math::Bounds::at(hitbox.origin, hitbox.mins, hitbox.maxs),
-                    origin: hitbox.origin,
+                    bounds: hittable.bounds(),
+                    origin: hittable.hitbox.origin,
                 },
             ))
         })
@@ -254,25 +250,31 @@ pub(super) fn splash_on_targets(
         let victim_team = team_of(targets, target);
         let team_damage = is_team_damage(policy.team_based, owner_team, victim_team);
         let knockback_value = scaled_knockback(effect.knockback, policy.knockback.global());
-        if let Ok((_, _, _, _, _, _, _, knockback, mut reaction, _)) = targets.get_mut(entity) {
-            if knockback_value > 0.0
-                && let Some(mut knockback) = knockback
-            {
-                knockback.0 = knockback_delta(knockback.0, effect.push_direction, knockback_value);
+        let Ok(mut row) = targets.get_mut(entity) else {
+            continue;
+        };
+        if row.hittable().is_none() {
+            continue;
+        }
+        if knockback_value > 0.0
+            && let Some(mut knockback) = row.knockback
+        {
+            knockback.0 = knockback_delta(knockback.0, effect.push_direction, knockback_value);
+            pending_knockback.0 = true;
+        }
+        if victim != owner
+            && let Some(timer) = hard_knockback_timer(knockback_value)
+        {
+            row.reaction.knockback_timer = Some(timer);
+            pending_knockback.0 = true;
+        }
+        if victim != owner && !team_damage {
+            let stun = effect.stun as i32;
+            if stun > 0 {
+                row.reaction
+                    .stun_actions
+                    .push(StunReaction::Accumulate(stun));
                 pending_knockback.0 = true;
-            }
-            if victim != owner
-                && let Some(timer) = hard_knockback_timer(knockback_value)
-            {
-                reaction.knockback_timer = Some(timer);
-                pending_knockback.0 = true;
-            }
-            if victim != owner && !team_damage {
-                let stun = effect.stun as i32;
-                if stun > 0 {
-                    reaction.stun_actions.push(StunReaction::Accumulate(stun));
-                    pending_knockback.0 = true;
-                }
             }
         }
         if effect.damage > 0.0 {
@@ -310,19 +312,23 @@ pub(super) fn instagun_world_splash_on_targets(
         let target = CombatTarget::Player(usize::from(slot));
         let CombatTarget::Player(victim) = target;
         let knockback_value = scaled_knockback(effect.knockback, policy.knockback.global());
-        if let Ok((_, _, _, _, _, _, _, knockback, mut reaction, _)) = targets.get_mut(entity) {
-            if knockback_value > 0.0
-                && let Some(mut knockback) = knockback
-            {
-                knockback.0 = knockback_delta(knockback.0, effect.push_direction, knockback_value);
-                pending_knockback.0 = true;
-            }
-            if victim != owner
-                && let Some(timer) = hard_knockback_timer(knockback_value)
-            {
-                reaction.knockback_timer = Some(timer);
-                pending_knockback.0 = true;
-            }
+        let Ok(mut row) = targets.get_mut(entity) else {
+            continue;
+        };
+        if row.hittable().is_none() {
+            continue;
+        }
+        if knockback_value > 0.0
+            && let Some(mut knockback) = row.knockback
+        {
+            knockback.0 = knockback_delta(knockback.0, effect.push_direction, knockback_value);
+            pending_knockback.0 = true;
+        }
+        if victim != owner
+            && let Some(timer) = hard_knockback_timer(knockback_value)
+        {
+            row.reaction.knockback_timer = Some(timer);
+            pending_knockback.0 = true;
         }
     }
 }
@@ -341,14 +347,18 @@ fn projectile_hit_direction(
     let Some(entity) = target_of(target_order, target) else {
         return direction;
     };
-    let Ok((_, hitbox, _, _, _, _, _, _, _, last_tick)) = targets.get(entity) else {
+    let Ok(row) = targets.get(entity) else {
         return direction;
     };
+    let Some(target) = row.hittable() else {
+        return direction;
+    };
+    let hitbox = target.hitbox;
     if hit.point.z > hitbox.origin.z + hitbox.mins.z + 16.0 {
         return direction;
     }
 
-    let movement = last_tick.and_then(|tick| tick.0.as_ref());
+    let movement = row.last_tick.and_then(|tick| tick.0.as_ref());
     if movement.is_some_and(|tick| tick.result.water_level > 1) {
         return direction;
     }
@@ -366,8 +376,7 @@ fn projectile_hit_direction(
         (trace.fraction < 1.0 || trace.start_solid) && trace.plane_normal.z >= 0.7
     };
     if near_ground {
-        let bounds = qf_math::Bounds::at(hitbox.origin, hitbox.mins, hitbox.maxs);
-        splash_knockback_geometry(bounds, hit.point, weapon.def().splash_radius).1
+        splash_knockback_geometry(target.bounds(), hit.point, weapon.def().splash_radius).1
     } else {
         direction
     }
@@ -403,14 +412,14 @@ fn apply_shockwave_corona(
     );
     let owner_team = team_of(targets, CombatTarget::Player(projectile.owner));
     for &(slot, entity) in target_order {
-        let Ok((_, hitbox, _, health, alive, damageable, team, _, _, _)) = targets.get(entity)
-        else {
+        let Ok(row) = targets.get(entity) else {
             continue;
         };
-        if !alive.0 || !damageable.0 || health.0 <= 0.0 {
+        let Some(target) = row.hittable() else {
             continue;
-        }
-        let bounds = qf_math::Bounds::at(hitbox.origin, hitbox.mins, hitbox.maxs);
+        };
+        let hitbox = target.hitbox;
+        let bounds = target.bounds();
         if !intersects_splash(bounds, projectile.origin, def.splash_radius) {
             continue;
         }
@@ -429,25 +438,31 @@ fn apply_shockwave_corona(
             continue;
         }
         let direction = (hitbox.origin - projectile.origin).normalized_or(Vec3::ZERO);
-        let team_damage = is_team_damage(policy.team_based, owner_team, Some(team.0));
+        let team_damage = is_team_damage(policy.team_based, owner_team, Some(row.team.0));
         let victim = usize::from(slot);
-        if let Ok((_, _, _, _, _, _, _, impulse, mut reaction, _)) = targets.get_mut(entity) {
-            if knockback > 0.0
-                && let Some(mut impulse) = impulse
-            {
-                impulse.0 = knockback_delta(impulse.0, direction, knockback);
-                pending_knockback.0 = true;
-            }
-            if victim != projectile.owner
-                && let Some(timer) = hard_knockback_timer(knockback)
-            {
-                reaction.knockback_timer = Some(timer);
-                pending_knockback.0 = true;
-            }
-            if victim != projectile.owner && !team_damage && stun > 0 {
-                reaction.stun_actions.push(StunReaction::Accumulate(stun));
-                pending_knockback.0 = true;
-            }
+        let Ok(mut row) = targets.get_mut(entity) else {
+            continue;
+        };
+        if row.hittable().is_none() {
+            continue;
+        }
+        if knockback > 0.0
+            && let Some(mut impulse) = row.knockback
+        {
+            impulse.0 = knockback_delta(impulse.0, direction, knockback);
+            pending_knockback.0 = true;
+        }
+        if victim != projectile.owner
+            && let Some(timer) = hard_knockback_timer(knockback)
+        {
+            row.reaction.knockback_timer = Some(timer);
+            pending_knockback.0 = true;
+        }
+        if victim != projectile.owner && !team_damage && stun > 0 {
+            row.reaction
+                .stun_actions
+                .push(StunReaction::Accumulate(stun));
+            pending_knockback.0 = true;
         }
         if damage > 0.0 {
             events.push(WeaponEvent::Damage {
@@ -525,8 +540,6 @@ pub(in crate::entities) fn step_projectiles(
     mut target_order: Local<Vec<(u8, Entity)>>,
     mut active: Local<Vec<TargetBounds>>,
     mut commands: Commands,
-    mut despawns: ResMut<NetDespawnLog>,
-    level: Res<Level>,
     mut shots: ShotQuery,
     mut targets: TargetQuery,
 ) {
@@ -534,16 +547,7 @@ pub(in crate::entities) fn step_projectiles(
         return;
     }
     profiling::scope!("qf-sim::schedule::projectiles");
-    target_order.clear();
-    target_order.extend(targets.iter().filter_map(
-        |(entity, _, slot, health, alive, damageable, _, _, _, _)| {
-            if !alive.0 || !damageable.0 || health.0 <= 0.0 {
-                return None;
-            }
-            Some((slot.0, entity))
-        },
-    ));
-    target_order.sort_unstable_by_key(|&(slot, _)| slot);
+    collect_target_order(&mut target_order, &targets);
     shot_order.clear();
     shot_order.extend(shots.iter().map(|(entity, shot)| (shot.0.id, entity)));
     shot_order.sort_unstable_by_key(|&(id, _)| id);
@@ -571,7 +575,7 @@ pub(in crate::entities) fn step_projectiles(
             let Ok((_, mut shot)) = shots.get_mut(entity) else {
                 continue;
             };
-            fill_target_bounds(&mut active, &target_order, &mut targets);
+            fill_target_bounds(&mut active, &target_order, &targets);
             step_projectile_with_impact(&mut shot.0, &active, &spatial, dt_ms)
         };
         if let ProjectileStepOutcome::Detonate {
@@ -599,9 +603,6 @@ pub(in crate::entities) fn step_projectiles(
                 &mut pending_knockback,
                 &mut outbox.weapons,
             );
-            despawns
-                .0
-                .push((level.tick as u32, NetKey::Projectile(shot.0.id)));
             commands.entity(entity).despawn();
             despawned += 1;
         }
@@ -610,23 +611,14 @@ pub(in crate::entities) fn step_projectiles(
         .0
         .sort_unstable_by_key(|projectile| projectile.id);
     for mut projectile in pending_shots.0.drain(..) {
-        fill_target_bounds(&mut active, &target_order, &mut targets);
+        fill_target_bounds(&mut active, &target_order, &targets);
         let (outcome, impact) =
             step_projectile_with_impact(&mut projectile, &active, &spatial, dt_ms);
         match outcome {
             ProjectileStepOutcome::Alive => {
                 let assets = ShotAssets::for_weapon(projectile.weapon)
                     .expect("projectile weapon has no asset metadata");
-                let id = projectile.id;
-                commands.spawn((
-                    Shot(projectile),
-                    assets,
-                    NetEntity {
-                        key: NetKey::Projectile(id),
-                        scope: NetScope::Global,
-                    },
-                    NetDirty::default(),
-                ));
+                commands.spawn((Shot(projectile), assets));
                 spawned += 1;
             }
             ProjectileStepOutcome::Detonate {

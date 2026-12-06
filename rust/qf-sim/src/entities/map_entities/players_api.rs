@@ -7,8 +7,10 @@ use crate::combat::{
 use crate::entities::components::{
     Alive, Damageable, Health, Hitbox, Level, Player as TickPlayer, PlayerPresence,
 };
+use crate::entities::player_read::{PlayerRow, indexed_player};
 use crate::entities::{
-    BrushModels, MoverWorld, PlayerTouch, logic, movers, players, schedule, weapons,
+    BrushModels, MoverWorld, PlayerRead, PlayerReadError, PlayerTouch, logic, movers, players,
+    schedule, weapons,
 };
 use crate::movement::player::StepError;
 use crate::movement::pmove::{PmoveState, PmoveWorld, PredictedEvent, TouchContext};
@@ -260,12 +262,17 @@ impl MapEntities {
         weapons::projectile_views(&self.world)
     }
 
+    /// Streams registered player slots in ascending order, skipping stale index entries.
+    ///
+    /// Registration requires a live entity whose `Slot` matches the indexed slot;
+    /// other player components are not required.
+    pub fn iter_player_slots(&self) -> impl Iterator<Item = u8> + '_ {
+        players::registered_players(&self.world).map(|(slot, _)| slot)
+    }
+
     /// Slots of all registered players, in ascending engine-slot order.
     pub fn player_slots(&self) -> Vec<u8> {
-        players::in_slot_order_ro(&self.world)
-            .into_iter()
-            .map(|(slot, _)| slot)
-            .collect()
+        self.iter_player_slots().collect()
     }
 
     /// Returns the movement state and view of `slot`.
@@ -416,49 +423,59 @@ impl MapEntities {
         radius: f32,
         team: Option<crate::combat::player::Team>,
     ) -> Vec<u8> {
-        if !radius.is_finite() || radius < 0.0 {
-            return Vec::new();
-        }
-        let spatial = MoverWorld::new(
-            collision,
-            models,
-            &self.world.resource::<movers::MoverPoseCache>().poses,
-        );
-        players::slot_order(&self.world)
-            .into_iter()
-            .enumerate()
-            .filter_map(|(slot, entity)| {
-                let entity = entity?;
-                if !self.world.get::<Alive>(entity).is_some_and(|alive| alive.0)
-                    || self
-                        .world
-                        .get::<players::Noclip>(entity)
-                        .is_some_and(|noclip| noclip.0)
-                {
-                    return None;
-                }
-                if team.is_some_and(|team| {
-                    self.world
-                        .get::<players::TeamC>(entity)
-                        .is_none_or(|value| value.0 != team)
-                }) {
-                    return None;
-                }
-                let target = self.world.get::<players::Walker>(entity)?.0.state.origin;
-                (origin.distance(target) <= radius
-                    && spatial
-                        .trace(
-                            origin,
-                            Vec3::ZERO,
-                            Vec3::ZERO,
-                            target,
-                            crate::movement::pmove::CONTENTS_SOLID,
-                        )
-                        .fraction
-                        >= 1.0)
-                    .then_some(slot as u8)
-            })
+        self.iter_players_in_los_radius(collision, models, origin, radius, team)
             .collect()
+    }
+
+    /// Streams living, non-noclip players in range with unobstructed solid line of sight.
+    ///
+    /// Results are in slot order; an invalid radius produces an empty stream.
+    pub fn iter_players_in_los_radius<'a>(
+        &'a self,
+        collision: &'a dyn PmoveWorld,
+        models: &'a dyn BrushModels,
+        origin: Vec3,
+        radius: f32,
+        team: Option<crate::combat::player::Team>,
+    ) -> impl Iterator<Item = u8> + 'a {
+        let spatial = (radius.is_finite() && radius >= 0.0).then(|| {
+            MoverWorld::new(
+                collision,
+                models,
+                &self.world.resource::<movers::MoverPoseCache>().poses,
+            )
+        });
+        players::registered_players(&self.world).filter_map(move |(slot, entity)| {
+            let spatial = spatial.as_ref()?;
+            if !self.world.get::<Alive>(entity).is_some_and(|alive| alive.0)
+                || self
+                    .world
+                    .get::<players::Noclip>(entity)
+                    .is_some_and(|noclip| noclip.0)
+            {
+                return None;
+            }
+            if team.is_some_and(|team| {
+                self.world
+                    .get::<players::TeamC>(entity)
+                    .is_none_or(|value| value.0 != team)
+            }) {
+                return None;
+            }
+            let target = self.world.get::<players::Walker>(entity)?.0.state.origin;
+            (origin.distance(target) <= radius
+                && spatial
+                    .trace(
+                        origin,
+                        Vec3::ZERO,
+                        Vec3::ZERO,
+                        target,
+                        crate::movement::pmove::CONTENTS_SOLID,
+                    )
+                    .fraction
+                    >= 1.0)
+                .then_some(slot)
+        })
     }
 
     /// Counts registered roster slots; sparse gaps are not counted.
@@ -481,12 +498,62 @@ impl MapEntities {
         slot
     }
 
+    /// Borrows current movement and combat state without copying inventory or stats.
+    ///
+    /// `Ok(None)` denotes an empty slot. An invalid slot, stale index, or incomplete
+    /// occupant is an error. This lookup never repairs the index or changes the world.
+    pub fn try_player_read(&self, slot: u8) -> Result<Option<PlayerRead<'_>>, PlayerReadError> {
+        indexed_player(&self.world, slot)?
+            .map(|entity| {
+                entity
+                    .get_components::<PlayerRow>()
+                    .map(PlayerRead::from)
+                    .map_err(|_| PlayerReadError::MissingComponents { slot })
+            })
+            .transpose()
+    }
+
+    /// Borrows a complete roster player without copying its inventory or stats.
+    ///
+    /// Unlike [`Self::try_player_read`], this also requires the roster stats
+    /// component, matching the membership of [`Self::get_player`].
+    pub fn try_roster_player_read(
+        &self,
+        slot: u8,
+    ) -> Result<Option<PlayerRead<'_>>, PlayerReadError> {
+        indexed_player(&self.world, slot)?
+            .map(|entity| {
+                entity
+                    .get_components::<(PlayerRow, &players::PlayerStats)>()
+                    .map(|(row, _)| PlayerRead::from(row))
+                    .map_err(|_| PlayerReadError::MissingComponents { slot })
+            })
+            .transpose()
+    }
+
+    /// Reads a roster stat without copying the stats map. An empty slot or absent key
+    /// yields `None`; an occupied player without the stats component is incomplete.
+    pub fn try_player_stat(&self, slot: u8, key: &str) -> Result<Option<i64>, PlayerReadError> {
+        let Some(entity) = indexed_player(&self.world, slot)? else {
+            return Ok(None);
+        };
+        let stats = entity
+            .get::<players::PlayerStats>()
+            .ok_or(PlayerReadError::MissingComponents { slot })?;
+        Ok(stats.0.get(key).copied())
+    }
+
     /// Returns a copy of the public player view for `slot`.
     ///
     /// The inventory and stats are cloned, so presentation changes do not mutate
-    /// ECS state. `None` means the slot has no registered player.
+    /// ECS state. `None` means there is no complete roster entry for the slot.
+    /// Use [`Self::try_player_read`] for a checked, borrowed read of the common state.
     pub fn get_player(&self, slot: usize) -> Option<PlayerView> {
         players::get_player(&self.world, slot)
+    }
+
+    pub(crate) fn roster_player_read(&self, slot: usize) -> Option<PlayerRead<'_>> {
+        players::roster_player_read(&self.world, slot)
     }
 
     /// Provides temporary mutable access to the public view of `slot`.
@@ -507,7 +574,6 @@ impl MapEntities {
                 .world
                 .get::<players::Noclip>(entity)
                 .is_some_and(|value| value.0);
-            let laser = crate::combat::WeaponId::Lasergun;
             let eligible = self
                 .world
                 .get::<weapons::WeaponCmd>(entity)
@@ -515,16 +581,7 @@ impl MapEntities {
                 && self
                     .world
                     .get::<Inventory>(entity)
-                    .is_some_and(|inventory| {
-                        inventory.selected() == Some(laser)
-                            && inventory.pending().is_none()
-                            && matches!(
-                                inventory.state(),
-                                crate::combat::inventory::WeaponState::Ready
-                                    | crate::combat::inventory::WeaponState::Firing
-                            )
-                            && inventory.has_ammo(laser)
-                    });
+                    .is_some_and(super::super::replication::laser_equipped);
             if (!alive || noclip || !eligible)
                 && let Some(mut firing_laser) = self
                     .world
