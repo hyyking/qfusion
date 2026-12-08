@@ -2,13 +2,15 @@
 //!
 //! `qf-audio` provides the four stages used by the game:
 //!
-//! 1. [`crate::decode`] and [`crate::cache`] turn WAV or Ogg Vorbis bytes into reusable,
-//!    [`crate::mixer::Buffer`] values.
+//! 1. [`crate::decode`] decodes WAV/Ogg Vorbis to reusable [`crate::mixer::Buffer`] values
+//!    or incrementally yields PCM chunks for streaming voices.
 //! 2. [`crate::mixer`] owns real-time mixing, voice allocation, priority and channel
-//!    replacement, resampling, looping, and stereo gain.
-//! 3. [`crate::spatial`] implements the legacy distance and pan model.
-//! 4. [`crate::system::AudioSystem`] translates [`qf_sim::sound::SoundEvent`] values into
-//!    mixer commands and reports content failures.
+//!    replacement, resampling, looping, stereo gain, and an optional reverb bus.
+//! 3. [`crate::spatial`] implements the legacy distance and pan model and estimates
+//!    room reverb from client-provided solid-world raycasts.
+//! 4. [`crate::system::AudioSystem`] asynchronously loads assets, translates
+//!    [`qf_sim::sound::SoundEvent`] values into mixer commands, and exposes pollable
+//!    completion and failure results.
 //!
 //! A running [`crate::device::AudioDevice`] is the cpal-backed convenience path. It creates
 //! an output stream, a [`crate::mixer::MixerHandle`], and a [`crate::mixer::Mixer`] at the
@@ -19,14 +21,19 @@
 //!
 //! # Threading and lifetime
 //!
-//! The simulation/control side sends [`crate::mixer::Command`] values through the
-//! [`crate::mixer::MixerHandle`]. A [`crate::mixer::Mixer`] must be used on the rendering thread:
-//! it drains commands and renders into caller-provided interleaved stereo buffers.
-//! The mixer uses a lock-free command queue and preallocated voice slots. The
-//! handle ring is fixed-size; [`crate::mixer::MixerHandle::send`] returns `false`
-//! if it is full. Buffers are shared with `Arc`: to prevent their deallocation
-//! on the rendering thread, retain another reference until queued commands and
-//! voices have finished. A live cache retains its successful entries.
+//! [`crate::system::AudioSystem`] moves its [`crate::cache::SoundSource`] to a
+//! background loader and uses a dedicated stream-pump worker. Its request
+//! methods enqueue one-shot, stream, and preload work without reading or
+//! decoding on the caller thread; call
+//! [`crate::system::AudioSystem::poll_completions`] to dispatch ready voices and
+//! receive failures. Stream PCM crosses to the mixer through a bounded SPSC ring.
+//! The mixer callback performs no content I/O, locking, or stream allocation.
+//!
+//! The simulation/control side sends mixer commands through
+//! [`crate::mixer::MixerHandle`]. A [`crate::mixer::Mixer`] must be used on the rendering
+//! thread: it drains commands and renders into caller-provided interleaved stereo
+//! buffers. The command queue and voice table are fixed-size. Buffers are shared
+//! with `Arc`; the worker cache retains successful one-shot entries.
 //!
 //! # Failure contracts
 //!
@@ -34,8 +41,9 @@
 //! [`crate::cache::SoundError`] reports missing content separately from decode failures.
 //! Unsupported containers or formats and corrupt Ogg data are not silently
 //! replaced. [`crate::system::AudioSystem`] can opt in to a fallback for a missing
-//! asset, but decode failures are never substituted. Distinct load failures are
-//! collected until [`crate::system::AudioSystem::take_reports`] drains them.
+//! asset, but decode failures are never substituted. Load and decode errors arrive
+//! in [`crate::system::AudioCompletion`] values from
+//! [`crate::system::AudioSystem::poll_completions`].
 //! Queue overflow and voice priority rejection are runtime counters, not errors:
 //! they are visible in [`crate::mixer::AudioStatsSnapshot`] and are also exposed through
 //! the system and device wrappers.
@@ -83,6 +91,7 @@ pub mod device;
 pub mod mixer;
 pub mod spatial;
 pub mod system;
+mod worker;
 
 pub use device::{AudioDevice, AudioError};
 pub use mixer::{AudioStats, AudioStatsSnapshot};

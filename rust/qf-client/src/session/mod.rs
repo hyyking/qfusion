@@ -1,6 +1,6 @@
 //! Network-authoritative client sessions, shared DTOs, loadouts, and recording.
 //!
-//! [`crate::session::worker::SessionController`] supervises startup and runs one
+//! [`crate::session::SessionController`] supervises startup and runs one
 //! [`crate::session::net::NetworkSession`] owner for the nonblocking UDP connection, optional
 //! local-server child, content downloads, active network phase, and movement recorder. The
 //! Sans-I/O typestate in [`crate::session::net`] verifies mounted content before sending Begin;
@@ -22,7 +22,7 @@
 
 /// Network-active typestate exposed for session consumers.
 pub mod active;
-/// Asynchronous pack download boundary and worker.
+/// Public pack-download request and error types.
 pub mod download;
 /// Deterministic interpolation of materialized authoritative snapshots.
 pub mod interp;
@@ -38,17 +38,12 @@ pub mod predict;
 pub mod recorder;
 /// Shared network session DTOs and state.
 pub mod types;
-/// Supervised session startup and dedicated network-session ownership.
-pub mod worker;
+mod worker;
 
 pub use loadout::Loadout;
-pub use local_server::{
-    LocalServerConfig, LocalServerError, LocalServerProcess, ServerReadyInfo, resolve_server_binary,
-};
 pub use net::{Active, ClientPhase, ConnectionError, ConnectionUiStatus, NetworkSession};
 pub use recorder::{MovementRecorder, RecorderEvent};
 pub use types::*;
 pub use worker::{
     LaunchProgress, SessionActiveView, SessionController, SessionLaunchWorker, SessionWorkerView,
-    WorkerStepOutput,
 };

@@ -363,7 +363,7 @@ fn http_pk3_roundtrip_and_disabled_or_tampered_download_semantics() {
     let ready_line = tamper_server
         .wait_for_line("READY ", SERVER_READY_TIMEOUT)
         .unwrap_or_else(|error| panic!("tamper server was not ready: {error}"));
-    let tamper_peer = qf_client::session::local_server::parse_ready_line(&ready_line)
+    let tamper_peer = qf_client::session::local_server::startup::parse_ready_line(&ready_line)
         .expect("qf-server emits a parseable READY line")
         .bind_addr;
     let mut tampered = empty_remote_session(tamper_peer, false, Some(tamper_download_dir.clone()))
@@ -455,7 +455,7 @@ fn on_command(g, id, name, args) {
     let ready = server
         .wait_for_line("READY ", SERVER_READY_TIMEOUT)
         .unwrap_or_else(|error| panic!("custom gametype/bot server was not ready: {error}"));
-    let peer = qf_client::session::local_server::parse_ready_line(&ready)
+    let peer = qf_client::session::local_server::startup::parse_ready_line(&ready)
         .expect("custom qf-server emits parseable READY")
         .bind_addr;
     let mut client = remote_session(peer, &fixture, Some(Team::Alpha))

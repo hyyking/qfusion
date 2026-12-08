@@ -28,7 +28,7 @@ For custom gametypes, the server sends `GametypeWire::Custom` but does not send 
 
 A hold-to-view scoreboard overlays the HUD with the authoritative nonspatial roster, grouped by team, and includes the Bomb team score when available. Per-player scores, ping, and legacy configurable scoreboard columns are not currently carried by the Rust protocol, so the overlay does not invent those values.
 
-The engine audio backend is implemented, and QFNP v6 carries typed sound events. The active client also initializes map-bound audio from verified content. However, custom gametype speaker/ambient initialization is not present in the server metadata; the client deliberately leaves those custom initial lists empty. Full authoritative custom ambient/loop behavior is therefore not claimed.
+The engine audio backend is implemented, and QFNP v7 carries typed sound events. The active client also initializes map-bound audio from verified content. However, custom gametype speaker/ambient initialization is not present in the server metadata; the client deliberately leaves those custom initial lists empty. Full authoritative custom ambient/loop behavior is therefore not claimed.
 
 ## Screenshots
 

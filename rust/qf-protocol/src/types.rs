@@ -6,8 +6,8 @@ use std::num::NonZeroU32;
 use std::time::Duration;
 
 pub const PROTOCOL_MAGIC: [u8; 4] = *b"QFNP";
-/// Canonical QF network protocol version. Version 6 adds recipient-scoped weapon-combo awards.
-pub const PROTOCOL_VERSION: u8 = 6;
+/// Canonical QF network protocol version. Version 7 adds per-weapon refire timers to inventory snapshots.
+pub const PROTOCOL_VERSION: u8 = 7;
 pub const HEADER_LEN: usize = 28;
 pub const MAX_DATAGRAM: usize = 1200;
 pub const MAX_PAYLOAD: usize = MAX_DATAGRAM - HEADER_LEN;

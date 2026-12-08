@@ -386,7 +386,7 @@ impl Frontend {
         visible
     }
 
-    pub fn build_menu(&self, fov: f32, sensitivity: f32, fullscreen: bool, has_hud: bool) -> Menu {
+    pub fn build_menu(&self, fov: u8, sensitivity: f32, fullscreen: bool, has_hud: bool) -> Menu {
         let button = |label: String, action| MenuItem { label, action };
         let open = |page| ClientCommand::Frontend(FrontendCommand::Open(page));
         let field = |label: &str, id| {
@@ -628,7 +628,7 @@ mod tests {
     #[test]
     fn main_menu_routes_to_online_and_local_flows() {
         let state = frontend();
-        let mut menu = state.build_menu(100.0, 3.0, false, false);
+        let mut menu = state.build_menu(100, 3.0, false, false);
         menu.open();
         assert_eq!(
             menu.key(MenuKey::Activate),
@@ -651,7 +651,7 @@ mod tests {
         state.page = FrontendPage::Online;
         state.begin_edit(FrontendField::Name);
         state.set_preedit("é");
-        let menu = state.build_menu(100.0, 3.0, false, false);
+        let menu = state.build_menu(100, 3.0, false, false);
         assert!(
             menu.items()
                 .iter()
@@ -672,7 +672,7 @@ mod tests {
         let mut state = frontend();
         state.page = FrontendPage::Online;
         state.password = "sëcret".into();
-        let menu = state.build_menu(100.0, 3.0, false, false);
+        let menu = state.build_menu(100, 3.0, false, false);
         assert!(
             menu.items()
                 .iter()
@@ -686,7 +686,7 @@ mod tests {
         );
         state.begin_edit(FrontendField::Password);
         state.set_preedit("秘密");
-        let menu = state.build_menu(100.0, 3.0, false, false);
+        let menu = state.build_menu(100, 3.0, false, false);
         assert!(
             menu.items()
                 .iter()
@@ -699,13 +699,13 @@ mod tests {
     fn settings_and_local_rules_build_sliders_with_current_values() {
         let mut state = frontend();
         state.page = FrontendPage::Settings;
-        let menu = state.build_menu(99.5, 3.25, false, false);
+        let menu = state.build_menu(99, 3.25, false, false);
         let fov = menu
             .items()
             .iter()
             .find(|item| item.label == "FIELD OF VIEW")
             .unwrap();
-        assert_eq!(fov.action, ClientCommand::SetFov(99.5));
+        assert_eq!(fov.action, ClientCommand::SetFov(99));
         let sensitivity = menu
             .items()
             .iter()
@@ -715,7 +715,7 @@ mod tests {
 
         state.page = FrontendPage::LocalRules;
         state.bots = 7;
-        let menu = state.build_menu(100.0, 3.0, false, false);
+        let menu = state.build_menu(100, 3.0, false, false);
         let bots = menu
             .items()
             .iter()
@@ -740,7 +740,7 @@ mod tests {
         state.selected_player_model = Some(choice);
 
         state.page = FrontendPage::Settings;
-        let menu = state.build_menu(100.0, 3.0, false, false);
+        let menu = state.build_menu(100, 3.0, false, false);
         assert!(menu.items().iter().any(|item| {
             item.label == "PLAYER MODEL: VICIIOUS"
                 && item.action
@@ -748,7 +748,7 @@ mod tests {
         }));
 
         state.page = FrontendPage::PlayerModels;
-        let menu = state.build_menu(100.0, 3.0, false, false);
+        let menu = state.build_menu(100, 3.0, false, false);
         assert_eq!(menu.title(), "PLAYER MODEL");
         assert_eq!(menu.items()[0].label, "> VICIIOUS");
         assert_eq!(

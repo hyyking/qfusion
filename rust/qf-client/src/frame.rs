@@ -63,12 +63,10 @@ impl App {
             .last_frame
             .replace(instant)
             .map_or(Duration::ZERO, |last| instant.duration_since(last));
-        let mut now = self.protocol_time_at(instant);
-
         if !self.frontend_visible
             && self.fatal_error.is_none()
             && self.session.active().is_none()
-            && let Err(error) = self.session.pump(now)
+            && let Err(error) = self.session.check_status()
         {
             self.fail_session(error.to_string());
         }
@@ -79,7 +77,6 @@ impl App {
                     let attached_at = Instant::now();
                     self.last_frame = Some(attached_at);
                     elapsed = Duration::ZERO;
-                    now = self.protocol_time_at(attached_at);
                 }
                 Ok(false) => {}
                 Err(error) => {
@@ -91,7 +88,7 @@ impl App {
         if self.frontend_visible {
             self.redraw_frontend();
         } else if self.fatal_error.is_none() && self.session.active().is_some() {
-            self.redraw_active(elapsed, now);
+            self.redraw_active(elapsed);
         } else {
             self.redraw_status();
         }
@@ -145,7 +142,7 @@ impl App {
         }
     }
 
-    fn redraw_active(&mut self, elapsed: Duration, now: qf_protocol::MonoTime) {
+    fn redraw_active(&mut self, elapsed: Duration) {
         let protocol_elapsed = self.protocol_elapsed_at(Instant::now());
         let protocol_secs = protocol_elapsed.as_secs_f32();
         let Some(active) = self.session.active() else {
@@ -189,7 +186,7 @@ impl App {
         let (step, published) =
             match self
                 .session
-                .step_with_input(now, elapsed, session_input, &mut || {
+                .step_with_input(elapsed, session_input, &mut || {
                     self.input.weapon_input.take()
                 }) {
                 Ok(transaction) => transaction,
@@ -249,6 +246,7 @@ impl App {
             audio.update(FrameAudio {
                 eye: snapshot.eye,
                 yaw: self.input.view_angles[1],
+                acoustic_world: Some(active.as_ref()),
                 local_player: snapshot.local_slot,
                 inventory: snapshot.inventory.as_ref(),
                 fire_held: snapshot.can_shoot && self.input.weapon_input.is_firing(),
@@ -331,7 +329,7 @@ impl App {
                     dt: elapsed.as_secs_f32(),
                     view_angles: self.input.view_angles,
                     aspect: screen.width / screen.height,
-                    fov_x: self.input.fov,
+                    fov_x: f32::from(self.input.fov),
                     keys: HudKeyState {
                         forward: self
                             .input
@@ -399,7 +397,7 @@ impl App {
                         eye: snapshot.eye,
                         view_angles: self.input.view_angles,
                         aspect: screen.width / screen.height,
-                        fov_x: self.input.fov,
+                        fov_x: f32::from(self.input.fov),
                         zoom_time: snapshot.zoom_time,
                     },
                     time: protocol_secs,

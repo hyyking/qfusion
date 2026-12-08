@@ -31,7 +31,10 @@ use crate::input::{InputState, route_cursor_moved, route_focused, route_keyboard
 use crate::session::{ConnectionUiStatus, LaunchProgress, SessionController, SessionLaunchWorker};
 use crate::ui::font::FontWorker;
 use crate::ui::frontend::Frontend;
+use crate::ui::frontend_assets::FrontendAssetsWorker;
 use crate::ui::{Bounds, MenuKey, UiManager};
+
+const FRONTEND_ASSETS_LOADING_NOTICE: &str = "LOADING GAME CONTENT...";
 
 /// Top-level state for one windowed QFusion client run.
 pub struct App {
@@ -64,6 +67,10 @@ pub struct App {
     pub(crate) frontend: Frontend,
     pub(crate) frontend_visible: bool,
     font_worker: Option<FontWorker>,
+    frontend_assets_worker: Option<FrontendAssetsWorker>,
+    frontend_asset_dirs: Option<Vec<PathBuf>>,
+    frontend_assets_reload_pending: bool,
+    frontend_assets_loading: bool,
     font_refresh_pending: bool,
     ui_font_ready: bool,
     pub(crate) font_warning: Option<String>,
@@ -105,10 +112,6 @@ pub struct App {
 }
 
 impl App {
-    pub(crate) fn protocol_time_at(&mut self, instant: Instant) -> qf_protocol::MonoTime {
-        self.session.protocol_time_at(instant)
-    }
-
     pub(crate) fn protocol_elapsed_at(&self, instant: Instant) -> Duration {
         self.session.protocol_elapsed_at(instant)
     }
@@ -166,6 +169,10 @@ impl App {
             frontend,
             frontend_visible,
             font_worker: None,
+            frontend_assets_worker: None,
+            frontend_asset_dirs: None,
+            frontend_assets_reload_pending: false,
+            frontend_assets_loading: false,
             font_refresh_pending: false,
             ui_font_ready: false,
             font_warning: None,
@@ -228,6 +235,7 @@ impl App {
             .map_err(|error| error.to_string())?;
 
         self.assets = assets;
+        self.frontend_asset_dirs = None;
         self.input.sync_view_after_step(
             snapshot.sim_view_angles,
             snapshot.usercmd_view_angles,
@@ -449,6 +457,9 @@ impl App {
             .error
             .as_deref()
             .or(self.command_notice.as_deref())
+            .or(self
+                .frontend_assets_loading
+                .then_some(FRONTEND_ASSETS_LOADING_NOTICE))
             .or(self.font_warning.as_deref());
         let Some(notice) = notice else { return };
         style::notice(
@@ -516,6 +527,7 @@ impl App {
         self.options.record_path = None;
         self.frontend.password.clear();
         self.assets = Arc::new(AssetManager::new());
+        self.frontend_asset_dirs = None;
         if let Some(renderer) = &mut self.renderer
             && renderer.generation().is_some()
             && let Err(error) = renderer.detach_scene(&self.assets)
@@ -631,19 +643,101 @@ impl App {
     }
 
     pub(crate) fn refresh_frontend_assets(&mut self) {
-        if self.renderer.is_none() {
+        if !self.frontend_visible {
             return;
         }
-        let assets = Arc::new(crate::content::load_content(
-            &self.frontend.game_dirs(),
-            None,
-        ));
-        self.assets = Arc::clone(&assets);
-        if let Some(renderer) = &mut self.renderer
-            && let Err(error) = renderer.detach_scene(&assets)
-        {
-            tracing::error!(%error, "cannot refresh frontend content assets");
-            self.set_command_notice(format!("CONTENT ASSETS FAILED: {error}"));
+        let directories = self.frontend.game_dirs();
+        if self.frontend_asset_dirs.as_deref() == Some(directories.as_slice()) {
+            self.frontend_assets_loading = false;
+            return;
+        }
+        if self.frontend_assets_worker.is_some() {
+            return;
+        }
+        match FrontendAssetsWorker::start(directories) {
+            Ok(worker) => {
+                self.frontend_assets_worker = Some(worker);
+                self.frontend_assets_loading = true;
+            }
+            Err(error) => {
+                tracing::error!(%error, "cannot start frontend content load");
+                self.frontend_assets_loading = false;
+                self.set_command_notice(format!("CONTENT ASSETS FAILED: {error}"));
+            }
+        }
+    }
+
+    pub(crate) fn reload_frontend_assets(&mut self) {
+        if !self.frontend_visible {
+            return;
+        }
+        self.frontend_asset_dirs = None;
+        if self.frontend_assets_worker.is_some() {
+            self.frontend_assets_reload_pending = true;
+            self.frontend_assets_loading = true;
+            return;
+        }
+        self.refresh_frontend_assets();
+    }
+
+    fn poll_frontend_assets(&mut self) {
+        let Some(worker) = self.frontend_assets_worker.as_ref() else {
+            return;
+        };
+        let Some(result) = worker.try_take() else {
+            return;
+        };
+        let directories = worker.directories().to_vec();
+        self.frontend_assets_worker = None;
+
+        if !self.frontend_visible {
+            self.frontend_assets_reload_pending = false;
+            self.frontend_assets_loading = false;
+            return;
+        }
+        if std::mem::take(&mut self.frontend_assets_reload_pending) {
+            self.refresh_frontend_assets();
+            return;
+        }
+        let current_directories = self.frontend.game_dirs();
+        if current_directories != directories {
+            if self.frontend_asset_dirs.as_deref() == Some(current_directories.as_slice()) {
+                self.frontend_assets_loading = false;
+            } else {
+                self.refresh_frontend_assets();
+            }
+            return;
+        }
+
+        match result {
+            Ok(assets) => {
+                let assets = Arc::new(assets);
+                if let Some(renderer) = &mut self.renderer
+                    && let Err(error) = renderer.detach_scene(&assets)
+                {
+                    tracing::error!(%error, "cannot refresh frontend content assets");
+                    self.frontend_assets_loading = false;
+                    self.set_command_notice(format!("CONTENT ASSETS FAILED: {error}"));
+                    return;
+                }
+                self.assets = assets;
+                self.frontend_asset_dirs = Some(directories);
+                self.frontend_assets_loading = false;
+                if matches!(
+                    self.frontend.page,
+                    FrontendPage::LocalMaps
+                        | FrontendPage::LocalRules
+                        | FrontendPage::Settings
+                        | FrontendPage::PlayerModels
+                ) {
+                    self.rebuild_frontend(true);
+                }
+            }
+            Err(error) => {
+                tracing::error!(%error, "frontend asset loading failed");
+                self.frontend_assets_loading = false;
+                self.set_command_notice(format!("CONTENT ASSETS FAILED: {error}"));
+            }
         }
     }
 
@@ -919,14 +1013,13 @@ impl App {
             }
         };
         if self.frontend_visible {
-            self.assets = Arc::new(crate::content::load_content(
-                &self.frontend.game_dirs(),
-                None,
-            ));
+            let directories = self.frontend.game_dirs();
+            self.assets = Arc::new(crate::content::load_content(&directories, None));
+            self.frontend_asset_dirs = Some(directories);
         }
         let size = window.inner_size();
         match ClientRenderer::new(
-            self.input.fov,
+            f32::from(self.input.fov),
             Arc::clone(&window),
             (size.width, size.height),
             Arc::clone(&self.assets),
@@ -1459,6 +1552,7 @@ impl ApplicationHandler for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         self.poll_cleanup();
         self.poll_font();
+        self.poll_frontend_assets();
         if self.frontend.poll_catalog()
             && self.frontend_visible
             && self.frontend.page == FrontendPage::LocalMaps
@@ -1516,6 +1610,21 @@ mod tests {
         let now = Instant::now();
         assert_eq!(session.protocol_time_at(now), qf_protocol::MonoTime::ZERO);
         assert_eq!(session.protocol_elapsed_at(now), Duration::ZERO);
+    }
+
+    #[test]
+    fn frontend_asset_refresh_reuses_the_current_content_roots() {
+        let crate::cli::CliAction::Run(options) = crate::cli::parse_args_from(Vec::new()).unwrap()
+        else {
+            panic!("expected run");
+        };
+        let mut app = App::new(&options, None);
+        app.frontend_asset_dirs = Some(app.frontend.game_dirs());
+
+        app.refresh_frontend_assets();
+
+        assert!(app.frontend_assets_worker.is_none());
+        assert!(!app.frontend_assets_loading);
     }
 
     #[test]

@@ -1,11 +1,81 @@
+use qf_content::bsp::entities::Entity;
 use qf_math::Vec3;
 use qf_sim::combat::{PlayerInput, WeaponEvent, WeaponId};
+use qf_sim::entities::{BrushModels, MapEntities};
 use qf_sim::movement::pmove::{CONTENTS_SOLID, PmTrace, PmoveWorld};
+use qf_sim::movement::{player::NoclipPlayer, walk::WalkPlayer};
 
 use super::{Floor, Models};
 use crate::support::weapon_map::{armed, fire, map, walker};
 
 struct Wall;
+
+struct ButtonModels;
+
+impl BrushModels for ButtonModels {
+    fn model_bounds(&self, index: usize) -> Option<(Vec3, Vec3)> {
+        match index {
+            1 => Some((Vec3::new(0.0, -16.0, 0.0), Vec3::new(8.0, 16.0, 64.0))),
+            2 => Some((Vec3::new(0.0, -32.0, 0.0), Vec3::new(64.0, 32.0, 128.0))),
+            _ => None,
+        }
+    }
+
+    fn box_touches_model(&self, _: usize, _: Vec3, _: Vec3, _: Vec3) -> bool {
+        false
+    }
+}
+
+fn entity(properties: &[(&str, &str)]) -> Entity {
+    Entity {
+        properties: properties
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect(),
+    }
+}
+
+fn shootable_button_map(weapon: WeaponId) -> MapEntities {
+    let entities = [
+        entity(&[("classname", "worldspawn")]),
+        entity(&[
+            ("classname", "func_button"),
+            ("model", "*1"),
+            ("origin", "100 0 0"),
+            ("angle", "0"),
+            ("health", "1"),
+            ("target", "exit"),
+        ]),
+        entity(&[
+            ("classname", "func_door"),
+            ("model", "*2"),
+            ("origin", "200 0 0"),
+            ("targetname", "exit"),
+        ]),
+    ];
+    let mut map = MapEntities::spawn(&entities, &ButtonModels);
+    map.set_player(
+        0,
+        WalkPlayer::from_noclip(&NoclipPlayer {
+            position: Vec3::new(0.0, 0.0, 24.0),
+            view_angles: qf_math::ViewAngles::ZERO,
+        }),
+    );
+    map.inventory_mut(0).unwrap().give_weapon(weapon, 100);
+    for tick in 1..=50 {
+        map.tick_players(&Floor, &ButtonModels, tick * 8).unwrap();
+    }
+    map
+}
+
+fn assert_target_door_open(map: &MapEntities) {
+    let door = map
+        .mover_poses()
+        .iter()
+        .find(|pose| pose.entity == 2)
+        .unwrap();
+    assert!(door.origin.x > 200.0, "shot button did not open its door");
+}
 
 impl PmoveWorld for Wall {
     fn trace(&self, start: Vec3, mins: Vec3, maxs: Vec3, end: Vec3, mask: u32) -> PmTrace {
@@ -177,4 +247,71 @@ fn laser_replication_tracks_actual_fire_and_release() {
     );
     map.set_alive(0, false);
     assert!(!map.collect_replication_baseline().players[0].firing_laser);
+}
+
+#[test]
+fn shooting_a_button_activates_its_targeted_door() {
+    let mut map = shootable_button_map(WeaponId::Electrobolt);
+    map.push_weapon_input(
+        0,
+        PlayerInput {
+            fire: true,
+            ..Default::default()
+        },
+    );
+    map.tick_players(&Floor, &ButtonModels, 408).unwrap();
+    assert!(map.take_weapon_events().iter().any(|event| matches!(
+        event,
+        WeaponEvent::Impact {
+            weapon: WeaponId::Electrobolt,
+            victim: None,
+            ..
+        }
+    )));
+
+    for tick in 52..=120 {
+        map.tick_players(&Floor, &ButtonModels, tick * 8).unwrap();
+    }
+
+    assert_target_door_open(&map);
+}
+
+#[test]
+fn projectile_hit_activates_a_shootable_button() {
+    let mut map = shootable_button_map(WeaponId::RocketLauncher);
+    map.push_weapon_input(
+        0,
+        PlayerInput {
+            fire: true,
+            ..Default::default()
+        },
+    );
+    map.tick_players(&Floor, &ButtonModels, 408).unwrap();
+    let mut impacted = map.take_weapon_events().iter().any(|event| {
+        matches!(
+            event,
+            WeaponEvent::Impact {
+                weapon: WeaponId::RocketLauncher,
+                victim: None,
+                ..
+            }
+        )
+    });
+
+    for tick in 52..=120 {
+        map.tick_players(&Floor, &ButtonModels, tick * 8).unwrap();
+        impacted |= map.take_weapon_events().iter().any(|event| {
+            matches!(
+                event,
+                WeaponEvent::Impact {
+                    weapon: WeaponId::RocketLauncher,
+                    victim: None,
+                    ..
+                }
+            )
+        });
+    }
+
+    assert!(impacted, "projectile did not hit the button");
+    assert_target_door_open(&map);
 }

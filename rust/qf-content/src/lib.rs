@@ -62,13 +62,13 @@ pub mod items;
 pub mod map;
 /// Legacy MD3 model parsing.
 pub mod md3;
+/// Qfusion player animation script parsing and animation-state sampling.
+pub mod player_animation;
 /// Pure-Rust SHA-256 hashing and hexadecimal digest helpers.
 pub mod sha256;
 /// Shader source parsing and shader-library resolution.
 pub mod shader;
 /// Legacy `.skin` mesh/material parsing.
 pub mod skin;
-/// Qfusion player animation script parsing and animation-state sampling.
-pub mod player_animation;
 /// Virtual filesystem over PK3 archives and loose directories.
 pub mod vfs;

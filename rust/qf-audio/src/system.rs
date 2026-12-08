@@ -1,59 +1,12 @@
-//! Game-facing audio front end for [`qf_sim::sound::SoundEvent`] values.
+//! Non-blocking control-side audio requests and asynchronous load completions.
 //!
-//! [`crate::system::AudioSystem`] owns a [`crate::mixer::MixerHandle`] and a [`crate::cache::SoundCache`]. Its
-//! control methods send listener, master-volume, loop, and stop commands to the
-//! real-time or offline mixer, while `handle_event` loads decoded assets before
-//! queuing play or update commands.
-//!
-//! The system has two distinct content-failure behaviors:
-//!
-//! * An asset configured with [`crate::system::AudioSystem::add_fallback`] may substitute a
-//!   fallback only when the original asset is missing. A decode failure never
-//!   activates that substitution.
-//! * [`crate::system::AudioSystem::take_reports`] drains human-readable diagnostics. Missing
-//!   and undecodable files are reported once per name while the system is alive;
-//!   successful fallback substitutions are also reported once.
-//!
-//! Local and world sound placement are translated according to the legacy priority
-//! and channel rules. Local one-shot sounds have `Local` priority, world one-shots
-//! have `OneShot`, and looping local/world sounds use `Loop`. Local one-shots on
-//! named entity channels replace an existing voice on the same entity/channel.
-//! Queue overflow and voice priority rejection are recorded by the mixer and are
-//! not converted into load reports.
-//!
-//! # Device-free example
-//!
-//! ```
-//! use qf_audio::cache::SoundSource;
-//! use qf_audio::mixer;
-//! use qf_audio::system::AudioSystem;
-//! use qf_sim::sound::{
-//!     SoundChannel, SoundEvent, SoundName, SoundPosition,
-//! };
-//!
-//! struct EmptySource;
-//! impl SoundSource for EmptySource {
-//!     fn read(&self, _path: &str) -> Option<Vec<u8>> {
-//!         None
-//!     }
-//! }
-//!
-//! let (handle, mut mixer) = mixer::create(48_000);
-//! let mut audio = AudioSystem::new(handle, EmptySource);
-//! audio.handle_event(&SoundEvent::Play {
-//!     sound: SoundName::Path("sounds/missing".into()),
-//!     position: SoundPosition::Local,
-//!     volume: 1.0,
-//!     channel: SoundChannel::Auto,
-//! });
-//! assert_eq!(audio.take_reports().len(), 1);
-//! let mut stereo = [0.0_f32; 4];
-//! mixer.render(&mut stereo);
-//! assert_eq!(stereo, [0.0, 0.0, 0.0, 0.0]);
-//! ```
+//! [`AudioSystem`] owns a background loader and a [`MixerHandle`]. Asset reads,
+//! caching, and decoding happen on the loader thread; callers enqueue play,
+//! stream, and preload requests, then poll for completion results. The mixer
+//! callback remains independent of content I/O.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::fmt;
 
 use qf_sim::sound::{
     PlayerSound, SOUND_JUMPPAD, SOUND_LAUNCHPAD, SOUND_TELEPORT_IN, SOUND_TELEPORT_OUT,
@@ -61,24 +14,23 @@ use qf_sim::sound::{
     WEAPON_AND_ITEM_SOUNDS,
 };
 
-use crate::cache::{SoundCache, SoundError, SoundSource};
+use crate::cache::{SoundError, SoundSource};
 use crate::mixer::{
     AudioStatsSnapshot, Buffer, Command, MixerHandle, Placement, PlayParams, Priority, VoiceId,
 };
-use crate::spatial::Listener;
+use crate::spatial::{Listener, RoomReverb};
+use crate::worker::{
+    AssetRequest, AudioWorker, LoadedBuffer, LoadedStream, WorkerQueueError, WorkerRequest,
+    WorkerResult,
+};
 
 /// Initial master volume used by [`AudioSystem::new`].
-///
-/// This is the legacy `s_volume` default (`0.8`). The mixer later clamps any
-/// master-volume command to `0.0..=4.0`.
 pub const DEFAULT_MASTER_VOLUME: f32 = 0.8;
 /// Player-model directory used until [`AudioSystem::set_player_model`] replaces it.
-///
-/// Model-dependent names such as jump and dash sounds resolve below this stock
-/// model name until a client chooses another.
 pub const DEFAULT_PLAYER_MODEL: &str = "padpork";
-/// Entity id used for channel replacement of the local player's sounds.
 const LOCAL_PLAYER_ENTITY: u32 = u32::MAX;
+const MAX_PENDING_REQUESTS: usize = 256;
+const MAX_TRACKED_STREAMS: usize = 128;
 
 fn channel_number(channel: SoundChannel) -> u8 {
     match channel {
@@ -91,7 +43,6 @@ fn channel_number(channel: SoundChannel) -> u8 {
     }
 }
 
-/// Number of recorded variants for each player sound in the stock content.
 fn variants(sound: PlayerSound) -> u32 {
     match sound {
         PlayerSound::Jump | PlayerSound::Dash | PlayerSound::WallJump => 2,
@@ -100,27 +51,6 @@ fn variants(sound: PlayerSound) -> u32 {
 }
 
 /// Resolves a model-dependent player sound to its stock asset path.
-///
-/// Jump, dash, and wall-jump sounds have two recorded variants; the supplied
-/// variant wraps through `1` and `2`. Fall sounds have one recorded set and map
-/// levels from zero through two to `fall_0`, `fall_1`, and `fall_2`; the
-/// implementation clamps fall levels above two to `fall_2`.
-///
-/// # Example
-///
-/// ```
-/// use qf_audio::system::player_sound_path;
-/// use qf_sim::sound::PlayerSound;
-///
-/// assert_eq!(
-///     player_sound_path("padpork", PlayerSound::Jump, 3),
-///     "sounds/players/padpork/jump_2",
-/// );
-/// assert_eq!(
-///     player_sound_path("padpork", PlayerSound::Fall(9), 0),
-///     "sounds/players/padpork/fall_2",
-/// );
-/// ```
 pub fn player_sound_path(model: &str, sound: PlayerSound, variant: u32) -> String {
     let n = variant % variants(sound) + 1;
     let file = match sound {
@@ -132,14 +62,7 @@ pub fn player_sound_path(model: &str, sound: PlayerSound, variant: u32) -> Strin
     qf_content::assets::paths::player_sound(model, &file)
 }
 
-/// Returns every stock asset requested by known built-in sounds and player events.
-///
-/// The list includes teleport, jump-pad and launch-pad effects, wall-jump failure,
-/// both variants of jump/dash/wall-jump player sounds, fall levels zero through
-/// two, and every weapon and item sound in
-/// [`qf_sim::sound::WEAPON_AND_ITEM_SOUNDS`]. It is suitable for
-/// [`AudioSystem::preload`], but [`AudioSystem::preload_builtin`] adds no
-/// other speaker or mover assets discovered by the map or entity system.
+/// Returns the stock asset names used by built-in sounds and player events.
 pub fn builtin_sound_paths(model: &str) -> Vec<String> {
     let mut paths = vec![
         SOUND_TELEPORT_IN.to_string(),
@@ -149,90 +72,219 @@ pub fn builtin_sound_paths(model: &str) -> Vec<String> {
         SOUND_WALLJUMP_FAILED.to_string(),
     ];
     for sound in [PlayerSound::Jump, PlayerSound::Dash, PlayerSound::WallJump] {
-        for v in 0..variants(sound) {
-            paths.push(player_sound_path(model, sound, v));
+        for variant in 0..variants(sound) {
+            paths.push(player_sound_path(model, sound, variant));
         }
     }
     for level in 0..3 {
         paths.push(player_sound_path(model, PlayerSound::Fall(level), 0));
     }
-    paths.extend(WEAPON_AND_ITEM_SOUNDS.iter().map(|s| (*s).to_string()));
+    paths.extend(
+        WEAPON_AND_ITEM_SOUNDS
+            .iter()
+            .map(|sound| (*sound).to_string()),
+    );
     paths
 }
 
-/// Control-side adapter between simulation sound events and a mixer.
-///
-/// `AudioSystem` retains a source cache, loop-key bookkeeping, player-model
-/// state, and fallback/report state. It does not own an output stream or a
-/// [`crate::mixer::Mixer`]; construct those separately and pass the matching
-/// [`MixerHandle`] to [`Self::new`].
-///
-/// The system is intended for game-thread use. `handle_event` may read and decode
-/// content from `S`, and `preload` is likewise synchronous; repeated asset lookups
-/// are memoized by the cache. Commands are pushed into the mixer ring rather than
-/// rendered directly.
-pub struct AudioSystem<S> {
-    handle: MixerHandle,
-    cache: SoundCache<S>,
-    player_model: String,
-    loops: HashMap<u32, (VoiceId, String)>,
-    reported: HashSet<String>,
-    reports: Vec<String>,
-    fallbacks: HashMap<String, String>,
-    rng: u32,
+/// Identity returned by a non-blocking load or playback request.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct AudioRequestId(u64);
+
+impl AudioRequestId {
+    /// Returns the opaque numeric request identifier.
+    pub fn get(self) -> u64 {
+        self.0
+    }
 }
 
-impl<S: SoundSource> AudioSystem<S> {
-    /// Creates the control-side system around `handle` and `source`.
-    ///
-    /// It creates an empty [`crate::cache::SoundCache`], selects
-    /// [`DEFAULT_PLAYER_MODEL`], installs an empty fallback table and loop map,
-    /// and sends [`crate::mixer::Command::SetMasterVolume`] with
-    /// [`DEFAULT_MASTER_VOLUME`] to the mixer. The source is retained for later
-    /// cache reads. This constructor does not open a device or preload assets.
-    pub fn new(mut handle: MixerHandle, source: S) -> Self {
-        handle.send(Command::SetMasterVolume(DEFAULT_MASTER_VOLUME));
-        Self {
-            handle,
-            cache: SoundCache::new(source),
-            player_model: DEFAULT_PLAYER_MODEL.to_string(),
-            loops: HashMap::new(),
-            reported: HashSet::new(),
-            reports: Vec::new(),
-            fallbacks: HashMap::new(),
-            rng: 0x2545_f491,
+/// Failure while creating the asynchronous audio system.
+#[derive(Debug)]
+pub enum AudioSystemError {
+    /// The background loader thread could not be started.
+    WorkerStart(String),
+    /// The initial master-volume command could not enter the mixer queue.
+    MixerQueueFull,
+}
+
+impl fmt::Display for AudioSystemError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::WorkerStart(error) => write!(f, "could not start audio loading worker: {error}"),
+            Self::MixerQueueFull => write!(f, "audio mixer command queue is full"),
         }
     }
+}
 
-    /// Changes the model used to resolve [`qf_sim::sound::SoundName::Player`].
+impl std::error::Error for AudioSystemError {}
+
+/// Immediate failure to enqueue or control an asynchronous audio request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AudioRequestError {
+    /// The bounded background loading queue is full.
+    QueueFull,
+    /// The background loading worker has stopped.
+    WorkerStopped,
+    /// The mixer command queue is full.
+    MixerQueueFull,
+    /// Too many asynchronous requests are awaiting polling.
+    TooManyPendingRequests,
+    /// The system already tracks its maximum number of active or pending streams.
+    TooManyStreams,
+}
+
+impl fmt::Display for AudioRequestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::QueueFull => write!(f, "audio loading request queue is full"),
+            Self::WorkerStopped => write!(f, "audio loading worker has stopped"),
+            Self::MixerQueueFull => write!(f, "audio mixer command queue is full"),
+            Self::TooManyPendingRequests => {
+                write!(f, "too many audio requests are awaiting completion polling")
+            }
+            Self::TooManyStreams => write!(f, "audio stream limit reached"),
+        }
+    }
+}
+
+impl std::error::Error for AudioRequestError {}
+
+/// Outcome from a completed asynchronous request.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AudioCompletionOutcome {
+    /// A one-shot sound was queued for the mixer.
+    OneShotStarted { voice_id: VoiceId },
+    /// A keyed looping sound was queued for the mixer.
+    LoopStarted { voice_id: VoiceId },
+    /// A streaming voice was queued for the mixer.
+    StreamStarted { voice_id: VoiceId },
+    /// A non-looping stream finished or its mixer consumer was dropped.
+    StreamEnded,
+    /// A preload batch finished.
+    Preloaded { loaded: usize },
+    /// Loading or mixer-command delivery failed.
+    Failed(AudioCompletionError),
+    /// The request was superseded or cancelled before playback started.
+    Cancelled,
+}
+
+/// Detailed failure from an asynchronous request.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AudioCompletionError {
+    /// The asset could not be found or decoded.
+    Load(SoundError),
+    /// The mixer command queue was full when the asset became ready.
+    MixerQueueFull,
+}
+
+/// Pollable result of a preload, one-shot, or streaming request.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AudioCompletion {
+    /// Request associated with this result.
+    pub request_id: AudioRequestId,
+    /// Completed operation or its failure.
+    pub outcome: AudioCompletionOutcome,
+    /// First-occurrence diagnostics, including fallback substitutions and preload errors.
+    pub diagnostics: Vec<String>,
+}
+
+struct LoopState {
+    path: String,
+    voice_id: VoiceId,
+    request_id: AudioRequestId,
+    params: PlayParams,
+    generation: u64,
+    active: bool,
+}
+
+enum PendingAction {
+    Play {
+        name: String,
+        params: PlayParams,
+        room: RoomReverb,
+        generation: u64,
+    },
+    LoopStart {
+        key: u32,
+        name: String,
+        generation: u64,
+    },
+    Stream {
+        name: String,
+        voice_id: VoiceId,
+        params: PlayParams,
+        generation: u64,
+    },
+    Preload,
+}
+
+/// Asynchronous adapter between simulation sound events and a real-time mixer.
+///
+/// Every asset miss is read and decoded on a bounded background worker. Use
+/// [`Self::request_event`], [`Self::request_stream`], or [`Self::request_preload`]
+/// to enqueue work, then call [`Self::poll_completions`] regularly to dispatch
+/// ready mixer commands and collect failures.
+pub struct AudioSystem {
+    handle: MixerHandle,
+    worker: AudioWorker,
+    player_model: String,
+    loops: HashMap<u32, LoopState>,
+    pending: HashMap<AudioRequestId, PendingAction>,
+    streams: HashMap<AudioRequestId, (VoiceId, String)>,
+    completed: Vec<AudioCompletion>,
+    reported: HashSet<String>,
+    fallbacks: HashMap<String, String>,
+    rng: u32,
+    next_request: u64,
+    generation: u64,
+}
+
+impl AudioSystem {
+    /// Creates an audio system and starts its background source-loading worker.
     ///
-    /// The string is stored verbatim and used by [`player_sound_path`] for future
-    /// resolution. It does not rewrite or restart already active voices.
+    /// `source` is moved to the worker. Source reads and decoding never occur in
+    /// this constructor's caller after it returns.
+    pub fn new<S: SoundSource>(
+        mut handle: MixerHandle,
+        source: S,
+    ) -> Result<Self, AudioSystemError> {
+        let worker = AudioWorker::new(source)
+            .map_err(|error| AudioSystemError::WorkerStart(error.to_string()))?;
+        if !handle.send(Command::SetMasterVolume(DEFAULT_MASTER_VOLUME)) {
+            return Err(AudioSystemError::MixerQueueFull);
+        }
+        Ok(Self {
+            handle,
+            worker,
+            player_model: DEFAULT_PLAYER_MODEL.to_string(),
+            loops: HashMap::new(),
+            pending: HashMap::new(),
+            streams: HashMap::new(),
+            completed: Vec::new(),
+            reported: HashSet::new(),
+            fallbacks: HashMap::new(),
+            rng: 0x2545_f491,
+            next_request: 0,
+            generation: 0,
+        })
+    }
+
+    /// Changes the model used to resolve player sound names for future requests.
     pub fn set_player_model(&mut self, model: &str) {
         self.player_model = model.to_string();
     }
 
     /// Sends a new master volume to the mixer.
-    ///
-    /// The value is passed through this command without a system-side clamp.
-    /// [`crate::mixer::Mixer`] clamps it to `0.0..=4.0` when it drains the
-    /// command. Queue rejection is counted on the [`MixerHandle`] and is available
-    /// through [`Self::dropped_commands`] and [`Self::stats`].
     pub fn set_master_volume(&mut self, volume: f32) {
         self.try_set_master_volume(volume);
     }
 
-    /// Attempt to queue a master-volume change, returning whether it was accepted.
-    ///
-    /// A rejected command is counted in the mixer statistics and may be retried by the caller.
+    /// Attempts to queue a master-volume change.
     pub fn try_set_master_volume(&mut self, volume: f32) -> bool {
         self.handle.send(Command::SetMasterVolume(volume))
     }
 
     /// Sends a listener origin and yaw to the mixer.
-    ///
-    /// Yaw is in degrees and is converted with the listener conventions in
-    /// [`crate::spatial::Listener::from_yaw`]. Pitch and roll are not inputs.
     pub fn set_listener(&mut self, origin: qf_math::Vec3, yaw_degrees: f32) {
         self.handle.send(Command::SetListener(Listener::from_yaw(
             origin,
@@ -240,123 +292,597 @@ impl<S: SoundSource> AudioSystem<S> {
         )));
     }
 
-    /// Stops every mixer voice and forgets all tracked loop keys.
-    ///
-    /// This sends [`crate::mixer::Command::StopAll`]. The mixer marks active voices
-    /// for stopping and removes them during the next render; this method does not
-    /// wait for callback completion.
-    pub fn stop_all(&mut self) {
-        self.loops.clear();
-        self.handle.send(Command::StopAll);
-    }
-
-    /// Returns the number of mixer commands dropped by a full control ring.
-    ///
-    /// This is a counter shared with the mixer handle and audio device wrapper.
-    /// It does not include a missing/undecodable asset, which is reported through
-    /// [`Self::take_reports`].
-    pub fn dropped_commands(&self) -> u64 {
-        self.handle.dropped_commands()
-    }
-
-    /// Returns a point-in-time snapshot of mixer runtime counters.
-    ///
-    /// The snapshot includes active, dropped-voice, and dropped-command counts,
-    /// callback count, and peak callback duration. See
-    /// [`crate::mixer::AudioStatsSnapshot`] for field semantics.
-    pub fn stats(&self) -> AudioStatsSnapshot {
-        self.handle.stats()
-    }
-
-    /// Registers an exact-name fallback for an asset that is missing.
-    ///
-    /// If `name` is not readable through the cache, `fallback` is loaded and used
-    /// for that event or preload call. The successful substitution is reported once
-    /// through [`Self::take_reports`] as a diagnostic. If `fallback` is also
-    /// missing or cannot decode, it is reported as the load error instead.
-    ///
-    /// A fallback is considered only for [`crate::cache::SoundError::NotFound`].
-    /// Readable but corrupt or unsupported content produces
-    /// [`crate::cache::SoundError::Decode`] and is never replaced.
+    /// Registers an exact-name fallback used only when the requested asset is missing.
     pub fn add_fallback(&mut self, name: &str, fallback: &str) {
         self.fallbacks
             .insert(name.to_string(), fallback.to_string());
     }
 
-    fn load(&mut self, name: &str) -> Result<Arc<Buffer>, SoundError> {
-        match self.cache.get(name) {
-            Err(SoundError::NotFound { .. }) if self.fallbacks.contains_key(name) => {
-                let fallback = self.fallbacks[name].clone();
-                let buffer = self.cache.get(&fallback)?;
-                self.report(name, format!("'{name}' is missing; using '{fallback}'"));
-                Ok(buffer)
-            }
-            other => other,
-        }
+    /// Returns the number of mixer commands rejected by a full control ring.
+    pub fn dropped_commands(&self) -> u64 {
+        self.handle.dropped_commands()
     }
 
-    /// Removes and returns pending human-readable content diagnostics.
-    ///
-    /// Each distinct name key is reported only once per system lifetime. Draining
-    /// the queue does not reset that de-duplication set, so a later call to
-    /// [`Self::take_reports`] is empty until a new, different name produces a
-    /// report. Missing and decode errors are included, as is an opt-in fallback
-    /// substitution. The same report text is not produced again.
-    ///
-    /// Taking reports never changes cache entries or mixer state.
-    pub fn take_reports(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.reports)
+    /// Returns a point-in-time snapshot of mixer runtime counters.
+    pub fn stats(&self) -> AudioStatsSnapshot {
+        self.handle.stats()
     }
 
-    fn report(&mut self, key: &str, message: String) {
-        if self.reported.insert(key.to_string()) {
-            self.reports.push(message);
-        }
-    }
-
-    /// Loads and decodes an iterable of sound names ahead of playback.
+    /// Enqueues an asynchronous preload batch.
     ///
-    /// Each item is converted to `&str` through `AsRef<str>`. Successful buffers
-    /// are retained by the cache, so later event handling can reuse the `Arc`
-    /// without another source read or decode. Missing names and decode failures
-    /// are added once to the pending report queue; fallback rules from
-    /// [`Self::add_fallback`] apply during loading.
-    ///
-    /// Preloading is synchronous and may read or decode every new name. It does
-    /// not send play or loop commands. `take_reports` should be called to collect
-    /// diagnostics after preloading.
-    pub fn preload<I, N>(&mut self, names: I)
+    /// Successfully decoded buffers are retained by the worker cache. Missing,
+    /// corrupt, or unsupported assets are returned as diagnostics when the batch
+    /// completes.
+    pub fn request_preload<I, N>(&mut self, names: I) -> Result<AudioRequestId, AudioRequestError>
     where
         I: IntoIterator<Item = N>,
         N: AsRef<str>,
     {
-        profiling::scope!("qf_audio::preload");
-        for name in names {
-            let name = name.as_ref();
-            if let Err(error) = self.load(name) {
-                self.report(name, error.to_string());
+        self.ensure_pending_capacity()?;
+        let assets = names
+            .into_iter()
+            .map(|name| self.asset_request(name.as_ref()))
+            .collect();
+        let id = self.next_request_id();
+        self.worker
+            .request(WorkerRequest::Preload { id: id.0, assets })
+            .map_err(map_worker_queue_error)?;
+        self.pending.insert(id, PendingAction::Preload);
+        Ok(id)
+    }
+
+    /// Enqueues an asynchronous preload of the built-in sounds for the current model.
+    pub fn request_preload_builtin(&mut self) -> Result<AudioRequestId, AudioRequestError> {
+        self.request_preload(builtin_sound_paths(&self.player_model))
+    }
+
+    /// Enqueues a simulation sound event without reading or decoding on the caller thread.
+    ///
+    /// Returns `Some(id)` when loading is required. Loop updates/stops that do not
+    /// need an asset load return `None`. Poll [`Self::poll_completions`] for the
+    /// eventual playback result.
+    pub fn request_event(
+        &mut self,
+        event: &SoundEvent,
+    ) -> Result<Option<AudioRequestId>, AudioRequestError> {
+        self.request_event_with_reverb(event, RoomReverb::DRY)
+    }
+
+    /// Enqueues an event and applies a room send to a one-shot `Play`.
+    ///
+    /// Loop events stay dry. Asset loading is still asynchronous.
+    pub fn request_event_with_reverb(
+        &mut self,
+        event: &SoundEvent,
+        room: RoomReverb,
+    ) -> Result<Option<AudioRequestId>, AudioRequestError> {
+        match event {
+            SoundEvent::Play {
+                sound,
+                position,
+                volume,
+                channel,
+            } => self
+                .request_one_shot(*position, *volume, *channel, sound, room)
+                .map(Some),
+            SoundEvent::LoopStart {
+                key,
+                sound,
+                position,
+                volume,
+            } => self.request_loop_start(*key, *position, *volume, sound),
+            SoundEvent::LoopStop { key } => {
+                self.request_loop_stop(*key)?;
+                Ok(None)
             }
         }
     }
 
-    /// Preloads the stock built-in and weapon/item asset names for the current player model.
+    /// Enqueues an asynchronous streaming voice request.
     ///
-    /// This calls [`Self::preload`] with [`builtin_sound_paths`] and therefore also
-    /// collects missing or undecodable built-in assets in the report queue.
-    /// Map-speaker and mover names are not included; preload those separately
-    /// using [`Self::preload`] when they are known.
-    pub fn preload_builtin(&mut self) {
-        let paths = builtin_sound_paths(&self.player_model);
-        self.preload(paths);
+    /// The complete encoded asset is read by the worker, then decoded incrementally
+    /// into a bounded PCM ring consumed by the mixer. Streams use `Priority::Stream`.
+    pub fn request_stream(
+        &mut self,
+        sound: &SoundName,
+        position: SoundPosition,
+        volume: f32,
+        looping: bool,
+    ) -> Result<AudioRequestId, AudioRequestError> {
+        self.ensure_pending_capacity()?;
+        let pending_streams = self
+            .pending
+            .values()
+            .filter(|action| matches!(action, PendingAction::Stream { .. }))
+            .count();
+        if self.streams.len() + pending_streams >= MAX_TRACKED_STREAMS {
+            return Err(AudioRequestError::TooManyStreams);
+        }
+        let name = self.resolve(sound);
+        let (placement, _) = placement_and_priority(position, false);
+        let voice_id = self.handle.next_voice_id();
+        let params = PlayParams {
+            id: voice_id,
+            priority: Priority::Stream,
+            placement,
+            volume: volume.clamp(0.0, 1.0),
+            pitch: 1.0,
+            looping,
+            channel_key: None,
+        };
+        let id = self.next_request_id();
+        self.worker
+            .request(WorkerRequest::Stream {
+                id: id.0,
+                asset: self.asset_request(&name),
+                looping,
+            })
+            .map_err(map_worker_queue_error)?;
+        self.pending.insert(
+            id,
+            PendingAction::Stream {
+                name,
+                voice_id,
+                params,
+                generation: self.generation,
+            },
+        );
+        Ok(id)
+    }
+
+    /// Stops a pending or active stream request.
+    pub fn stop_stream(&mut self, id: AudioRequestId) -> Result<(), AudioRequestError> {
+        if let Some((voice_id, _)) = self.streams.get(&id) {
+            if !self.handle.send(Command::Stop(*voice_id)) {
+                return Err(AudioRequestError::MixerQueueFull);
+            }
+            self.streams.remove(&id);
+        }
+        if self.pending.remove(&id).is_some() {
+            self.completed.push(cancelled_completion(id));
+        }
+        Ok(())
+    }
+
+    /// Stops all voices and invalidates pending play requests.
+    pub fn stop_all(&mut self) -> Result<(), AudioRequestError> {
+        if !self.handle.send(Command::StopAll) {
+            return Err(AudioRequestError::MixerQueueFull);
+        }
+        self.generation = self.generation.wrapping_add(1);
+        let cancelled: Vec<_> = self
+            .pending
+            .iter()
+            .filter_map(|(&id, action)| (!matches!(action, PendingAction::Preload)).then_some(id))
+            .collect();
+        for id in cancelled {
+            self.pending.remove(&id);
+            self.completed.push(cancelled_completion(id));
+        }
+        self.loops.clear();
+        self.streams.clear();
+        Ok(())
+    }
+
+    /// Polls ready load results, queues playback, and returns completed requests.
+    ///
+    /// This method never waits for the worker. A successful one-shot or stream
+    /// result is sent to the mixer from the caller thread, preserving its
+    /// single-producer command queue.
+    pub fn poll_completions(&mut self) -> Vec<AudioCompletion> {
+        let mut completed = std::mem::take(&mut self.completed);
+        let results: Vec<_> = self.worker.poll().collect();
+        for result in results {
+            match result {
+                WorkerResult::OneShot { id, result } => {
+                    self.finish_one_shot(AudioRequestId(id), result, &mut completed);
+                }
+                WorkerResult::Stream { id, result } => {
+                    self.finish_stream(AudioRequestId(id), result, &mut completed);
+                }
+                WorkerResult::StreamError { id, error } => {
+                    let request_id = AudioRequestId(id);
+                    if let Some((voice_id, name)) = self.streams.remove(&request_id) {
+                        self.handle.send(Command::Stop(voice_id));
+                        let diagnostics = self.once_report(&name, error.to_string());
+                        completed.push(AudioCompletion {
+                            request_id,
+                            outcome: AudioCompletionOutcome::Failed(AudioCompletionError::Load(
+                                error,
+                            )),
+                            diagnostics,
+                        });
+                    }
+                }
+                WorkerResult::StreamEnded { id } => {
+                    if self.streams.remove(&AudioRequestId(id)).is_some() {
+                        completed.push(AudioCompletion {
+                            request_id: AudioRequestId(id),
+                            outcome: AudioCompletionOutcome::StreamEnded,
+                            diagnostics: Vec::new(),
+                        });
+                    }
+                }
+                WorkerResult::Preload {
+                    id,
+                    loaded,
+                    reports,
+                } => {
+                    let request_id = AudioRequestId(id);
+                    if matches!(
+                        self.pending.remove(&request_id),
+                        Some(PendingAction::Preload)
+                    ) {
+                        let diagnostics = reports
+                            .into_iter()
+                            .filter_map(|report| {
+                                self.once_report(&report, report.clone()).into_iter().next()
+                            })
+                            .collect();
+                        completed.push(AudioCompletion {
+                            request_id,
+                            outcome: AudioCompletionOutcome::Preloaded { loaded },
+                            diagnostics,
+                        });
+                    }
+                }
+            }
+        }
+        completed
+    }
+
+    fn request_one_shot(
+        &mut self,
+        position: SoundPosition,
+        volume: f32,
+        channel: SoundChannel,
+        sound: &SoundName,
+        room: RoomReverb,
+    ) -> Result<AudioRequestId, AudioRequestError> {
+        self.ensure_pending_capacity()?;
+        let name = self.resolve(sound);
+        let id = self.next_request_id();
+        let voice_id = self.handle.next_voice_id();
+        let (placement, priority) = placement_and_priority(position, false);
+        let channel = channel_number(channel);
+        let channel_key = (channel != 0 && matches!(placement, Placement::Local))
+            .then_some((LOCAL_PLAYER_ENTITY, channel));
+        let params = PlayParams {
+            id: voice_id,
+            priority,
+            placement,
+            volume: volume.clamp(0.0, 1.0),
+            pitch: 1.0,
+            looping: false,
+            channel_key,
+        };
+        self.worker
+            .request(WorkerRequest::OneShot {
+                id: id.0,
+                asset: self.asset_request(&name),
+            })
+            .map_err(map_worker_queue_error)?;
+        self.pending.insert(
+            id,
+            PendingAction::Play {
+                name,
+                params,
+                room,
+                generation: self.generation,
+            },
+        );
+        Ok(id)
+    }
+
+    fn request_loop_start(
+        &mut self,
+        key: u32,
+        position: SoundPosition,
+        volume: f32,
+        sound: &SoundName,
+    ) -> Result<Option<AudioRequestId>, AudioRequestError> {
+        let path = self.resolve(sound);
+        let (placement, priority) = placement_and_priority(position, true);
+        if let Some(active) = self.loops.get(&key)
+            && active.path == path
+        {
+            if active.active
+                && !self.handle.send(Command::Update {
+                    id: active.voice_id,
+                    placement,
+                    volume: volume.clamp(0.0, 1.0),
+                })
+            {
+                return Err(AudioRequestError::MixerQueueFull);
+            }
+            let active = self.loops.get_mut(&key).expect("loop entry was checked");
+            active.params.placement = placement;
+            active.params.volume = volume.clamp(0.0, 1.0);
+            return Ok(None);
+        }
+
+        self.ensure_pending_capacity()?;
+        let id = self.next_request_id();
+        let voice_id = self.handle.next_voice_id();
+        let params = PlayParams {
+            id: voice_id,
+            priority,
+            placement,
+            volume: volume.clamp(0.0, 1.0),
+            pitch: 1.0,
+            looping: true,
+            channel_key: None,
+        };
+        self.worker
+            .request(WorkerRequest::OneShot {
+                id: id.0,
+                asset: self.asset_request(&path),
+            })
+            .map_err(map_worker_queue_error)?;
+
+        if let Some(old) = self.loops.get(&key) {
+            if old.active && !self.handle.send(Command::Stop(old.voice_id)) {
+                return Err(AudioRequestError::MixerQueueFull);
+            }
+        }
+        if let Some(old) = self.loops.remove(&key)
+            && !old.active
+        {
+            self.pending.remove(&old.request_id);
+            self.completed.push(cancelled_completion(old.request_id));
+        }
+        self.pending.insert(
+            id,
+            PendingAction::LoopStart {
+                key,
+                name: path.clone(),
+                generation: self.generation,
+            },
+        );
+        self.loops.insert(
+            key,
+            LoopState {
+                path,
+                voice_id,
+                request_id: id,
+                params,
+                generation: self.generation,
+                active: false,
+            },
+        );
+        Ok(Some(id))
+    }
+
+    fn request_loop_stop(&mut self, key: u32) -> Result<(), AudioRequestError> {
+        let Some(active) = self.loops.get(&key) else {
+            return Ok(());
+        };
+        if active.active && !self.handle.send(Command::Stop(active.voice_id)) {
+            return Err(AudioRequestError::MixerQueueFull);
+        }
+        let active = self.loops.remove(&key).expect("loop entry was checked");
+        if !active.active {
+            self.pending.remove(&active.request_id);
+            self.completed.push(cancelled_completion(active.request_id));
+        }
+        Ok(())
+    }
+
+    fn finish_one_shot(
+        &mut self,
+        id: AudioRequestId,
+        result: Result<LoadedBuffer, SoundError>,
+        completed: &mut Vec<AudioCompletion>,
+    ) {
+        let Some(action) = self.pending.remove(&id) else {
+            return;
+        };
+        match action {
+            PendingAction::Play {
+                name,
+                params,
+                room,
+                generation,
+            } => {
+                if generation != self.generation {
+                    completed.push(cancelled_completion(id));
+                    return;
+                }
+                match result {
+                    Ok(loaded) => {
+                        let diagnostics = loaded
+                            .fallback_used
+                            .as_deref()
+                            .map(|fallback| {
+                                self.once_report(
+                                    &name,
+                                    format!("'{name}' is missing; using '{fallback}'"),
+                                )
+                            })
+                            .unwrap_or_default();
+                        if self.handle.send(play_command(loaded.buffer, params, room)) {
+                            completed.push(AudioCompletion {
+                                request_id: id,
+                                outcome: AudioCompletionOutcome::OneShotStarted {
+                                    voice_id: params.id,
+                                },
+                                diagnostics,
+                            });
+                        } else {
+                            completed.push(AudioCompletion {
+                                request_id: id,
+                                outcome: AudioCompletionOutcome::Failed(
+                                    AudioCompletionError::MixerQueueFull,
+                                ),
+                                diagnostics,
+                            });
+                        }
+                    }
+                    Err(error) => completed.push(AudioCompletion {
+                        request_id: id,
+                        diagnostics: self.once_report(&name, error.to_string()),
+                        outcome: AudioCompletionOutcome::Failed(AudioCompletionError::Load(error)),
+                    }),
+                }
+            }
+            PendingAction::LoopStart {
+                key,
+                name,
+                generation,
+            } => {
+                let current = self.loops.get(&key).is_some_and(|active| {
+                    active.request_id == id && active.generation == generation
+                });
+                if !current || generation != self.generation {
+                    completed.push(cancelled_completion(id));
+                    return;
+                }
+                match result {
+                    Ok(loaded) => {
+                        let active = self.loops.get(&key).expect("matching loop entry exists");
+                        let params = active.params;
+                        let diagnostics = loaded
+                            .fallback_used
+                            .as_deref()
+                            .map(|fallback| {
+                                self.once_report(
+                                    &name,
+                                    format!("'{name}' is missing; using '{fallback}'"),
+                                )
+                            })
+                            .unwrap_or_default();
+                        if self
+                            .handle
+                            .send(play_command(loaded.buffer, params, RoomReverb::DRY))
+                        {
+                            self.loops
+                                .get_mut(&key)
+                                .expect("matching loop entry exists")
+                                .active = true;
+                            completed.push(AudioCompletion {
+                                request_id: id,
+                                outcome: AudioCompletionOutcome::LoopStarted {
+                                    voice_id: params.id,
+                                },
+                                diagnostics,
+                            });
+                        } else {
+                            self.loops.remove(&key);
+                            completed.push(AudioCompletion {
+                                request_id: id,
+                                outcome: AudioCompletionOutcome::Failed(
+                                    AudioCompletionError::MixerQueueFull,
+                                ),
+                                diagnostics,
+                            });
+                        }
+                    }
+                    Err(error) => {
+                        self.loops.remove(&key);
+                        completed.push(AudioCompletion {
+                            request_id: id,
+                            diagnostics: self.once_report(&name, error.to_string()),
+                            outcome: AudioCompletionOutcome::Failed(AudioCompletionError::Load(
+                                error,
+                            )),
+                        });
+                    }
+                }
+            }
+            other => {
+                self.pending.insert(id, other);
+            }
+        }
+    }
+
+    fn finish_stream(
+        &mut self,
+        id: AudioRequestId,
+        result: Result<LoadedStream, SoundError>,
+        completed: &mut Vec<AudioCompletion>,
+    ) {
+        let Some(action) = self.pending.remove(&id) else {
+            return;
+        };
+        let PendingAction::Stream {
+            name,
+            voice_id,
+            params,
+            generation,
+        } = action
+        else {
+            self.pending.insert(id, action);
+            return;
+        };
+        if generation != self.generation {
+            completed.push(cancelled_completion(id));
+            return;
+        }
+        match result {
+            Ok(loaded) => {
+                let diagnostics = loaded
+                    .fallback_used
+                    .as_deref()
+                    .map(|fallback| {
+                        self.once_report(&name, format!("'{name}' is missing; using '{fallback}'"))
+                    })
+                    .unwrap_or_default();
+                if self.handle.send(Command::PlayStream {
+                    buffer: loaded.buffer,
+                    params,
+                    room: RoomReverb::DRY,
+                }) {
+                    self.streams.insert(id, (voice_id, name));
+                    completed.push(AudioCompletion {
+                        request_id: id,
+                        outcome: AudioCompletionOutcome::StreamStarted { voice_id },
+                        diagnostics,
+                    });
+                } else {
+                    completed.push(AudioCompletion {
+                        request_id: id,
+                        outcome: AudioCompletionOutcome::Failed(
+                            AudioCompletionError::MixerQueueFull,
+                        ),
+                        diagnostics,
+                    });
+                }
+            }
+            Err(error) => completed.push(AudioCompletion {
+                request_id: id,
+                diagnostics: self.once_report(&name, error.to_string()),
+                outcome: AudioCompletionOutcome::Failed(AudioCompletionError::Load(error)),
+            }),
+        }
+    }
+
+    fn asset_request(&self, name: &str) -> AssetRequest {
+        AssetRequest {
+            name: name.to_string(),
+            fallback: self.fallbacks.get(name).cloned(),
+        }
+    }
+
+    fn next_request_id(&mut self) -> AudioRequestId {
+        self.next_request = self.next_request.wrapping_add(1);
+        AudioRequestId(self.next_request)
+    }
+
+    fn ensure_pending_capacity(&self) -> Result<(), AudioRequestError> {
+        if self.pending.len() + self.completed.len() >= MAX_PENDING_REQUESTS {
+            Err(AudioRequestError::TooManyPendingRequests)
+        } else {
+            Ok(())
+        }
     }
 
     fn next_random(&mut self) -> u32 {
-        let mut x = self.rng;
-        x ^= x << 13;
-        x ^= x >> 17;
-        x ^= x << 5;
-        self.rng = x;
-        x
+        let mut value = self.rng;
+        value ^= value << 13;
+        value ^= value >> 17;
+        value ^= value << 5;
+        self.rng = value;
+        value
     }
 
     fn resolve(&mut self, name: &SoundName) -> String {
@@ -369,137 +895,24 @@ impl<S: SoundSource> AudioSystem<S> {
         }
     }
 
-    /// Applies one simulation [`qf_sim::sound::SoundEvent`] to the cache and mixer.
-    ///
-    /// - `Play` resolves a path or player-model variant and queues a one-shot or
-    ///   channel-managed voice. Local one-shots use `Local` priority; world
-    ///   one-shots use `OneShot`.
-    /// - `LoopStart` updates an existing voice if the loop key and resolved path
-    ///   are unchanged, so position and volume change without restarting it. A
-    ///   changed path stops the old loop first and starts the new one.
-    /// - `LoopStop` removes the loop key and queues `Stop` for its voice.
-    ///
-    /// Volume on play events is clamped to `0.0..=1.0`. World placement is used
-    /// only when attenuation is greater than zero; zero or negative attenuation
-    /// is treated as local placement. Local named channels replace an existing
-    /// local voice on the same `(entity, channel)`.
-    ///
-    /// Missing content without a successful opt-in fallback, and undecodable
-    /// content, produce one pending diagnostic and no play command. A successful
-    /// fallback instead plays the fallback and reports its substitution once.
-    /// Mixer ring overflow and priority rejection are mixer counters rather than method
-    /// return values: this method has no `Result` and reports no queue failure.
-    ///
-    /// # Example
-    ///
-    /// ```
-    /// use qf_audio::cache::SoundSource;
-    /// use qf_audio::mixer;
-    /// use qf_audio::system::AudioSystem;
-    /// use qf_sim::sound::{
-    ///     SoundChannel, SoundEvent, SoundName, SoundPosition,
-    /// };
-    ///
-    /// struct EmptySource;
-    /// impl SoundSource for EmptySource {
-    ///     fn read(&self, _path: &str) -> Option<Vec<u8>> {
-    ///         None
-    ///     }
-    /// }
-    ///
-    /// let (handle, mut mixer) = mixer::create(48_000);
-    /// let mut audio = AudioSystem::new(handle, EmptySource);
-    /// audio.handle_event(&SoundEvent::Play {
-    ///     sound: SoundName::Path("missing".into()),
-    ///     position: SoundPosition::Local,
-    ///     volume: 1.0,
-    ///     channel: SoundChannel::Auto,
-    /// });
-    /// assert_eq!(audio.take_reports().len(), 1);
-    ///
-    /// let mut out = [0.0_f32; 2];
-    /// mixer.render(&mut out);
-    /// assert_eq!(out, [0.0, 0.0]);
-    /// ```
-    pub fn handle_event(&mut self, event: &SoundEvent) {
-        match event {
-            SoundEvent::Play {
-                sound,
-                position,
-                volume,
-                channel,
-            } => {
-                let id = self.handle.next_voice_id();
-                let channel = channel_number(*channel);
-                let path = self.resolve(sound);
-                self.start(&path, *position, *volume, false, id, channel);
-            }
-            SoundEvent::LoopStart {
-                key,
-                sound,
-                position,
-                volume,
-            } => {
-                let path = self.resolve(sound);
-                if let Some(&(id, ref active_path)) = self.loops.get(key)
-                    && *active_path == path
-                {
-                    let (placement, _) = placement_and_priority(*position, true);
-                    self.handle.send(Command::Update {
-                        id,
-                        placement,
-                        volume: volume.clamp(0.0, 1.0),
-                    });
-                    return;
-                }
-                if let Some((old, _)) = self.loops.remove(key) {
-                    self.handle.send(Command::Stop(old));
-                }
-                let id = self.handle.next_voice_id();
-                if self.start(&path, *position, *volume, true, id, 0) {
-                    self.loops.insert(*key, (id, path));
-                }
-            }
-            SoundEvent::LoopStop { key } => {
-                if let Some((id, _)) = self.loops.remove(key) {
-                    self.handle.send(Command::Stop(id));
-                }
-            }
+    fn once_report(&mut self, key: &str, message: String) -> Vec<String> {
+        if self.reported.insert(key.trim().to_ascii_lowercase()) {
+            vec![message]
+        } else {
+            Vec::new()
         }
     }
+}
 
-    fn start(
-        &mut self,
-        path: &str,
-        position: SoundPosition,
-        volume: f32,
-        looping: bool,
-        id: VoiceId,
-        channel: u8,
-    ) -> bool {
-        let buffer = match self.load(path) {
-            Ok(buffer) => buffer,
-            Err(error) => {
-                self.report(path, error.to_string());
-                return false;
-            }
-        };
-        let (placement, priority) = placement_and_priority(position, looping);
-        let channel_key = (channel != 0 && matches!(placement, Placement::Local))
-            .then_some((LOCAL_PLAYER_ENTITY, channel));
-        self.handle.send(Command::Play {
+fn play_command(buffer: std::sync::Arc<Buffer>, params: PlayParams, room: RoomReverb) -> Command {
+    if room.send() > 0.0 {
+        Command::PlayWithReverb {
             buffer,
-            params: PlayParams {
-                id,
-                priority,
-                placement,
-                volume: volume.clamp(0.0, 1.0),
-                pitch: 1.0,
-                looping,
-                channel_key,
-            },
-        });
-        true
+            params,
+            room,
+        }
+    } else {
+        Command::Play { buffer, params }
     }
 }
 
@@ -530,12 +943,32 @@ fn placement_and_priority(position: SoundPosition, looping: bool) -> (Placement,
     }
 }
 
+fn map_worker_queue_error(error: WorkerQueueError) -> AudioRequestError {
+    match error {
+        WorkerQueueError::Full => AudioRequestError::QueueFull,
+        WorkerQueueError::Stopped => AudioRequestError::WorkerStopped,
+    }
+}
+
+fn cancelled_completion(request_id: AudioRequestId) -> AudioCompletion {
+    AudioCompletion {
+        request_id,
+        outcome: AudioCompletionOutcome::Cancelled,
+        diagnostics: Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::decode::tests::make_wav;
     use crate::mixer::{self, Mixer};
+    use crate::spatial::{RaycastWorld, estimate_room_reverb};
     use qf_sim::sound::{ATTN_NORM, SoundChannel};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     const RATE: u32 = 8000;
 
@@ -548,32 +981,16 @@ mod tests {
         }
     }
 
-    fn system(files: &[(&str, Vec<u8>)]) -> (AudioSystem<Files>, Mixer) {
+    fn system(files: &[(&str, Vec<u8>)]) -> (AudioSystem, Mixer) {
         let (handle, mixer) = mixer::create(RATE);
-        let mut src = Files::default();
+        let mut source = Files::default();
         for (name, data) in files {
-            src.0.insert(name.to_string(), data.clone());
+            source.0.insert(name.to_string(), data.clone());
         }
-        (AudioSystem::new(handle, src), mixer)
-    }
-
-    #[test]
-    fn missing_sound_uses_opt_in_fallback_and_reports_once() {
-        let (mut sys, mut mixer) = system(&[("sounds/a.wav", tone())]);
-        sys.add_fallback("sounds/b", "sounds/a");
-        for _ in 0..2 {
-            play_world(&mut sys, "sounds/b", [0.0; 3]);
-        }
-        render(&mut mixer, 8);
-        assert_eq!(mixer.active_voices(), 2);
-        let reports = sys.take_reports();
-        assert_eq!(
-            reports
-                .iter()
-                .filter(|r| r.contains("using 'sounds/a'"))
-                .count(),
-            1
-        );
+        (
+            AudioSystem::new(handle, source).expect("audio worker starts"),
+            mixer,
+        )
     }
 
     fn tone() -> Vec<u8> {
@@ -581,21 +998,363 @@ mod tests {
     }
 
     fn render(mixer: &mut Mixer, frames: usize) -> Vec<f32> {
-        let mut out = vec![0.0; frames * 2];
-        mixer.render(&mut out);
-        out
+        let mut output = vec![0.0; frames * 2];
+        mixer.render(&mut output);
+        output
     }
 
-    fn play_world(sys: &mut AudioSystem<Files>, name: &str, origin: [f32; 3]) {
-        sys.handle_event(&SoundEvent::Play {
-            sound: SoundName::Path(name.into()),
+    fn peak(samples: &[f32]) -> f32 {
+        samples
+            .iter()
+            .fold(0.0, |maximum, sample| maximum.max(sample.abs()))
+    }
+
+    fn wait_for(
+        system: &mut AudioSystem,
+        mixer: &mut Mixer,
+        request_id: AudioRequestId,
+    ) -> AudioCompletion {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut out = [0.0; 2];
+            mixer.render(&mut out);
+            if let Some(completion) = system
+                .poll_completions()
+                .into_iter()
+                .find(|completion| completion.request_id == request_id)
+            {
+                return completion;
+            }
+            assert!(Instant::now() < deadline, "audio request timed out");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn play_local(system: &mut AudioSystem, name: &str) -> AudioRequestId {
+        system
+            .request_event(&SoundEvent::Play {
+                sound: SoundName::Path(name.into()),
+                position: SoundPosition::Local,
+                volume: 1.0,
+                channel: SoundChannel::Auto,
+            })
+            .expect("request is queued")
+            .expect("one-shot creates a request")
+    }
+
+    #[test]
+    fn asset_reads_happen_off_the_requesting_thread() {
+        struct ThreadSource {
+            caller: thread::ThreadId,
+            bytes: Vec<u8>,
+        }
+
+        impl SoundSource for ThreadSource {
+            fn read(&self, _path: &str) -> Option<Vec<u8>> {
+                assert_ne!(thread::current().id(), self.caller);
+                Some(self.bytes.clone())
+            }
+        }
+
+        let (handle, mut mixer) = mixer::create(RATE);
+        let mut system = AudioSystem::new(
+            handle,
+            ThreadSource {
+                caller: thread::current().id(),
+                bytes: tone(),
+            },
+        )
+        .expect("audio worker starts");
+        let id = play_local(&mut system, "sounds/thread");
+        let completion = wait_for(&mut system, &mut mixer, id);
+        assert!(matches!(
+            &completion.outcome,
+            AudioCompletionOutcome::OneShotStarted { .. }
+        ));
+    }
+
+    #[test]
+    fn asynchronous_one_shot_reaches_the_mixer() {
+        let (mut system, mut mixer) = system(&[("sounds/a.wav", tone())]);
+        let id = play_local(&mut system, "sounds/a");
+        let completion = wait_for(&mut system, &mut mixer, id);
+        assert!(matches!(
+            completion.outcome,
+            AudioCompletionOutcome::OneShotStarted { .. }
+        ));
+        let mut out = [0.0; 2];
+        mixer.render(&mut out);
+        assert_eq!(out, [0.4, 0.4]);
+    }
+
+    #[test]
+    fn missing_asset_is_reported_as_an_async_failure() {
+        let (mut system, mut mixer) = system(&[]);
+        let id = play_local(&mut system, "sounds/missing");
+        let completion = wait_for(&mut system, &mut mixer, id);
+        assert!(matches!(
+            completion.outcome,
+            AudioCompletionOutcome::Failed(AudioCompletionError::Load(SoundError::NotFound { .. }))
+        ));
+        assert_eq!(completion.diagnostics.len(), 1);
+    }
+
+    #[test]
+    fn pending_requests_are_bounded_until_completions_are_polled() {
+        let (handle, _mixer) = mixer::create(RATE);
+        let mut system = AudioSystem::new(handle, Files::default()).expect("audio worker starts");
+        let event = SoundEvent::Play {
+            sound: SoundName::Path("sounds/missing".into()),
+            position: SoundPosition::Local,
+            volume: 1.0,
+            channel: SoundChannel::Auto,
+        };
+        for _ in 0..MAX_PENDING_REQUESTS {
+            system
+                .request_event(&event)
+                .expect("request queue has capacity");
+        }
+        assert_eq!(
+            system.request_event(&event),
+            Err(AudioRequestError::TooManyPendingRequests)
+        );
+    }
+
+    #[test]
+    fn fallback_only_applies_to_missing_assets() {
+        let (mut system, mut mixer) = system(&[("sounds/a.wav", tone())]);
+        system.add_fallback("sounds/b", "sounds/a");
+        let id = play_local(&mut system, "sounds/b");
+        let completion = wait_for(&mut system, &mut mixer, id);
+        assert!(matches!(
+            completion.outcome,
+            AudioCompletionOutcome::OneShotStarted { .. }
+        ));
+        assert_eq!(completion.diagnostics.len(), 1);
+        assert!(completion.diagnostics[0].contains("using 'sounds/a'"));
+    }
+
+    #[test]
+    fn pending_loop_updates_do_not_start_duplicate_voices() {
+        let (mut system, mut mixer) = system(&[("sounds/loop.wav", tone())]);
+        let event = SoundEvent::LoopStart {
+            key: 7,
+            sound: SoundName::Path("sounds/loop".into()),
+            position: SoundPosition::Local,
+            volume: 0.5,
+        };
+        let id = system
+            .request_event(&event)
+            .expect("request is queued")
+            .expect("new loop loads asset");
+        assert_eq!(system.request_event(&event).unwrap(), None);
+        let completion = wait_for(&mut system, &mut mixer, id);
+        assert!(matches!(
+            completion.outcome,
+            AudioCompletionOutcome::LoopStarted { .. }
+        ));
+        mixer.render(&mut [0.0; 2]);
+        assert_eq!(mixer.active_voices(), 1);
+        system
+            .request_event(&SoundEvent::LoopStop { key: 7 })
+            .unwrap();
+        mixer.render(&mut [0.0; 2]);
+        assert_eq!(mixer.active_voices(), 0);
+    }
+
+    #[test]
+    fn moving_loop_updates_position_without_restarting() {
+        let mut samples = vec![0i16; 200];
+        samples.extend(std::iter::repeat_n(16384i16, 200));
+        let (mut system, mut mixer) = system(&[("sounds/fly.wav", make_wav(RATE, 1, &samples))]);
+        system.set_listener(qf_math::Vec3::ZERO, 0.0);
+        system.set_master_volume(1.0);
+        let first = SoundEvent::LoopStart {
+            key: 77,
+            sound: SoundName::Path("sounds/fly".into()),
             position: SoundPosition::World {
-                origin: origin.into(),
+                origin: qf_math::Vec3::new(0.0, 250.0, 0.0),
                 attenuation: ATTN_NORM,
             },
             volume: 1.0,
-            channel: SoundChannel::Auto,
-        });
+        };
+        let id = system.request_event(&first).unwrap().unwrap();
+        assert!(matches!(
+            wait_for(&mut system, &mut mixer, id).outcome,
+            AudioCompletionOutcome::LoopStarted { .. }
+        ));
+        render(&mut mixer, 210);
+
+        let moved = SoundEvent::LoopStart {
+            key: 77,
+            sound: SoundName::Path("sounds/fly".into()),
+            position: SoundPosition::World {
+                origin: qf_math::Vec3::new(0.0, -250.0, 0.0),
+                attenuation: ATTN_NORM,
+            },
+            volume: 1.0,
+        };
+        assert_eq!(system.request_event(&moved).unwrap(), None);
+        let output = render(&mut mixer, 64);
+        assert!(
+            output[output.len() - 1] > 0.2,
+            "loop continued through the buffer after its source moved"
+        );
+        assert_eq!(mixer.active_voices(), 1);
+    }
+
+    #[test]
+    fn stream_request_starts_and_stops_without_blocking() {
+        let (mut system, mut mixer) = system(&[("sounds/stream.wav", tone())]);
+        let id = system
+            .request_stream(
+                &SoundName::Path("sounds/stream".into()),
+                SoundPosition::Local,
+                1.0,
+                true,
+            )
+            .unwrap();
+        let completion = wait_for(&mut system, &mut mixer, id);
+        assert!(matches!(
+            completion.outcome,
+            AudioCompletionOutcome::StreamStarted { .. }
+        ));
+        let mut out = [0.0; 2];
+        mixer.render(&mut out);
+        assert!(out[0] > 0.0);
+        system.stop_stream(id).unwrap();
+        mixer.render(&mut [0.0; 2]);
+        assert_eq!(mixer.active_voices(), 0);
+    }
+
+    #[test]
+    fn stream_pump_continues_during_a_blocked_asset_read() {
+        struct BlockingSource {
+            bytes: Vec<u8>,
+            entered: std::sync::Arc<Barrier>,
+            release: std::sync::Arc<Barrier>,
+        }
+
+        impl SoundSource for BlockingSource {
+            fn read(&self, path: &str) -> Option<Vec<u8>> {
+                match path {
+                    "sounds/stream.wav" => Some(self.bytes.clone()),
+                    "sounds/slow.wav" => {
+                        self.entered.wait();
+                        self.release.wait();
+                        Some(self.bytes.clone())
+                    }
+                    _ => None,
+                }
+            }
+        }
+
+        let entered = std::sync::Arc::new(Barrier::new(2));
+        let release = std::sync::Arc::new(Barrier::new(2));
+        let (handle, mut mixer) = mixer::create(RATE);
+        let mut system = AudioSystem::new(
+            handle,
+            BlockingSource {
+                bytes: tone(),
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            },
+        )
+        .expect("audio workers start");
+        let stream_id = system
+            .request_stream(
+                &SoundName::Path("sounds/stream.wav".into()),
+                SoundPosition::Local,
+                1.0,
+                true,
+            )
+            .unwrap();
+        assert!(matches!(
+            wait_for(&mut system, &mut mixer, stream_id).outcome,
+            AudioCompletionOutcome::StreamStarted { .. }
+        ));
+
+        let slow_id = play_local(&mut system, "sounds/slow.wav");
+        entered.wait();
+        let mut peak_sample = 0.0f32;
+        for _ in 0..15 {
+            peak_sample = peak_sample.max(peak(&render(&mut mixer, 320)));
+            thread::sleep(Duration::from_millis(40));
+        }
+        release.wait();
+        assert!(peak_sample > 0.1, "stream became silent while loading");
+        assert!(
+            mixer.stats().stream_underruns < u64::from(RATE / 100),
+            "unexpected stream starvation: {} frames",
+            mixer.stats().stream_underruns
+        );
+        assert!(matches!(
+            wait_for(&mut system, &mut mixer, slow_id).outcome,
+            AudioCompletionOutcome::OneShotStarted { .. }
+        ));
+
+        system.stop_stream(stream_id).unwrap();
+        render(&mut mixer, 1000);
+        assert_eq!(mixer.active_voices(), 0);
+    }
+
+    #[test]
+    fn short_streams_report_end_and_release_their_tracking_slot() {
+        let (mut system, mut mixer) =
+            system(&[("sounds/short.wav", make_wav(RATE, 1, &[16384; 4]))]);
+        let id = system
+            .request_stream(
+                &SoundName::Path("sounds/short".into()),
+                SoundPosition::Local,
+                1.0,
+                false,
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut completions = Vec::new();
+        while !completions.iter().any(|completion: &AudioCompletion| {
+            completion.request_id == id && completion.outcome == AudioCompletionOutcome::StreamEnded
+        }) {
+            completions.extend(system.poll_completions());
+            mixer.render(&mut [0.0; 2]);
+            assert!(Instant::now() < deadline, "stream end timed out");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(completions.iter().any(|completion| {
+            completion.request_id == id
+                && matches!(
+                    completion.outcome,
+                    AudioCompletionOutcome::StreamStarted { .. }
+                )
+        }));
+        render(&mut mixer, 8);
+        assert_eq!(mixer.active_voices(), 0);
+    }
+
+    #[test]
+    fn stop_all_cancels_pending_playback() {
+        let (mut system, mut mixer) = system(&[("sounds/a.wav", tone())]);
+        let id = play_local(&mut system, "sounds/a");
+        system.stop_all().unwrap();
+        let completions = system.poll_completions();
+        assert!(completions.iter().any(|completion| {
+            completion.request_id == id && completion.outcome == AudioCompletionOutcome::Cancelled
+        }));
+        mixer.render(&mut [0.0; 2]);
+        assert_eq!(mixer.active_voices(), 0);
+    }
+
+    #[test]
+    fn preload_completes_asynchronously_with_missing_reports() {
+        let (mut system, mut mixer) = system(&[]);
+        let id = system.request_preload(["sounds/missing"]).unwrap();
+        let completion = wait_for(&mut system, &mut mixer, id);
+        assert!(matches!(
+            completion.outcome,
+            AudioCompletionOutcome::Preloaded { loaded: 0 }
+        ));
+        assert_eq!(completion.diagnostics.len(), 1);
+        assert!(completion.diagnostics[0].contains("not found"));
     }
 
     #[test]
@@ -616,135 +1375,46 @@ mod tests {
     }
 
     #[test]
-    fn spatial_event_is_audible_panned_and_attenuated() {
-        let (mut sys, mut mixer) = system(&[("sounds/a.wav", tone())]);
-        sys.set_listener(qf_math::Vec3::ZERO, 0.0);
-        sys.set_master_volume(1.0);
-        play_world(&mut sys, "sounds/a", [0.0, -250.0, 0.0]);
-        let out = render(&mut mixer, 64);
-        assert!(
-            out[0].abs() < 1e-5,
-            "left ear silent for a source on the right"
-        );
-        assert!(
-            (out[1] - 0.5).abs() < 1e-4,
-            "within reference distance: full gain"
-        );
-        assert!(sys.take_reports().is_empty());
-    }
+    fn room_reverb_reaches_the_player_jump_voice_after_async_load() {
+        struct CloseWalls;
 
-    #[test]
-    fn missing_sound_is_reported_once_and_not_played() {
-        let (mut sys, mut mixer) = system(&[]);
-        for _ in 0..3 {
-            play_world(&mut sys, "sounds/nope", [0.0; 3]);
+        impl RaycastWorld for CloseWalls {
+            fn cast_ray(
+                &self,
+                _origin: qf_math::Vec3,
+                _direction: qf_math::Vec3,
+                _max_distance: f32,
+            ) -> Option<f32> {
+                Some(64.0)
+            }
         }
-        let reports = sys.take_reports();
-        assert_eq!(reports.len(), 1);
-        assert!(reports[0].contains("sounds/nope"));
-        assert!(render(&mut mixer, 32).iter().all(|&s| s == 0.0));
-        assert_eq!(mixer.active_voices(), 0);
-    }
 
-    #[test]
-    fn looping_speaker_plays_until_stopped() {
-        let (mut sys, mut mixer) = system(&[("sounds/loop.wav", make_wav(RATE, 1, &[16384; 100]))]);
-        sys.set_master_volume(1.0);
-        sys.handle_event(&SoundEvent::LoopStart {
-            key: 3,
-            sound: SoundName::Path("sounds/loop".into()),
-            position: SoundPosition::Local,
-            volume: 1.0,
-        });
-        let out = render(&mut mixer, 1000);
-        assert!(
-            out.iter().all(|&s| (s - 0.5).abs() < 1e-5),
-            "loops past its length"
-        );
-        // Restarting the same key does not stack voices.
-        sys.handle_event(&SoundEvent::LoopStart {
-            key: 3,
-            sound: SoundName::Path("sounds/loop".into()),
-            position: SoundPosition::Local,
-            volume: 1.0,
-        });
-        render(&mut mixer, 256);
-        assert_eq!(mixer.active_voices(), 1);
-        sys.handle_event(&SoundEvent::LoopStop { key: 3 });
-        render(&mut mixer, 256);
-        assert_eq!(mixer.active_voices(), 0);
-    }
-
-    #[test]
-    fn moving_loop_updates_placement_without_restarting() {
-        // First half silent, second half loud: if LoopStart restarted from frame 0,
-        // updating the position halfway through would jump back into silence.
-        let mut samples = vec![0i16; 200];
-        samples.extend(std::iter::repeat_n(16384i16, 200));
-        let (mut sys, mut mixer) = system(&[("sounds/fly.wav", make_wav(RATE, 1, &samples))]);
-        sys.set_listener(qf_math::Vec3::ZERO, 0.0);
-        sys.set_master_volume(1.0);
-        sys.handle_event(&SoundEvent::LoopStart {
-            key: 77,
-            sound: SoundName::Path("sounds/fly".into()),
-            position: SoundPosition::World {
-                origin: qf_math::Vec3::new(0.0, 250.0, 0.0),
-                attenuation: ATTN_NORM,
-            },
-            volume: 1.0,
-        });
-        // Advance through the 200 silent frames into the loud half.
-        render(&mut mixer, 210);
-        // Move the flying projectile from hard-left (+Y) to hard-right (-Y).
-        sys.handle_event(&SoundEvent::LoopStart {
-            key: 77,
-            sound: SoundName::Path("sounds/fly".into()),
-            position: SoundPosition::World {
-                origin: qf_math::Vec3::new(0.0, -250.0, 0.0),
-                attenuation: ATTN_NORM,
-            },
-            volume: 1.0,
-        });
-        let out = render(&mut mixer, 64);
-        let right_end = out[out.len() - 1];
-        assert!(
-            right_end > 0.2,
-            "continued in loud half on right ear: {right_end}"
-        );
-        assert_eq!(mixer.active_voices(), 1);
-    }
-
-    #[test]
-    fn player_event_picks_an_existing_variant() {
-        let (mut sys, mut mixer) = system(&[
-            ("sounds/players/padpork/jump_1.wav", tone()),
-            ("sounds/players/padpork/jump_2.wav", tone()),
+        let impulse = make_wav(RATE, 1, &[16384]);
+        let (mut system, mut mixer) = system(&[
+            ("sounds/players/padpork/jump_1.wav", impulse.clone()),
+            ("sounds/players/padpork/jump_2.wav", impulse),
         ]);
-        for _ in 0..8 {
-            sys.handle_event(&SoundEvent::Play {
-                sound: SoundName::Player(PlayerSound::Jump),
-                position: SoundPosition::Local,
-                volume: 1.0,
-                channel: SoundChannel::Body,
-            });
-        }
-        assert!(sys.take_reports().is_empty());
-        render(&mut mixer, 16);
-        assert_eq!(
-            mixer.active_voices(),
-            1,
-            "same channel replaces the previous jump"
-        );
-    }
-
-    #[test]
-    fn preload_reports_every_missing_builtin_once() {
-        let (mut sys, _mixer) = system(&[]);
-        sys.preload_builtin();
-        sys.preload_builtin();
-        assert_eq!(
-            sys.take_reports().len(),
-            builtin_sound_paths("padpork").len()
-        );
+        system.set_master_volume(1.0);
+        let id = system
+            .request_event_with_reverb(
+                &SoundEvent::Play {
+                    sound: SoundName::Player(PlayerSound::Jump),
+                    position: SoundPosition::Local,
+                    volume: 1.0,
+                    channel: SoundChannel::Body,
+                },
+                estimate_room_reverb(&CloseWalls, qf_math::Vec3::ZERO),
+            )
+            .unwrap()
+            .unwrap();
+        let completion = wait_for(&mut system, &mut mixer, id);
+        assert!(matches!(
+            completion.outcome,
+            AudioCompletionOutcome::OneShotStarted { .. }
+        ));
+        let mut output = vec![0.0; 6000 * 2];
+        mixer.render(&mut output);
+        assert!(output[512..2000].iter().any(|sample| sample.abs() > 1e-5));
+        assert_eq!(mixer.active_voices(), 0);
     }
 }

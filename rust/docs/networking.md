@@ -1,4 +1,4 @@
-# Networking and QFNP v6
+# Networking and QFNP v7
 
 ## Implemented topology
 
@@ -20,7 +20,7 @@ Each successful match step commits one immutable publication, shared with transp
 
 The transport keeps the current publication handle, acknowledgments and any reliable-transfer or pinned-baseline handles rather than a second owned frame history. Bot observations are retained separately only for the latest successful publication. `ServerMatch::step` returns the committed handle; `tick` and `frame` remain compatibility APIs, with `frame` materializing owned roster views and preserving replication-delta behavior.
 
-## QFNP v6 wire envelope
+## QFNP v7 wire envelope
 
 The protocol constants in `qf-protocol/src/types.rs` are authoritative:
 
@@ -38,7 +38,7 @@ The protocol constants in `qf-protocol/src/types.rs` are authoritative:
 
 ## Compatibility boundary
 
-QFNP v6 is not compatible with v2/v3/v4/v5 session payloads. Datagram headers outside version 6 are rejected before body decoding. The server retains a bounded, non-amplifying Hello rejection path for the stable v2/v3/v4 Hello envelope, so structurally valid older clients receive a version-mismatch `ConnectRejected` datagram without the server decoding legacy session bodies.
+QFNP v7 adds per-weapon refire timers to inventory snapshots and is not compatible with v2/v3/v4/v5/v6 session payloads. Datagram headers outside version 7 are rejected before body decoding. The server retains a bounded, non-amplifying Hello rejection path for the stable v2/v3/v4 Hello envelope, so structurally valid older clients receive a version-mismatch `ConnectRejected` datagram without the server decoding legacy session bodies.
 
 Encoded snapshots fitting the ordinary four-fragment path retain packet-ACK baseline tracking. Larger full snapshots and deltas use ordered reliable parts, with at most eight reliable messages pending before more parts are admitted. The receiver validates and assembles one bounded transfer, applies the complete snapshot, then acknowledges its transfer ID, spawn generation and tick. The server pins that recipient's baseline until a newer base is acknowledged, allowing catch-up beyond the normal 256-tick history window. A delta that cannot fit the 65,536-byte body limit falls back to a full snapshot; if the full snapshot also exceeds the limit, the server reports `SnapshotTooLarge` and disconnects only that peer.
 

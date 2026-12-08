@@ -49,6 +49,8 @@ pub enum AudioError {
     /// Building or starting the output stream failed; the payload is cpal's
     /// stream error text.
     Stream(String),
+    /// The control-side audio system or loading worker could not be initialized.
+    System(String),
 }
 
 impl fmt::Display for AudioError {
@@ -58,6 +60,7 @@ impl fmt::Display for AudioError {
             Self::Config(e) => write!(f, "could not query output configuration: {e}"),
             Self::UnsupportedFormat(s) => write!(f, "unsupported sample format: {s}"),
             Self::Stream(e) => write!(f, "could not build/start output stream: {e}"),
+            Self::System(e) => write!(f, "could not initialize audio system: {e}"),
         }
     }
 }

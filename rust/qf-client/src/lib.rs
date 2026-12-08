@@ -65,7 +65,7 @@
 //! };
 //! assert_eq!(options.input, Some(std::path::PathBuf::from("map.bsp")));
 //! assert_eq!(options.sensitivity, 2.5);
-//! assert_eq!(options.fov, 90.0);
+//! assert_eq!(options.fov, 90);
 //! ```
 
 /// Windowed application state and Winit event-loop integration.

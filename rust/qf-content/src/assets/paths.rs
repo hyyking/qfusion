@@ -191,6 +191,14 @@ pub mod sounds {
     pub const LAUNCHPAD: &str = "sounds/world/launchpad";
     /// Failed wall-jump sound stem.
     pub const WALLJUMP_FAILED: &str = "sounds/world/ft_walljump_failed";
+    /// Water-entry sound stem.
+    pub const WATER_IN: &str = "sounds/world/water_in";
+    /// Water-exit sound stem.
+    pub const WATER_OUT: &str = "sounds/world/water_out";
+    /// Lava-entry sound stem.
+    pub const LAVA_IN: &str = "sounds/world/lava_in";
+    /// Lava-exit sound stem.
+    pub const LAVA_OUT: &str = "sounds/world/lava_out";
     /// Door-start movement sound stem.
     pub const DOOR_START: &str = "sounds/movers/door_start";
     /// Door-stop movement sound stem.
@@ -307,12 +315,16 @@ pub mod sounds {
     /// Menu confirmation sound stem.
     pub const MENU_OK: &str = "sounds/menu/ok";
     /// Built-in required stock sound stems, excluding separately expanded variants.
-    pub const BUILTIN: [&str; 44] = [
+    pub const BUILTIN: [&str; 48] = [
         TELEPORT_IN,
         TELEPORT_OUT,
         JUMPPAD,
         LAUNCHPAD,
         WALLJUMP_FAILED,
+        WATER_IN,
+        WATER_OUT,
+        LAVA_IN,
+        LAVA_OUT,
         DOOR_START,
         DOOR_STOP,
         PLAT_MOVE,

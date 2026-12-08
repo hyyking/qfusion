@@ -29,7 +29,7 @@
 //! transport, peer binding, and scheduling; protocol validation does not provide
 //! cryptographic authentication.
 
-//! ## QFNP v6 snapshot body and CMP1 encoding
+//! ## QFNP v7 snapshot body and CMP1 encoding
 //!
 //! Snapshot-body integers and `f32` bit patterns are big-endian. A `bool` is
 //! one byte (`0` or `1`); strings are a big-endian `u16` UTF-8 byte length
@@ -115,11 +115,11 @@
 //! `InventoryWire` accepts `0` = `Absent`, `1` = `Unchanged` (only with a
 //! baseline), and `2` = `Present` followed by an inventory. The inventory field
 //! order is ten ammo `u32`s in weapon-ID order, three powerup-seconds `u32`s
-//! (`Quad`, `Warshell`, `Regen`), ten ownership booleans in that same weapon
-//! order, optional `selected` weapon, optional `pending` weapon, `WeaponState`
-//! tag, remaining-state time (`u32`), and `infinite_ammo` (`bool`). Each weapon
-//! option accepts tag `0` = none or `1` followed by a weapon tag. Weapon tags
-//! `0`–`9` are respectively `Gunblade`, `Machinegun`, `Riotgun`,
+//! (`Quad`, `Warshell`, `Regen`), ten ownership booleans and ten remaining
+//! refire timers (`u32`s) in that same weapon order, optional `selected` weapon,
+//! optional `pending` weapon, `WeaponState` tag, remaining-state time (`u32`),
+//! and `infinite_ammo` (`bool`). Each weapon option accepts tag `0` = none or
+//! `1` followed by a weapon tag. Weapon tags `0`–`9` are respectively `Gunblade`, `Machinegun`, `Riotgun`,
 //! `GrenadeLauncher`, `RocketLauncher`, `Plasmagun`, `Lasergun`, `Electrobolt`,
 //! `Shockwave`, and `Instagun`.
 //!
@@ -157,8 +157,8 @@
 //! transfer ID, generation, and tick only after applying the complete snapshot.
 //! The server retains that baseline until a newer one is acknowledged.
 //!
-//! These rules are the QFNP v6 snapshot contract. v2 through v5 are rejected
-//! before v6 session decoding. The server recognizes structurally valid legacy
+//! These rules are the QFNP v7 snapshot contract. v2 through v6 are rejected
+//! before v7 session decoding. The server recognizes structurally valid legacy
 //! Hellos through the stable handshake envelope and sends bounded,
 //! non-amplifying VersionMismatch responses.
 //!

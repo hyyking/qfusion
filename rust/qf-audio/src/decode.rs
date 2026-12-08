@@ -1,9 +1,10 @@
-//! Container detection and decoding for WAV and Ogg Vorbis sound data.
+//! Whole-buffer and incremental decoding for WAV and Ogg Vorbis sound data.
 //!
 //! [`crate::decode::decode`] examines the leading magic bytes and dispatches to [`crate::decode::decode_wav`] or
 //! [`crate::decode::decode_ogg`]. Both decoders produce interleaved mono or stereo `f32` samples
-//! with the source sample rate attached. Decoded values are normalized where the
-//! source format is integer-based: 8-bit WAV is unsigned and centered about 128,
+//! with the source sample rate attached. [`StreamingDecoder`] exposes the same
+//! formats as bounded chunks for background stream playback. Decoded values are
+//! normalized where the source format is integer-based: 8-bit WAV is unsigned and centered about 128,
 //! 16-, 24-, and 32-bit PCM are signed and scaled to approximately `[-1, 1]`, and
 //! Ogg Vorbis samples are converted from i16 amplitude.
 //!
@@ -13,6 +14,8 @@
 
 use std::fmt;
 use std::io::Cursor;
+use std::io::{Read, Seek};
+use std::sync::Arc;
 
 /// Owned decoded PCM representation.
 ///
@@ -114,6 +117,76 @@ pub fn decode(data: &[u8]) -> Result<Pcm, DecodeError> {
     }
 }
 
+/// Source format metadata for an incremental decoder.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StreamFormat {
+    /// Source playback rate in samples per second.
+    pub sample_rate: u32,
+    /// Interleaved source channel count (one or two).
+    pub channels: u16,
+}
+
+/// Incrementally decodes a WAV or Ogg Vorbis asset.
+///
+/// The encoded bytes are owned for the decoder's lifetime. Each call to
+/// [`Self::read_chunk`] returns at most the requested number of complete source
+/// frames as interleaved `f32` samples. `None` means end of stream.
+pub struct StreamingDecoder {
+    data: Arc<[u8]>,
+    decoder: StreamingCodec,
+}
+
+enum StreamingCodec {
+    Wav(WavChunkDecoder<Arc<[u8]>>),
+    Ogg(OggChunkDecoder<Cursor<Arc<[u8]>>>),
+}
+
+impl StreamingDecoder {
+    /// Creates an incremental decoder from a complete encoded asset.
+    pub fn new(data: Vec<u8>) -> Result<Self, DecodeError> {
+        let data: Arc<[u8]> = data.into();
+        let decoder = Self::codec(Arc::clone(&data))?;
+        Ok(Self { data, decoder })
+    }
+
+    fn codec(data: Arc<[u8]>) -> Result<StreamingCodec, DecodeError> {
+        if data.starts_with(b"RIFF") {
+            Ok(StreamingCodec::Wav(WavChunkDecoder::new(data)?))
+        } else if data.starts_with(b"OggS") {
+            Ok(StreamingCodec::Ogg(OggChunkDecoder::new(Cursor::new(
+                data,
+            ))?))
+        } else {
+            Err(DecodeError::UnknownFormat)
+        }
+    }
+
+    /// Returns source sample rate and channel count.
+    pub fn format(&self) -> StreamFormat {
+        match &self.decoder {
+            StreamingCodec::Wav(decoder) => decoder.format(),
+            StreamingCodec::Ogg(decoder) => decoder.format(),
+        }
+    }
+
+    /// Decodes up to `max_frames` source frames, returning `None` at end of stream.
+    ///
+    /// A zero frame request is treated as one frame so callers cannot accidentally
+    /// create a non-advancing read loop.
+    pub fn read_chunk(&mut self, max_frames: usize) -> Result<Option<Vec<f32>>, DecodeError> {
+        match &mut self.decoder {
+            StreamingCodec::Wav(decoder) => decoder.read_chunk(max_frames),
+            StreamingCodec::Ogg(decoder) => decoder.read_chunk(max_frames),
+        }
+    }
+
+    /// Restarts decoding from the beginning of the same encoded asset.
+    pub fn rewind(&mut self) -> Result<(), DecodeError> {
+        self.decoder = Self::codec(Arc::clone(&self.data))?;
+        Ok(())
+    }
+}
+
 fn u16_at(d: &[u8], o: usize) -> u16 {
     u16::from_le_bytes([d[o], d[o + 1]])
 }
@@ -126,36 +199,76 @@ const FORMAT_PCM: u16 = 1;
 const FORMAT_FLOAT: u16 = 3;
 const FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 
-/// Decodes a RIFF/WAVE byte slice into interleaved mono or stereo `f32` PCM.
-///
-/// The implementation accepts PCM 8-, 16-, 24-, and 32-bit integer formats,
-/// 32-bit floating-point PCM, and WAVE_FORMAT_EXTENSIBLE whose subformat tag is
-/// one of those recognized formats. Only mono and stereo channel counts are
-/// accepted. The returned sample count is truncated to complete channel frames
-/// if the data chunk ends in a partial frame.
-///
-/// Chunk scanning recognizes `fmt ` and `data` and tolerates unknown chunks and
-/// odd-byte padding. A declared data size larger than the available bytes is
-/// clamped to the file length.
-///
-/// # Errors
-///
-/// Returns [`DecodeError::UnknownFormat`] for input that is not a complete
-/// RIFF/WAVE header, [`DecodeError::Truncated`] for missing or short `fmt ` or
-/// `data` chunks, [`DecodeError::Unsupported`] for unsupported channels or format
-/// tags, and [`DecodeError::Corrupt`] for a zero sample rate.
-pub fn decode_wav(data: &[u8]) -> Result<Pcm, DecodeError> {
+#[derive(Clone, Copy)]
+struct WavFormat {
+    tag: u16,
+    channels: u16,
+    sample_rate: u32,
+    bits: u16,
+    data_start: usize,
+    data_len: usize,
+}
+
+struct WavChunkDecoder<D> {
+    data: D,
+    format: WavFormat,
+    offset: usize,
+}
+
+impl<D: AsRef<[u8]>> WavChunkDecoder<D> {
+    fn new(data: D) -> Result<Self, DecodeError> {
+        let format = parse_wav(data.as_ref())?;
+        Ok(Self {
+            data,
+            format,
+            offset: 0,
+        })
+    }
+
+    fn format(&self) -> StreamFormat {
+        StreamFormat {
+            sample_rate: self.format.sample_rate,
+            channels: self.format.channels,
+        }
+    }
+
+    fn read_chunk(&mut self, max_frames: usize) -> Result<Option<Vec<f32>>, DecodeError> {
+        let channels = usize::from(self.format.channels);
+        let width = usize::from(self.format.bits / 8);
+        let frame_bytes = width * channels;
+        let remaining_frames = (self.format.data_len - self.offset) / frame_bytes;
+        let frames = remaining_frames.min(max_frames.max(1));
+        if frames == 0 {
+            return Ok(None);
+        }
+
+        let start = self.format.data_start + self.offset;
+        let end = start + frames * frame_bytes;
+        let bytes = &self.data.as_ref()[start..end];
+        let mut samples = Vec::with_capacity(frames * channels);
+        for sample in bytes.chunks_exact(width) {
+            samples.push(decode_wav_sample(
+                self.format.tag,
+                self.format.bits,
+                sample,
+            )?);
+        }
+        self.offset += frames * frame_bytes;
+        Ok(Some(samples))
+    }
+}
+
+fn parse_wav(data: &[u8]) -> Result<WavFormat, DecodeError> {
     if data.len() < 12 || &data[8..12] != b"WAVE" {
         return Err(DecodeError::UnknownFormat);
     }
     let mut format: Option<(u16, u16, u32, u16)> = None;
-    let mut pcm: Option<&[u8]> = None;
+    let mut pcm: Option<(usize, usize)> = None;
     let mut offset = 12;
     while offset + 8 <= data.len() {
         let id = &data[offset..offset + 4];
         let size = u32_at(data, offset + 4) as usize;
         let body = offset + 8;
-        // Tolerate a data chunk whose declared size overruns the file.
         let end = body.saturating_add(size).min(data.len());
         match id {
             b"fmt " => {
@@ -177,7 +290,7 @@ pub fn decode_wav(data: &[u8]) -> Result<Pcm, DecodeError> {
                 ));
             }
             b"data" => {
-                pcm = Some(&data[body..end]);
+                pcm = Some((body, end - body));
                 break;
             }
             _ => {}
@@ -185,47 +298,155 @@ pub fn decode_wav(data: &[u8]) -> Result<Pcm, DecodeError> {
         offset = body.saturating_add(size).saturating_add(size & 1);
     }
     let (tag, channels, sample_rate, bits) = format.ok_or(DecodeError::Truncated("fmt chunk"))?;
-    let bytes = pcm.ok_or(DecodeError::Truncated("data chunk"))?;
+    let (data_start, data_len) = pcm.ok_or(DecodeError::Truncated("data chunk"))?;
     if !(1..=2).contains(&channels) {
         return Err(DecodeError::Unsupported(format!("{channels} channels")));
     }
     if sample_rate == 0 {
         return Err(DecodeError::Corrupt("zero sample rate".into()));
     }
-    let width = usize::from(bits / 8);
-    let samples: Vec<f32> = match (tag, bits) {
-        (FORMAT_PCM, 8) => bytes
-            .iter()
-            .map(|&b| (f32::from(b) - 128.0) / 128.0)
-            .collect(),
-        (FORMAT_PCM, 16) => bytes
-            .chunks_exact(width)
-            .map(|c| f32::from(i16::from_le_bytes([c[0], c[1]])) / 32768.0)
-            .collect(),
-        (FORMAT_PCM, 24) => bytes
-            .chunks_exact(width)
-            .map(|c| (i32::from_le_bytes([0, c[0], c[1], c[2]]) >> 8) as f32 / 8_388_608.0)
-            .collect(),
-        (FORMAT_PCM, 32) => bytes
-            .chunks_exact(width)
-            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f32 / 2_147_483_648.0)
-            .collect(),
-        (FORMAT_FLOAT, 32) => bytes
-            .chunks_exact(width)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect(),
+    if !matches!(
+        (tag, bits),
+        (FORMAT_PCM, 8 | 16 | 24 | 32) | (FORMAT_FLOAT, 32)
+    ) {
+        return Err(DecodeError::Unsupported(format!(
+            "wav format tag {tag} with {bits} bits"
+        )));
+    }
+    Ok(WavFormat {
+        tag,
+        channels,
+        sample_rate,
+        bits,
+        data_start,
+        data_len,
+    })
+}
+
+fn decode_wav_sample(tag: u16, bits: u16, sample: &[u8]) -> Result<f32, DecodeError> {
+    let value = match (tag, bits) {
+        (FORMAT_PCM, 8) => (f32::from(sample[0]) - 128.0) / 128.0,
+        (FORMAT_PCM, 16) => f32::from(i16::from_le_bytes([sample[0], sample[1]])) / 32768.0,
+        (FORMAT_PCM, 24) => {
+            (i32::from_le_bytes([0, sample[0], sample[1], sample[2]]) >> 8) as f32 / 8_388_608.0
+        }
+        (FORMAT_PCM, 32) => {
+            i32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]) as f32
+                / 2_147_483_648.0
+        }
+        (FORMAT_FLOAT, 32) => f32::from_le_bytes([sample[0], sample[1], sample[2], sample[3]]),
         _ => {
             return Err(DecodeError::Unsupported(format!(
                 "wav format tag {tag} with {bits} bits"
             )));
         }
     };
-    let whole = samples.len() / usize::from(channels) * usize::from(channels);
-    let mut samples = samples;
-    samples.truncate(whole);
+    Ok(value)
+}
+
+struct OggChunkDecoder<R: Read + Seek> {
+    reader: lewton::inside_ogg::OggStreamReader<R>,
+    format: StreamFormat,
+    pending: Vec<i16>,
+    pending_offset: usize,
+    finished: bool,
+}
+
+impl<R: Read + Seek> OggChunkDecoder<R> {
+    fn new(source: R) -> Result<Self, DecodeError> {
+        let reader = lewton::inside_ogg::OggStreamReader::new(source)
+            .map_err(|error| DecodeError::Corrupt(error.to_string()))?;
+        let channels = u16::from(reader.ident_hdr.audio_channels);
+        if !(1..=2).contains(&channels) {
+            return Err(DecodeError::Unsupported(format!("{channels} channels")));
+        }
+        let sample_rate = reader.ident_hdr.audio_sample_rate;
+        if sample_rate == 0 {
+            return Err(DecodeError::Corrupt("zero sample rate".into()));
+        }
+        Ok(Self {
+            reader,
+            format: StreamFormat {
+                sample_rate,
+                channels,
+            },
+            pending: Vec::new(),
+            pending_offset: 0,
+            finished: false,
+        })
+    }
+
+    fn format(&self) -> StreamFormat {
+        self.format
+    }
+
+    fn read_chunk(&mut self, max_frames: usize) -> Result<Option<Vec<f32>>, DecodeError> {
+        let channels = usize::from(self.format.channels);
+        let max_samples = max_frames.max(1).saturating_mul(channels);
+        let mut samples = Vec::with_capacity(max_samples);
+        while samples.len() < max_samples {
+            if self.pending_offset < self.pending.len() {
+                let available = self.pending.len() - self.pending_offset;
+                let take = available.min(max_samples - samples.len());
+                samples.extend(
+                    self.pending[self.pending_offset..self.pending_offset + take]
+                        .iter()
+                        .map(|&sample| f32::from(sample) / 32768.0),
+                );
+                self.pending_offset += take;
+                if self.pending_offset == self.pending.len() {
+                    self.pending.clear();
+                    self.pending_offset = 0;
+                }
+                continue;
+            }
+            if self.finished {
+                break;
+            }
+            match self.reader.read_dec_packet_itl() {
+                Ok(Some(packet)) => self.pending = packet,
+                Ok(None) => self.finished = true,
+                Err(error) => return Err(DecodeError::Corrupt(error.to_string())),
+            }
+        }
+        if samples.is_empty() {
+            Ok(None)
+        } else {
+            let complete_samples = samples.len() / channels * channels;
+            samples.truncate(complete_samples);
+            Ok((!samples.is_empty()).then_some(samples))
+        }
+    }
+}
+
+/// Decodes a RIFF/WAVE byte slice into interleaved mono or stereo `f32` PCM.
+///
+/// The implementation accepts PCM 8-, 16-, 24-, and 32-bit integer formats,
+/// 32-bit floating-point PCM, and WAVE_FORMAT_EXTENSIBLE whose subformat tag is
+/// one of those recognized formats. Only mono and stereo channel counts are
+/// accepted. The returned sample count is truncated to complete channel frames
+/// if the data chunk ends in a partial frame.
+///
+/// Chunk scanning recognizes `fmt ` and `data` and tolerates unknown chunks and
+/// odd-byte padding. A declared data size larger than the available bytes is
+/// clamped to the file length.
+///
+/// # Errors
+///
+/// Returns [`DecodeError::UnknownFormat`] for input that is not a complete
+/// RIFF/WAVE header, [`DecodeError::Truncated`] for missing or short `fmt ` or
+/// `data` chunks, [`DecodeError::Unsupported`] for unsupported channels or format
+/// tags, and [`DecodeError::Corrupt`] for a zero sample rate.
+pub fn decode_wav(data: &[u8]) -> Result<Pcm, DecodeError> {
+    let mut decoder = WavChunkDecoder::new(data)?;
+    let format = decoder.format();
+    let mut samples = Vec::new();
+    while let Some(chunk) = decoder.read_chunk(4096)? {
+        samples.extend(chunk);
+    }
     Ok(Pcm {
-        sample_rate,
-        channels,
+        sample_rate: format.sample_rate,
+        channels: format.channels,
         samples,
     })
 }
@@ -243,24 +464,15 @@ pub fn decode_wav(data: &[u8]) -> Result<Pcm, DecodeError> {
 /// [`DecodeError::Corrupt`] for invalid Ogg/Vorbis setup or packet decoding
 /// failures. The original decoder message is retained in the variant payload.
 pub fn decode_ogg(data: &[u8]) -> Result<Pcm, DecodeError> {
-    let mut reader = lewton::inside_ogg::OggStreamReader::new(Cursor::new(data))
-        .map_err(|e| DecodeError::Corrupt(e.to_string()))?;
-    let channels = u16::from(reader.ident_hdr.audio_channels);
-    if !(1..=2).contains(&channels) {
-        return Err(DecodeError::Unsupported(format!("{channels} channels")));
-    }
-    let sample_rate = reader.ident_hdr.audio_sample_rate;
+    let mut decoder = OggChunkDecoder::new(Cursor::new(data))?;
+    let format = decoder.format();
     let mut samples = Vec::new();
-    loop {
-        match reader.read_dec_packet_itl() {
-            Ok(Some(packet)) => samples.extend(packet.iter().map(|&s| f32::from(s) / 32768.0)),
-            Ok(None) => break,
-            Err(e) => return Err(DecodeError::Corrupt(e.to_string())),
-        }
+    while let Some(chunk) = decoder.read_chunk(4096)? {
+        samples.extend(chunk);
     }
     Ok(Pcm {
-        sample_rate,
-        channels,
+        sample_rate: format.sample_rate,
+        channels: format.channels,
         samples,
     })
 }
@@ -301,6 +513,31 @@ pub(crate) mod tests {
         );
         assert_eq!(pcm.samples[1], 0.5);
         assert_eq!(pcm.samples[2], -1.0);
+    }
+
+    #[test]
+    fn streaming_wav_chunks_match_whole_decode_and_can_rewind() {
+        let wav = make_wav(22_050, 2, &[0, 16384, -32768, 32767, 8192, -8192]);
+        let expected = decode(&wav).unwrap();
+        let mut decoder = StreamingDecoder::new(wav).unwrap();
+        assert_eq!(
+            decoder.format(),
+            StreamFormat {
+                sample_rate: expected.sample_rate,
+                channels: expected.channels,
+            }
+        );
+
+        let mut samples = Vec::new();
+        while let Some(chunk) = decoder.read_chunk(2).unwrap() {
+            assert!(chunk.len() <= 4);
+            samples.extend(chunk);
+        }
+        assert_eq!(samples, expected.samples);
+
+        decoder.rewind().unwrap();
+        let first = decoder.read_chunk(1).unwrap().unwrap();
+        assert_eq!(first, expected.samples[..2]);
     }
 
     #[test]

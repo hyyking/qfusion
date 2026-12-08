@@ -1,16 +1,15 @@
 //! Content lookup and decoded-sound caching.
 //!
-//! [`crate::cache::SoundCache`] normalizes names before caching, tries the legacy WAV/OGG candidate
-//! names, and decodes the first readable file. Successful decoded buffers are stored
-//! as `Arc` values and can be shared by both the cache and the voices that play them.
-//! Both successful results and failures are memoized: a missing or undecodable sound
-//! remains an error for every later request instead of being retried or silently
-//! converted into a fallback.
+//! The background audio worker owns [`crate::cache::SoundCache`]. It normalizes
+//! names, tries legacy WAV/OGG candidate names, and memoizes decoded buffers and
+//! load failures. Callers use [`crate::system::AudioSystem`] requests rather than
+//! accessing this synchronous worker-internal cache.
 //!
-//! [`crate::cache::SoundSource::read`] is deliberately small: implementers can return bytes from a
-//! virtual filesystem, an asset manager, or an in-memory test source. The cache owns
-//! all loading policy, including candidate-name construction and decode dispatch.
-//! [`crate::cache::candidate_paths`] does not probe the source; [`crate::cache::SoundCache::get`] does.
+//! [`crate::cache::SoundSource::read`] is deliberately small: implementations
+//! return complete encoded assets from a virtual filesystem, asset manager, or
+//! in-memory test source. The worker performs these reads; stream decoding then
+//! feeds bounded PCM chunks to the mixer. [`crate::cache::candidate_paths`] only
+//! constructs candidate names and does not probe the source.
 //!
 //! # Failure contracts
 //!
@@ -31,7 +30,10 @@ use crate::decode::{self, DecodeError};
 use crate::mixer::Buffer;
 
 /// Where sound files come from.
-pub trait SoundSource {
+///
+/// The asynchronous audio worker owns the source for its lifetime, so
+/// implementations must be movable to that worker thread.
+pub trait SoundSource: Send + 'static {
     /// Returns the bytes stored at `path`, or `None` if the path is unavailable.
     ///
     /// Implementations should not perform caching or decoding. Return `None` for
@@ -62,7 +64,7 @@ impl SoundSource for Arc<AssetManager> {
 pub enum SoundError {
     /// No candidate path returned bytes from the source.
     NotFound {
-        /// The name passed to [`SoundCache::get`].
+        /// The requested sound name.
         name: String,
         /// Candidate asset paths attempted from that name.
         tried: Vec<String>,
@@ -114,16 +116,15 @@ pub fn candidate_paths(name: &str) -> Vec<String> {
     paths::sound_candidates(name)
 }
 
-/// An in-memory cache of decoded sounds for a [`SoundSource`].
+/// Worker-private cache of decoded sounds for a [`SoundSource`].
 ///
 /// Keys are normalized with trim and ASCII lowercase operations before lookup.
 /// `len` counts only successful loaded buffers; a `NotFound` or `Decode` entry is
 /// retained as a memoized failure but does not increase the length.
 ///
-/// The cache is neither a renderer nor a mixer. It is owned by the game/control
-/// side and is intended to be used with one thread; it has no internal lock or
-/// synchronization.
-pub struct SoundCache<S> {
+/// The cache is neither a renderer nor a mixer. It is owned and accessed only by
+/// the background audio worker, so it has no internal synchronization.
+pub(crate) struct SoundCache<S> {
     source: S,
     loaded: HashMap<String, Result<Arc<Buffer>, SoundError>>,
 }
@@ -133,7 +134,7 @@ impl<S: SoundSource> SoundCache<S> {
     ///
     /// This method does not read or decode anything. Entries are populated lazily
     /// on the first successful or failing call to [`Self::get`].
-    pub fn new(source: S) -> Self {
+    pub(crate) fn new(source: S) -> Self {
         Self {
             source,
             loaded: HashMap::new(),
@@ -141,7 +142,7 @@ impl<S: SoundSource> SoundCache<S> {
     }
 
     /// Returns the source used for asset reads.
-    pub fn source(&self) -> &S {
+    pub(crate) fn source(&self) -> &S {
         &self.source
     }
 
@@ -162,25 +163,7 @@ impl<S: SoundSource> SoundCache<S> {
     /// or [`SoundError::Decode`] if the first readable candidate cannot be decoded.
     /// Decode errors stop lookup; a later candidate is not tried as a substitute.
     ///
-    /// # Device-free example
-    ///
-    /// ```
-    /// use qf_audio::cache::{SoundCache, SoundError, SoundSource};
-    ///
-    /// struct EmptySource;
-    ///
-    /// impl SoundSource for EmptySource {
-    ///     fn read(&self, _path: &str) -> Option<Vec<u8>> {
-    ///         None
-    ///     }
-    /// }
-    ///
-    /// let mut cache = SoundCache::new(EmptySource);
-    /// let error = cache.get("sounds/missing").unwrap_err();
-    /// assert!(matches!(error, SoundError::NotFound { .. }));
-    /// assert_eq!(cache.len(), 0);
-    /// ```
-    pub fn get(&mut self, name: &str) -> Result<Arc<Buffer>, SoundError> {
+    pub(crate) fn get(&mut self, name: &str) -> Result<Arc<Buffer>, SoundError> {
         profiling::scope!("qf_audio::cache_get");
         let key = name.trim().to_ascii_lowercase();
         if let Some(entry) = self.loaded.get(&key) {
@@ -217,16 +200,9 @@ impl<S: SoundSource> SoundCache<S> {
     /// Returns the number of successfully decoded buffers retained by this cache.
     ///
     /// Memoized missing or corrupt entries are not counted.
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
         self.loaded.values().filter(|r| r.is_ok()).count()
-    }
-
-    /// Reports whether no successful decoded buffer is retained.
-    ///
-    /// This is equivalent to [`Self::len`] being zero. Memoized failures do not
-    /// make the cache non-empty.
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 }
 

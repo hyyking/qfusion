@@ -13,7 +13,7 @@
 //! use winit::event::ElementState;
 //! use winit::keyboard::KeyCode;
 //!
-//! let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+//! let mut state = InputState::new([0.0; 3], 3.0, 100);
 //! state.update_physical_key(KeyCode::KeyW, ElementState::Pressed);
 //! let command = state.step_frame_input(Duration::ZERO, 0, true, true);
 //! assert_eq!(command.forward, 1.0);
@@ -75,8 +75,8 @@ pub struct InputState {
     pub weapon_input: WeaponInput,
     /// Positive mouse-look sensitivity multiplier.
     pub sensitivity: f32,
-    /// Horizontal camera field of view in degrees.
-    pub fov: f32,
+    /// Whole-number horizontal camera field of view in degrees.
+    pub fov: u8,
     /// Whether mouse grab was successfully installed.
     pub mouse_grabbed: bool,
     /// Latest cursor position in screen coordinates.
@@ -93,11 +93,11 @@ pub struct InputState {
 }
 
 impl InputState {
-    /// Create input state with initial view angles, sensitivity, and horizontal FOV.
+    /// Create input state with initial view angles, sensitivity, and whole-number horizontal FOV.
     ///
     /// All held keys, weapon input, mouse grab, cursor, and pending mouse motion start in the
     /// released/zero state.
-    pub fn new(view_angles: [f32; 3], sensitivity: f32, fov: f32) -> Self {
+    pub fn new(view_angles: [f32; 3], sensitivity: f32, fov: u8) -> Self {
         Self {
             view_angles,
             command_angle_offset: [0.0; 3],
@@ -559,8 +559,8 @@ impl InputState {
                     * look_speed;
 
             let sensitivity_scale = if zoom_time > 0 {
-                qf_render::camera::zoomed_fov(self.fov, qf_sim::movement::pmove::ZOOM_TIME)
-                    / self.fov
+                let fov = f32::from(self.fov);
+                qf_render::camera::zoomed_fov(fov, qf_sim::movement::pmove::ZOOM_TIME) / fov
             } else {
                 1.0
             };
@@ -678,7 +678,7 @@ mod tests {
 
     #[test]
     fn frame_view_delta_survives_frames_without_ticks() {
-        let mut state = InputState::new([0.0, 10.0, 0.0], 3.0, 100.0);
+        let mut state = InputState::new([0.0, 10.0, 0.0], 3.0, 100);
         state.set_grab_state(true);
         for _ in 0..100 {
             state.on_mouse_motion((0.5, 0.0));
@@ -692,7 +692,7 @@ mod tests {
 
     #[test]
     fn free_fly_vertical_axes_support_space_c_and_r_f() {
-        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        let mut state = InputState::new([0.0; 3], 3.0, 100);
         state.pressed_keys.insert(KeyCode::Space);
         let command = state.step_frame_input(Duration::ZERO, 0, false, true);
         assert_eq!(command.up, 1.0);
@@ -713,7 +713,7 @@ mod tests {
 
     #[test]
     fn teleport_or_spawn_overrides_client_view() {
-        let mut state = InputState::new([0.0, 1.0, 0.0], 3.0, 100.0);
+        let mut state = InputState::new([0.0, 1.0, 0.0], 3.0, 100);
         state.sync_view_after_step([0.0, 90.0, 0.0], [0.0, 1.0, 0.0], false, true);
         assert_eq!(state.view_angles, [0.0, 90.0, 0.0]);
         assert_eq!(
@@ -724,7 +724,7 @@ mod tests {
 
     #[test]
     fn teleport_rewrite_keeps_usercmd_angles_on_the_old_baseline() {
-        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        let mut state = InputState::new([0.0; 3], 3.0, 100);
         state.sync_view_after_step([0.0, 90.0, 0.0], [0.0; 3], true, true);
 
         let exit = state.step_frame_input(Duration::ZERO, 0, true, true);
@@ -740,7 +740,7 @@ mod tests {
 
     #[test]
     fn teleport_rewrite_preserves_mouse_motion_from_a_zero_tick_frame() {
-        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        let mut state = InputState::new([0.0; 3], 3.0, 100);
         let degrees = DEGREES_PER_COUNT * state.sensitivity;
         state.mouse_delta = [-5.0_f64 / f64::from(degrees), 0.0];
         let pending = state.step_frame_input(Duration::ZERO, 0, true, true);
@@ -755,7 +755,7 @@ mod tests {
 
     #[test]
     fn spawn_rebase_adopts_the_authoritative_usercmd_baseline() {
-        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        let mut state = InputState::new([0.0; 3], 3.0, 100);
         state.sync_view_after_step([0.0, 90.0, 0.0], [0.0, 90.0, 0.0], false, true);
 
         let command = state.step_frame_input(Duration::ZERO, 0, true, true);
@@ -765,7 +765,7 @@ mod tests {
 
     #[test]
     fn grab_loss_clears_input_and_focus_loss_resets_state() {
-        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        let mut state = InputState::new([0.0; 3], 3.0, 100);
         state.set_grab_state(true);
         state.weapon_input.set_fire(true);
         state.right_mouse_down = true;
@@ -779,17 +779,17 @@ mod tests {
 
     #[test]
     fn partial_zoom_time_uses_full_zoom_sensitivity_scale() {
-        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        let mut state = InputState::new([0.0; 3], 3.0, 100);
         state.mouse_delta = [1.0, 0.0];
         let command = state.step_frame_input(Duration::ZERO, 1, true, true);
-        let scale = qf_render::camera::zoomed_fov(state.fov, qf_sim::movement::pmove::ZOOM_TIME)
-            / state.fov;
+        let fov = f32::from(state.fov);
+        let scale = qf_render::camera::zoomed_fov(fov, qf_sim::movement::pmove::ZOOM_TIME) / fov;
         let expected_delta = -DEGREES_PER_COUNT * state.sensitivity * scale;
         assert!((command.view_angles.to_array()[1] - expected_delta).abs() < 0.0001);
     }
     #[test]
     fn sensitivity_and_movement_axes_match_main() {
-        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        let mut state = InputState::new([0.0; 3], 3.0, 100);
         state.pressed_keys.insert(KeyCode::KeyW);
         state.pressed_keys.insert(KeyCode::KeyA);
         let command = state.step_frame_input(Duration::from_millis(10), 0, true, true);
@@ -799,7 +799,7 @@ mod tests {
     }
     #[test]
     fn jump_tap_survives_between_frames_until_commit() {
-        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        let mut state = InputState::new([0.0; 3], 3.0, 100);
         state.update_physical_key(KeyCode::Space, ElementState::Pressed);
         assert!(state.peek_jump_edge());
 
@@ -818,7 +818,7 @@ mod tests {
 
     #[test]
     fn zero_tick_failed_handoff_keeps_one_fresh_edge() {
-        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        let mut state = InputState::new([0.0; 3], 3.0, 100);
         state.update_physical_key(KeyCode::Space, ElementState::Pressed);
 
         let attempted = state.step_frame_input(Duration::ZERO, 0, true, true);
@@ -839,7 +839,7 @@ mod tests {
 
     #[test]
     fn held_jump_and_special_remain_true_over_multiple_catchup_ticks() {
-        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        let mut state = InputState::new([0.0; 3], 3.0, 100);
         state.update_physical_key(KeyCode::Space, ElementState::Pressed);
         state.set_special_held(true);
 
@@ -869,7 +869,7 @@ mod tests {
 
     #[test]
     fn key_repeat_does_not_create_new_jump_or_special_edges() {
-        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        let mut state = InputState::new([0.0; 3], 3.0, 100);
         state.update_physical_key(KeyCode::Space, ElementState::Pressed);
         state.update_physical_key(KeyCode::Space, ElementState::Pressed);
         state.set_special_held(true);
@@ -886,7 +886,7 @@ mod tests {
 
     #[test]
     fn special_tap_is_one_shot_across_release() {
-        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        let mut state = InputState::new([0.0; 3], 3.0, 100);
         state.set_special_held(true);
         assert!(state.peek_special_edge());
 
@@ -907,7 +907,7 @@ mod tests {
 
     #[test]
     fn focus_menu_console_and_generation_clear_pending_and_held_input() {
-        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        let mut state = InputState::new([0.0; 3], 3.0, 100);
         state.update_physical_key(KeyCode::Space, ElementState::Pressed);
         state.update_physical_key(KeyCode::KeyW, ElementState::Pressed);
         state.set_special_held(true);
@@ -942,7 +942,7 @@ mod tests {
 
     #[test]
     fn held_movement_zoom_noclip_and_look_are_preserved() {
-        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        let mut state = InputState::new([0.0; 3], 3.0, 100);
         state.update_physical_key(KeyCode::KeyW, ElementState::Pressed);
         state.update_physical_key(KeyCode::KeyD, ElementState::Pressed);
         state.update_physical_key(KeyCode::ShiftLeft, ElementState::Pressed);
@@ -961,7 +961,7 @@ mod tests {
 
     #[test]
     fn long_stall_caps_arrow_look_but_mouse_and_pitch_rules_remain_bounded() {
-        let mut state = InputState::new([80.0, 0.0, 0.0], 3.0, 100.0);
+        let mut state = InputState::new([80.0, 0.0, 0.0], 3.0, 100);
         state.update_physical_key(KeyCode::ArrowUp, ElementState::Pressed);
         let command = state.step_frame_input(Duration::from_secs(10), 0, true, true);
         assert!((command.view_angles.to_array()[0] - 85.76).abs() < 0.001);

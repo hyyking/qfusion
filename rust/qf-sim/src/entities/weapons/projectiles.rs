@@ -4,7 +4,7 @@ use qf_math::Vec3;
 use crate::combat::firing::{
     CombatTarget, Hit, PROJECTILE_PRESTEP, ProjectileStepOutcome, SplashEffect, SplashTarget,
     TargetBounds, WeaponEvent, intersects_splash, knockback_delta, scaled_knockback, splash_effect,
-    splash_knockback_geometry, splash_visibility, step_projectile_with_impact,
+    splash_knockback_geometry, splash_visibility, step_projectile_with_entity,
 };
 use crate::combat::weapons::WeaponId;
 use crate::movement::player::TICK_DURATION;
@@ -17,6 +17,7 @@ use super::super::movers::MoverPoseCache;
 use super::super::players::Walker;
 use super::super::schedule::Borrowed;
 use super::fire::{collect_target_order, collision_world, fill_target_bounds, target_of};
+use super::queue_mover_damage;
 use super::{
     ActiveShotCount, HasPendingKnockback, PendingShots, Shot, ShotAssets, ShotQuery, TargetQuery,
 };
@@ -574,12 +575,12 @@ pub(in crate::entities) fn step_projectiles(
                 &mut outbox.weapons,
             );
         }
-        let (outcome, impact) = {
+        let (outcome, impact, mover) = {
             let Ok((_, mut shot)) = shots.get_mut(entity) else {
                 continue;
             };
             fill_target_bounds(&mut active, &target_order, &targets);
-            step_projectile_with_impact(&mut shot.0, &active, &spatial, dt_ms)
+            step_projectile_with_entity(&mut shot.0, &active, &spatial, dt_ms)
         };
         if let ProjectileStepOutcome::Detonate {
             point,
@@ -591,6 +592,7 @@ pub(in crate::entities) fn step_projectiles(
             let Ok((_, shot)) = shots.get(entity) else {
                 continue;
             };
+            queue_mover_damage(&mut outbox.mover_damage, mover, shot.0.weapon);
             detonate_on_targets(
                 &mut targets,
                 &target_order,
@@ -615,8 +617,8 @@ pub(in crate::entities) fn step_projectiles(
         .sort_unstable_by_key(|projectile| projectile.id);
     for mut projectile in pending_shots.0.drain(..) {
         fill_target_bounds(&mut active, &target_order, &targets);
-        let (outcome, impact) =
-            step_projectile_with_impact(&mut projectile, &active, &spatial, dt_ms);
+        let (outcome, impact, mover) =
+            step_projectile_with_entity(&mut projectile, &active, &spatial, dt_ms);
         match outcome {
             ProjectileStepOutcome::Alive => {
                 let assets = ShotAssets::for_weapon(projectile.weapon)
@@ -629,21 +631,24 @@ pub(in crate::entities) fn step_projectiles(
                 normal,
                 direction,
                 victim,
-            } => detonate_on_targets(
-                &mut targets,
-                &target_order,
-                &spatial,
-                projectile.weapon,
-                projectile.owner,
-                point,
-                normal,
-                direction,
-                victim,
-                impact,
-                *combat_policy,
-                &mut pending_knockback,
-                &mut outbox.weapons,
-            ),
+            } => {
+                queue_mover_damage(&mut outbox.mover_damage, mover, projectile.weapon);
+                detonate_on_targets(
+                    &mut targets,
+                    &target_order,
+                    &spatial,
+                    projectile.weapon,
+                    projectile.owner,
+                    point,
+                    normal,
+                    direction,
+                    victim,
+                    impact,
+                    *combat_policy,
+                    &mut pending_knockback,
+                    &mut outbox.weapons,
+                );
+            }
         }
     }
     active_shots.0 = shot_order.len() - despawned + spawned;

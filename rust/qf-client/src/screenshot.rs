@@ -96,7 +96,7 @@ fn render_local_world_only(
         eye,
         angles,
         shot.size,
-        options.fov,
+        f32::from(options.fov),
         options.freeplay,
         &dynamic_lights,
     )
@@ -244,13 +244,9 @@ fn render_active_snapshot(
         &visibility,
         |origin| map.sample_prop_light(origin),
     );
-    if snapshot
-        .players
-        .iter()
-        .any(|player| {
-            !player.is_local && player.alive && snapshot.chase_target != Some(player.slot)
-        })
-    {
+    if snapshot.players.iter().any(|player| {
+        !player.is_local && player.alive && snapshot.chase_target != Some(player.slot)
+    }) {
         match crate::player_animation_runtime::PlayerAnimator::load(&assets) {
             Ok(mut animator) => {
                 let now_ms = clock_origin.elapsed().as_millis().min(u64::MAX as u128) as u64;
@@ -285,7 +281,7 @@ fn render_active_snapshot(
                 dt: 0.0,
                 view_angles: angles,
                 aspect: size.0 as f32 / size.1 as f32,
-                fov_x: options.fov,
+                fov_x: f32::from(options.fov),
                 keys: HudKeyState::default(),
                 scoreboard: false,
                 ui_active: false,
@@ -312,7 +308,7 @@ fn render_active_snapshot(
             eye,
             angles,
             size,
-            options.fov,
+            f32::from(options.fov),
             world,
             canvas,
             &dynamic_lights,
@@ -330,7 +326,7 @@ fn render_active_snapshot(
         eye,
         angles,
         size,
-        options.fov,
+        f32::from(options.fov),
         world,
         &canvas,
         &dynamic_lights,

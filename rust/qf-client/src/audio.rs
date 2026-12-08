@@ -1,27 +1,29 @@
 //! Client-side game audio glue.
 //!
 //! [`crate::audio::FrameAudio`] bundles one render/simulation frame of listener, weapon, movement, trigger,
-//! projectile, pickup, and mover data.  [`crate::audio::GameSound`] owns the default audio device and runtime
-//! system, preloads static and speaker/mover sounds, translates simulation events, and forwards
-//! test and explosion sounds.  Construction fails when the default audio device cannot be
-//! started or content initialization cannot proceed.
+//! projectile, pickup, and mover data. [`crate::audio::GameSound`] owns the default audio device and runtime
+//! system, schedules static and speaker/mover preloads, translates simulation events into non-blocking
+//! audio requests, and polls asynchronous load diagnostics. Construction fails when the default audio
+//! device or audio loading worker cannot be started.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use qf_audio::spatial::{RaycastWorld, RoomReverb, estimate_room_reverb};
+use qf_audio::system::{AudioCompletionError, AudioCompletionOutcome};
 use qf_audio::{AudioDevice, AudioError, AudioSystem};
 use qf_content::assets::paths::sounds;
 use qf_content::assets::{AssetKind, AssetManager, AssetReference};
 use qf_sim::combat::{Inventory, Projectile, WeaponEvent, WeaponId};
 use qf_sim::entities::{MoverPose, TriggerEvent};
-use qf_sim::movement::pmove::PredictedEvent;
+use qf_sim::movement::pmove::{PmEvent, PredictedEvent};
 use qf_sim::sound::{
     ATTN_NORM, MoverSounds, SOUND_ROCKET_EXPLOSION, SOUND_TELEPORT_IN, SOUND_TELEPORT_OUT,
     SOUND_WEAPON_HIT, SoundChannel, SoundEvent, SoundName, SoundPosition, WeaponSounds,
     sound_for_pmove_event,
 };
 
-use crate::session::{AttributedMovementEvent, AudioInitData, CombatFeedback};
+use crate::session::{AttributedMovementEvent, AudioInitData, CombatFeedback, SessionActiveView};
 
 const EXPLOSION_SOUND: &str = SOUND_ROCKET_EXPLOSION;
 const TEST_SOUND: &str = sounds::MENU_OK;
@@ -229,6 +231,8 @@ pub struct FrameAudio<'a> {
     pub eye: [f32; 3],
     /// Listener yaw angle in degrees.
     pub yaw: f32,
+    /// Optional collision query used to estimate reverb around local jump voices.
+    pub acoustic_world: Option<&'a dyn RaycastWorld>,
     /// Local session player slot.
     pub local_player: usize,
     /// Local player's inventory, if it has been created.
@@ -251,14 +255,46 @@ pub struct FrameAudio<'a> {
     pub dt: f32,
 }
 
+impl RaycastWorld for SessionActiveView {
+    fn cast_ray(
+        &self,
+        origin: qf_math::Vec3,
+        direction: qf_math::Vec3,
+        max_distance: f32,
+    ) -> Option<f32> {
+        if !max_distance.is_finite() || max_distance <= 0.0 {
+            return None;
+        }
+        let trace = self.trace_solid(
+            origin,
+            qf_math::Vec3::ZERO,
+            qf_math::Vec3::ZERO,
+            origin + direction * max_distance,
+        );
+        if trace.start_solid || trace.fraction >= 1.0 {
+            None
+        } else {
+            Some((trace.end_position - origin).length())
+        }
+    }
+}
+
+fn is_reverberant_jump(event: PmEvent) -> bool {
+    matches!(
+        event,
+        PmEvent::Jump | PmEvent::DoubleJump | PmEvent::JumpPad | PmEvent::WallJump
+    )
+}
+
 /// Default-device-backed client audio runtime.
 ///
 /// The held audio device and system keep the audio callback alive.  The mover and weapon
 /// helpers maintain state between frames; direct simulation sounds are forwarded immediately.
 pub struct GameSound {
     _device: AudioDevice,
-    system: AudioSystem<Arc<AssetManager>>,
+    system: AudioSystem,
     pending_master_volume: Option<f32>,
+    reverb_amount: f32,
     movers: MoverSounds,
     weapons: WeaponSounds,
     echo_policy: LocalEchoPolicy,
@@ -266,7 +302,7 @@ pub struct GameSound {
 }
 
 impl GameSound {
-    /// Start default audio and preload a session's static, speaker, mover, and test assets.
+    /// Start default audio and asynchronously preload a session's static, speaker, mover, and test assets.
     ///
     /// Static sound references are preloaded, as are the menu test sound, rocket explosion,
     /// and teleporter fallback chain.  Initial speaker events are handled immediately after
@@ -304,38 +340,50 @@ impl GameSound {
         master_volume: f32,
     ) -> Result<Self, AudioError> {
         let (device, handle) = AudioDevice::start_default()?;
-        let mut system = AudioSystem::new(handle, assets);
+        let mut system = AudioSystem::new(handle, assets)
+            .map_err(|error| AudioError::System(error.to_string()))?;
         let mut pending_master_volume = Some(master_volume);
         if !try_apply_master_volume(&mut system, &mut pending_master_volume) {
             tracing::warn!("audio command queue full; retrying master volume");
         }
         system.add_fallback(SOUND_TELEPORT_OUT, SOUND_TELEPORT_IN);
-        system.preload(
-            static_assets
-                .iter()
-                .filter(|asset| asset.kind == AssetKind::Sound)
-                .map(|asset| asset.path.as_str()),
-        );
-        system.preload([TEST_SOUND, EXPLOSION_SOUND]);
-        system.preload(speaker_sounds.iter().map(String::as_str));
+        system
+            .request_preload(
+                static_assets
+                    .iter()
+                    .filter(|asset| asset.kind == AssetKind::Sound)
+                    .map(|asset| asset.path.as_str()),
+            )
+            .map_err(|error| AudioError::System(error.to_string()))?;
+        system
+            .request_preload([TEST_SOUND, EXPLOSION_SOUND])
+            .map_err(|error| AudioError::System(error.to_string()))?;
+        system
+            .request_preload(speaker_sounds.iter().map(String::as_str))
+            .map_err(|error| AudioError::System(error.to_string()))?;
         for warning in speaker_warnings {
             tracing::warn!(entity = warning.entity, message = %warning.message, "target_speaker warning");
         }
         for mover in &mover_specs {
-            system.preload(
-                [&mover.start, &mover.stop, &mover.moving]
-                    .into_iter()
-                    .flatten()
-                    .map(String::as_str),
-            );
+            system
+                .request_preload(
+                    [&mover.start, &mover.stop, &mover.moving]
+                        .into_iter()
+                        .flatten()
+                        .map(String::as_str),
+                )
+                .map_err(|error| AudioError::System(error.to_string()))?;
         }
         for event in initial_speaker_events {
-            system.handle_event(event);
+            if let Err(error) = system.request_event(event) {
+                tracing::warn!(%error, "could not queue initial speaker sound");
+            }
         }
         let mut sound = Self {
             _device: device,
             system,
             pending_master_volume,
+            reverb_amount: crate::config::audio::DEFAULT_REVERB_AMOUNT,
             movers: MoverSounds::from_specs(mover_specs),
             weapons: WeaponSounds::default(),
             echo_policy: LocalEchoPolicy::default(),
@@ -383,6 +431,15 @@ impl GameSound {
         }
     }
 
+    /// Set the scale for raycast-derived reverb on local jump voices.
+    pub fn set_reverb_amount(&mut self, amount: f32) {
+        if !amount.is_finite() {
+            tracing::warn!(amount, "invalid reverb amount ignored");
+            return;
+        }
+        self.reverb_amount = amount.clamp(0.0, 1.0);
+    }
+
     /// Record or advance the bounded local echo policy. This compatibility API is for callers
     /// with an agreed server tick; WeaponEvents themselves have no shot ID or command sequence.
     pub fn record_local_echo(&mut self, identity: LocalEchoIdentity) {
@@ -402,7 +459,7 @@ impl GameSound {
     ) {
         for &event in events {
             if let Some(sound) = attributed_movement_sound(event, local_player) {
-                self.system.handle_event(&sound);
+                self.request_sound(&sound);
             }
         }
         self.print_reports();
@@ -412,7 +469,7 @@ impl GameSound {
     pub fn handle_attributed_triggers(&mut self, events: &[TriggerEvent], local_player: usize) {
         for event in events {
             for sound in attributed_trigger_sounds(event, local_player) {
-                self.system.handle_event(&sound);
+                self.request_sound(&sound);
             }
         }
         self.print_reports();
@@ -421,7 +478,7 @@ impl GameSound {
     /// Dispatch only actual recipient-filtered hit confirmation from the authority.
     pub fn handle_combat_feedback(&mut self, feedback: &[CombatFeedback], local_player: usize) {
         for sound in combat_feedback_sounds(feedback, local_player) {
-            self.system.handle_event(&sound);
+            self.request_sound(&sound);
         }
         self.print_reports();
     }
@@ -435,17 +492,34 @@ impl GameSound {
         try_apply_master_volume(&mut self.system, &mut self.pending_master_volume);
         self.echo_policy.advance(frame.dt);
         for event in self.movers.update(frame.movers, frame.dt) {
-            self.system.handle_event(&event);
+            self.request_sound(&event);
         }
         let _ = self.last_eye.replace(frame.eye).unwrap_or(frame.eye);
         self.system
             .set_listener(qf_math::Vec3::from_array(frame.eye), frame.yaw);
+        let jump_reverb = if frame
+            .movement
+            .iter()
+            .any(|event| is_reverberant_jump(event.event))
+        {
+            frame.acoustic_world.map_or(RoomReverb::DRY, |world| {
+                estimate_room_reverb(world, qf_math::Vec3::from_array(frame.eye))
+                    .scaled(self.reverb_amount)
+            })
+        } else {
+            RoomReverb::DRY
+        };
         for &event in frame.movement {
-            self.system.handle_event(&sound_for_pmove_event(event));
+            let sound = sound_for_pmove_event(event);
+            if is_reverberant_jump(event.event) {
+                self.request_sound_with_reverb(&sound, jump_reverb);
+            } else {
+                self.request_sound(&sound);
+            }
         }
         for trigger in frame.triggers {
             for event in attributed_trigger_sounds(trigger, frame.local_player) {
-                self.system.handle_event(&event);
+                self.request_sound(&event);
             }
         }
         for event in self.weapons.update(
@@ -456,22 +530,22 @@ impl GameSound {
             frame.projectiles,
             frame.dt,
         ) {
-            self.system.handle_event(&event);
+            self.request_sound(&event);
         }
         for event in frame.pickups {
-            self.system.handle_event(event);
+            self.request_sound(event);
         }
         self.print_reports();
         let stats = self.system.stats();
-        tracing::debug!(target: "qf_client::audio", active_voices = stats.active_voices, dropped_voices = stats.dropped_voices, dropped_commands = stats.dropped_commands, callback_count = stats.callback_count, peak_callback_micros = stats.peak_callback_duration.as_micros(), "audio runtime stats");
+        tracing::debug!(target: "qf_client::audio", active_voices = stats.active_voices, dropped_voices = stats.dropped_voices, dropped_commands = stats.dropped_commands, stream_underruns = stats.stream_underruns, callback_count = stats.callback_count, peak_callback_micros = stats.peak_callback_duration.as_micros(), "audio runtime stats");
     }
 
-    /// Forward a slice of already-converted simulation sound events immediately.
+    /// Queue a slice of already-converted simulation sound events for asynchronous loading.
     ///
-    /// Reports from the audio system are printed after dispatch.
+    /// Any completed diagnostics are printed after dispatch.
     pub fn handle_sim_sounds(&mut self, events: &[SoundEvent]) {
         for event in events {
-            self.system.handle_event(event);
+            self.request_sound(event);
         }
         self.print_reports();
     }
@@ -481,7 +555,7 @@ impl GameSound {
     /// Origins use world coordinates; volume is `1.0` and attenuation is normal.
     pub fn play_explosions(&mut self, origins: &[qf_math::Vec3]) {
         for &origin in origins {
-            self.system.handle_event(&SoundEvent::Play {
+            self.request_sound(&SoundEvent::Play {
                 sound: SoundName::Path(EXPLOSION_SOUND.into()),
                 position: SoundPosition::World {
                     origin,
@@ -498,7 +572,7 @@ impl GameSound {
     ///
     /// This is the sound referenced by the `B` test-sound key and menu action.
     pub fn play_test_sound(&mut self) {
-        self.system.handle_event(&SoundEvent::Play {
+        self.request_sound(&SoundEvent::Play {
             sound: SoundName::Path(TEST_SOUND.into()),
             position: SoundPosition::Local,
             volume: 1.0,
@@ -508,16 +582,36 @@ impl GameSound {
     }
 
     fn print_reports(&mut self) {
-        for report in self.system.take_reports() {
-            tracing::warn!(%report, "content diagnostic");
+        for completion in self.system.poll_completions() {
+            if matches!(
+                completion.outcome,
+                AudioCompletionOutcome::Failed(AudioCompletionError::MixerQueueFull)
+            ) {
+                tracing::warn!(
+                    request_id = completion.request_id.get(),
+                    "audio mixer command queue is full"
+                );
+            }
+            for report in completion.diagnostics {
+                tracing::warn!(%report, "content diagnostic");
+            }
+        }
+    }
+
+    fn request_sound(&mut self, event: &SoundEvent) {
+        if let Err(error) = self.system.request_event(event) {
+            tracing::warn!(%error, "could not queue audio request");
+        }
+    }
+
+    fn request_sound_with_reverb(&mut self, event: &SoundEvent, room: RoomReverb) {
+        if let Err(error) = self.system.request_event_with_reverb(event, room) {
+            tracing::warn!(%error, "could not queue audio request");
         }
     }
 }
 
-fn try_apply_master_volume(
-    system: &mut AudioSystem<Arc<AssetManager>>,
-    pending: &mut Option<f32>,
-) -> bool {
+fn try_apply_master_volume(system: &mut AudioSystem, pending: &mut Option<f32>) -> bool {
     if let Some(volume) = *pending {
         if !system.try_set_master_volume(volume) {
             return false;
@@ -560,7 +654,8 @@ mod tests {
         for _ in 0..510 {
             assert!(handle.send(Command::SetMasterVolume(0.8)));
         }
-        let mut system = AudioSystem::new(handle, Arc::new(AssetManager::new()));
+        let mut system =
+            AudioSystem::new(handle, Arc::new(AssetManager::new())).expect("audio worker starts");
         let mut pending = Some(0.0);
         assert!(!try_apply_master_volume(&mut system, &mut pending));
         assert_eq!(pending, Some(0.0));

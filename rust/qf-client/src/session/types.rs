@@ -10,17 +10,19 @@ use std::time::Duration;
 
 use qf_content::assets::{AssetManager, AssetReference};
 use qf_math::Vec3;
-use qf_sim::combat::{Inventory, PlayerInput, Projectile, Team, WeaponEvent, WeaponId, WeaponState};
+use qf_sim::combat::{
+    Inventory, PlayerInput, Projectile, Team, WeaponEvent, WeaponId, WeaponState,
+};
 use qf_sim::entities::{DynamicModelView, EntityAssetRequirements, MoverPose, TriggerEvent};
 use qf_sim::movement::player::StepError;
 use qf_sim::movement::walk::WalkCommand;
 use qf_sim::sound::{MoverSound, SoundEvent, SpeakerWarning};
 
 use crate::command::TeamChoice;
-pub use crate::session::loadout::Loadout;
 pub use crate::player_animation_inputs::{
     PlayerAnimationEventKind, TimedAnimationEvent, TimedAnimationEventKind,
 };
+pub use crate::session::loadout::Loadout;
 
 /// The server-authoritative gametype carried by snapshots and content metadata.
 #[derive(Clone, Debug, Eq, PartialEq)]

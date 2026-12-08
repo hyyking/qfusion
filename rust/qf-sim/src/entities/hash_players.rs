@@ -126,6 +126,7 @@ pub(super) fn inventory(hash: &mut Fnv, value: &Inventory) {
         WeaponState::SwitchingDown => 4,
     });
     hash.u32(value.state_ms);
+    hash.slice(&value.refire_remaining_ms, Fnv::u32_ref);
     hash.bool(value.infinite_ammo);
 }
 

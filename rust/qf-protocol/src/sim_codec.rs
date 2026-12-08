@@ -278,6 +278,47 @@ fn validate_inventory(inv: &Inventory) -> Result<(), ProtocolError> {
             }
         }
     }
+    let owned = std::array::from_fn(|index| inv.owns(WeaponId::ALL[index]));
+    let refire_remaining_ms =
+        std::array::from_fn(|index| inv.refire_remaining_ms(WeaponId::ALL[index]));
+    validate_refire_timers(&owned, selected, state, timer, &refire_remaining_ms)?;
+    Ok(())
+}
+
+fn validate_refire_timers(
+    owned: &[bool; 10],
+    selected: Option<WeaponId>,
+    state: WeaponState,
+    timer: u32,
+    remaining_ms: &[u32; 10],
+) -> Result<(), ProtocolError> {
+    for (index, &weapon) in WeaponId::ALL.iter().enumerate() {
+        if remaining_ms[index] > weapon.def().refire_ms
+            || (remaining_ms[index] != 0 && !owned[index])
+        {
+            return Err(invalid("inventory"));
+        }
+    }
+
+    match state {
+        WeaponState::Ready => {
+            if selected.is_some_and(|weapon| remaining_ms[inventory_weapon_index(weapon)] != 0) {
+                return Err(invalid("inventory"));
+            }
+        }
+        WeaponState::Firing => {
+            let Some(selected) = selected else {
+                return Err(invalid("inventory"));
+            };
+            if remaining_ms[inventory_weapon_index(selected)] != timer {
+                return Err(invalid("inventory"));
+            }
+        }
+        _ => {}
+    }
+    if selected.is_none() && remaining_ms.iter().any(|&remaining| remaining != 0) {
+        return Err(invalid("inventory"));
+    }
     Ok(())
 }
 
@@ -304,6 +345,7 @@ fn validate_inventory_fields(
     pending: Option<WeaponId>,
     state: WeaponState,
     timer: u32,
+    refire_remaining_ms: &[u32; 10],
     switch_timings_ms: (u32, u32, u32),
 ) -> Result<(), ProtocolError> {
     let (switch_up_ms, refire_ms, switch_down_ms) = switch_timings_ms;
@@ -342,7 +384,7 @@ fn validate_inventory_fields(
         // The public API currently has no operation that enters Reloading.
         _ => return Err(invalid("inventory")),
     }
-    Ok(())
+    validate_refire_timers(owned, selected, state, timer, refire_remaining_ms)
 }
 
 pub(crate) fn write_inventory(
@@ -359,6 +401,9 @@ pub(crate) fn write_inventory(
     for &weapon in &WeaponId::ALL {
         w.write_bool(value.owns(weapon))?;
     }
+    for &weapon in &WeaponId::ALL {
+        w.write_u32(value.refire_remaining_ms(weapon))?;
+    }
     write_option_weapon_id(w, value.selected())?;
     write_option_weapon_id(w, value.pending())?;
     w.write_u8(match value.state() {
@@ -373,9 +418,9 @@ pub(crate) fn write_inventory(
 }
 
 pub(crate) fn read_inventory(r: &mut WireReader<'_>) -> Result<Inventory, ProtocolError> {
-    // Inventory's fixed numeric/ownership prefix is 62 bytes. Read it in one
-    // bounds-checked slice so snapshot decode avoids 23 individual cursor calls.
-    let prefix = r.read_bytes(40 + 12 + 10)?;
+    // Inventory's fixed numeric/ownership/cooldown prefix is 102 bytes. Read it
+    // in one bounds-checked slice to avoid 33 individual cursor calls.
+    let prefix = r.read_bytes(40 + 12 + 10 + 40)?;
     let mut offset = 0;
     let mut ammo = [0u32; 10];
     for amount in &mut ammo {
@@ -406,6 +451,16 @@ pub(crate) fn read_inventory(r: &mut WireReader<'_>) -> Result<Inventory, Protoc
         };
         offset += 1;
     }
+    let mut refire_remaining_ms = [0u32; 10];
+    for remaining in &mut refire_remaining_ms {
+        *remaining = u32::from_be_bytes([
+            prefix[offset],
+            prefix[offset + 1],
+            prefix[offset + 2],
+            prefix[offset + 3],
+        ]);
+        offset += 4;
+    }
 
     let selected = read_option_weapon_id(r)?;
     let pending = read_option_weapon_id(r)?;
@@ -432,6 +487,7 @@ pub(crate) fn read_inventory(r: &mut WireReader<'_>) -> Result<Inventory, Protoc
         pending,
         state,
         timer,
+        &refire_remaining_ms,
         (switch_up_ms, refire_ms, switch_down_ms),
     )?;
 
@@ -519,6 +575,8 @@ pub(crate) fn read_inventory(r: &mut WireReader<'_>) -> Result<Inventory, Protoc
     if infinite_ammo {
         inv.set_infinite_ammo(true);
     }
+    inv.restore_refire_timers(refire_remaining_ms)
+        .map_err(|_| invalid("inventory"))?;
 
     if inv.selected() != selected
         || inv.pending() != pending
@@ -529,7 +587,10 @@ pub(crate) fn read_inventory(r: &mut WireReader<'_>) -> Result<Inventory, Protoc
         return Err(invalid("inventory"));
     }
     for (index, &weapon) in WeaponId::ALL.iter().enumerate() {
-        if inv.owns(weapon) != owned[index] || inv.ammo(weapon) != ammo[index] {
+        if inv.owns(weapon) != owned[index]
+            || inv.ammo(weapon) != ammo[index]
+            || inv.refire_remaining_ms(weapon) != refire_remaining_ms[index]
+        {
             return Err(invalid("inventory"));
         }
     }
@@ -1289,6 +1350,10 @@ mod inventory_phase_tests {
         for &weapon in &WeaponId::ALL {
             assert_eq!(actual.owns(weapon), expected.owns(weapon));
             assert_eq!(actual.ammo(weapon), expected.ammo(weapon));
+            assert_eq!(
+                actual.refire_remaining_ms(weapon),
+                expected.refire_remaining_ms(weapon)
+            );
         }
         assert_eq!(
             actual.powerup_seconds(Powerup::Quad),
@@ -1304,7 +1369,7 @@ mod inventory_phase_tests {
         );
     }
 
-    fn round_trip(inv: &Inventory) {
+    fn round_trip(inv: &Inventory) -> Inventory {
         let mut out = [0u8; 256];
         let mut w = WireWriter::new(&mut out);
         write_inventory(&mut w, inv).unwrap();
@@ -1313,6 +1378,7 @@ mod inventory_phase_tests {
         let restored = read_inventory(&mut r).unwrap();
         r.finish().unwrap();
         assert_inventory_eq(&restored, inv);
+        restored
     }
 
     fn armed() -> Inventory {
@@ -1384,6 +1450,31 @@ mod inventory_phase_tests {
         assert!(switching_down.request_select(WeaponId::Gunblade));
         assert_eq!(switching_down.pending(), Some(WeaponId::Gunblade));
         round_trip(&switching_down);
+    }
+
+    #[test]
+    fn round_trip_preserves_unselected_weapon_refire_cooldown() {
+        let mut inventory = Inventory::default();
+        inventory.give_weapon(WeaponId::RocketLauncher, 5);
+        inventory.give_weapon(WeaponId::Machinegun, 20);
+        inventory.tick(WeaponId::RocketLauncher.def().switch_up_ms);
+        inventory.begin_refire();
+        assert!(inventory.request_select(WeaponId::Machinegun));
+        for _ in 0..15 {
+            inventory.tick(8);
+        }
+        assert_eq!(inventory.selected(), Some(WeaponId::Machinegun));
+        assert_eq!(inventory.state(), WeaponState::Ready);
+        assert!(inventory.refire_remaining_ms(WeaponId::RocketLauncher) > 0);
+
+        let mut restored = round_trip(&inventory);
+        assert!(restored.request_select(WeaponId::RocketLauncher));
+        for _ in 0..15 {
+            restored.tick(8);
+        }
+        assert_eq!(restored.selected(), Some(WeaponId::RocketLauncher));
+        assert_eq!(restored.state(), WeaponState::Firing);
+        assert!(!restored.can_fire());
     }
 
     #[test]

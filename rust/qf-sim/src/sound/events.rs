@@ -7,7 +7,9 @@
 use crate::combat::items::{ItemId, ItemKind, Powerup};
 use crate::combat::pickups::PickupEvent;
 use crate::entities::TriggerEvent;
-use crate::movement::pmove::{PmEvent, PredictedEvent};
+use crate::movement::pmove::{
+    CONTENTS_LAVA, CONTENTS_SLIME, CONTENTS_WATER, PmEvent, PredictedEvent,
+};
 use qf_math::Vec3;
 
 use super::types::*;
@@ -85,6 +87,52 @@ pub fn teleport_sound(origin: Vec3, entering: bool) -> SoundEvent {
         },
         volume: 1.0,
         channel: SoundChannel::Auto,
+    }
+}
+
+/// Builds the legacy one-shot sound for a complete transition into or out of a liquid.
+///
+/// Partial-depth changes are silent. Slime reuses the water sounds; lava uses its
+/// dedicated entry and exit sounds.
+pub fn sound_for_liquid_transition(
+    previous_level: u8,
+    previous_type: u32,
+    water_level: u8,
+    water_type: u32,
+    origin: Vec3,
+) -> Option<SoundEvent> {
+    let path = match (previous_level == 0, water_level == 0) {
+        (true, false) => liquid_transition_path(water_type, true),
+        (false, true) => liquid_transition_path(previous_type, false),
+        _ => None,
+    }?;
+
+    Some(SoundEvent::Play {
+        sound: SoundName::Path(path.into()),
+        position: SoundPosition::World {
+            origin,
+            attenuation: ATTN_NORM,
+        },
+        volume: 1.0,
+        channel: SoundChannel::Auto,
+    })
+}
+
+fn liquid_transition_path(contents: u32, entering: bool) -> Option<&'static str> {
+    if contents & CONTENTS_LAVA != 0 {
+        Some(if entering {
+            SOUND_LAVA_IN
+        } else {
+            SOUND_LAVA_OUT
+        })
+    } else if contents & (CONTENTS_SLIME | CONTENTS_WATER) != 0 {
+        Some(if entering {
+            SOUND_WATER_IN
+        } else {
+            SOUND_WATER_OUT
+        })
+    } else {
+        None
     }
 }
 

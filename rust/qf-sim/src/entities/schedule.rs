@@ -176,6 +176,7 @@ pub(super) fn install(world: &mut World) {
                 ),
             super::weapons::apply_knockback
                 .run_if(|pending: Res<super::weapons::HasPendingKnockback>| pending.0),
+            super::weapons::resolve_mover_damage,
         )
             .chain()
             .run_if(|run: Res<Run>| run.players)

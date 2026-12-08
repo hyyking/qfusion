@@ -12,7 +12,9 @@ use qf_content::assets::paths::{models, sounds};
 use crate::combat::firing::{PlayerInput, Projectile, WeaponEvent};
 use crate::combat::weapons::WeaponId;
 
-use super::components::{Alive, Damageable, Health, Hitbox, Knockback, Slot, WeaponReaction};
+use super::components::{
+    Alive, Damageable, Health, Hitbox, Knockback, Level, Outbox, Slot, WeaponReaction,
+};
 use super::players::{LastTick, TeamC};
 
 pub(super) use fire::step_weapon_state_and_fire;
@@ -167,4 +169,26 @@ pub(super) fn projectile_views(world: &World) -> Vec<ProjectileView> {
 
 pub(super) fn take_events(world: &mut World) -> Vec<WeaponEvent> {
     std::mem::take(&mut world.resource_mut::<super::components::Outbox>().weapons)
+}
+
+pub(super) fn queue_mover_damage(
+    mover_damage: &mut Vec<(usize, i32)>,
+    entity: Option<usize>,
+    weapon: WeaponId,
+) {
+    let Some(entity) = entity else {
+        return;
+    };
+    let damage = weapon.def().damage.round() as i32;
+    if damage > 0 {
+        mover_damage.push((entity, damage));
+    }
+}
+
+pub(super) fn resolve_mover_damage(world: &mut World) {
+    let time_ms = world.resource::<Level>().time_ms;
+    let hits = std::mem::take(&mut world.resource_mut::<Outbox>().mover_damage);
+    for (entity, damage) in hits {
+        super::movers::shoot(world, entity, damage, time_ms);
+    }
 }

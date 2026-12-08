@@ -289,6 +289,7 @@ pub(super) struct Outbox {
     pub events: Vec<TriggerEvent>,
     pub predicted: Vec<PredictedEvent>,
     pub weapons: Vec<crate::combat::firing::WeaponEvent>,
+    pub mover_damage: Vec<(usize, i32)>,
     pub pickups: Vec<(crate::combat::pickups::PickupEvent, Vec3)>,
     pub sounds: Vec<crate::sound::SoundEvent>,
 }

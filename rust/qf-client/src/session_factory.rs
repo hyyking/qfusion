@@ -9,9 +9,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::cli::CliOptions;
 use crate::content::{LoadedMap, mount_content};
-use crate::session::local_server::StartupProcessSlot;
+use crate::session::NetworkSession;
+use crate::session::local_server::lifecycle::LocalServerProcess;
+use crate::session::local_server::process::StartupProcessSlot;
+use crate::session::local_server::types::LocalServerConfig;
 use crate::session::net::{ClientPhase, ClientResources, ConnectConfig};
-use crate::session::{LocalServerConfig, LocalServerProcess, NetworkSession};
 
 /// A coarse launch milestone suitable for a nonblocking status window.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

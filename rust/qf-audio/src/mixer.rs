@@ -1,4 +1,4 @@
-//! Real-time mixer: voices, priorities, looping, resampling and spatial gains.
+//! Real-time mixer: voices, priorities, looping, resampling, streaming, and spatial gains.
 //!
 //! [`crate::mixer::Mixer`] is owned by the audio callback or an offline renderer. Everything it needs
 //! arrives through a lock-free single-producer ring buffer of [`crate::mixer::Command`]s sent by the
@@ -9,6 +9,8 @@
 //! Buffers are shared as `Arc<Buffer>`. A live sound cache retains its successful
 //! entries, but direct mixer users must retain another reference until commands
 //! and voices finish if deallocation must not occur on the rendering thread.
+//! Streaming voices consume decoded frames from a bounded SPSC ring. A temporary
+//! underrun produces silence and increments [`AudioStatsSnapshot::stream_underruns`].
 //!
 //! # Voice lifecycle
 //!
@@ -34,7 +36,7 @@ use std::time::Duration;
 
 use rtrb::{Consumer, Producer, RingBuffer};
 
-use crate::spatial::{Listener, spatial_gains};
+use crate::spatial::{Listener, RoomReverb, spatial_gains};
 
 /// Maximum concurrently active mixer voices.
 ///
@@ -42,6 +44,12 @@ use crate::spatial::{Listener, spatial_gains};
 /// rendering avoid heap growth in the callback.
 pub const MAX_VOICES: usize = 128;
 const COMMAND_CAPACITY: usize = 512;
+const REVERB_CHUNK_FRAMES: usize = 256;
+const MAX_REVERB_DELAY_SAMPLES: usize = 65_536;
+const COMB_DELAYS_MS: [f32; 4] = [29.7, 37.1, 41.1, 43.7];
+const DIFFUSER_DELAYS_MS: [f32; 2] = [5.0, 1.7];
+const REVERB_FEEDBACK: f32 = 0.72;
+const REVERB_OUTPUT_GAIN: f32 = 0.45;
 
 /// Lock-free runtime counters shared by the mixer and its control-side handle.
 ///
@@ -52,6 +60,7 @@ pub struct AudioStats {
     active_voices: AtomicU64,
     dropped_voices: AtomicU64,
     dropped_commands: AtomicU64,
+    stream_underruns: AtomicU64,
     callback_count: AtomicU64,
     peak_callback_nanos: AtomicU64,
 }
@@ -68,6 +77,7 @@ impl AudioStats {
             active_voices: self.active_voices.load(Ordering::Relaxed),
             dropped_voices: self.dropped_voices.load(Ordering::Relaxed),
             dropped_commands: self.dropped_commands.load(Ordering::Relaxed),
+            stream_underruns: self.stream_underruns.load(Ordering::Relaxed),
             callback_count: self.callback_count.load(Ordering::Relaxed),
             peak_callback_duration: Duration::from_nanos(
                 self.peak_callback_nanos.load(Ordering::Relaxed),
@@ -91,6 +101,8 @@ pub struct AudioStatsSnapshot {
     pub dropped_voices: u64,
     /// Number of control-ring pushes rejected because the command queue was full.
     pub dropped_commands: u64,
+    /// Number of stream frames rendered as silence because decoded PCM was unavailable.
+    pub stream_underruns: u64,
     /// Number of output-callback timings recorded.
     pub callback_count: u64,
     /// Largest callback duration observed, or zero if no callback was recorded.
@@ -114,6 +126,82 @@ pub struct Buffer {
     pub channels: u16,
     /// Interleaved decoded samples owned by this buffer.
     pub samples: Box<[f32]>,
+}
+
+#[derive(Clone, Copy)]
+struct StreamFrame {
+    left: f32,
+    right: f32,
+}
+
+#[derive(Clone, Copy)]
+enum StreamItem {
+    Frame(StreamFrame),
+    End,
+}
+
+/// Bounded decoded stream input transferred to a mixer voice.
+///
+/// The consumer is private so the callback remains the only reader. Instances
+/// are created by the asynchronous audio loader and passed through
+/// [`Command::PlayStream`].
+pub struct StreamBuffer {
+    sample_rate: u32,
+    channels: u16,
+    consumer: Consumer<StreamItem>,
+}
+
+pub(crate) struct StreamWriter {
+    producer: Producer<StreamItem>,
+}
+
+pub(crate) enum StreamWrite {
+    Written,
+    Full,
+    Abandoned,
+}
+
+pub(crate) fn stream_channel(
+    sample_rate: u32,
+    channels: u16,
+    capacity_frames: usize,
+) -> (StreamWriter, StreamBuffer) {
+    let (producer, consumer) = RingBuffer::new(capacity_frames.max(2));
+    (
+        StreamWriter { producer },
+        StreamBuffer {
+            sample_rate,
+            channels,
+            consumer,
+        },
+    )
+}
+
+impl StreamWriter {
+    pub(crate) fn push_frame(&mut self, left: f32, right: f32) -> StreamWrite {
+        if self.producer.is_abandoned() {
+            return StreamWrite::Abandoned;
+        }
+        match self
+            .producer
+            .push(StreamItem::Frame(StreamFrame { left, right }))
+        {
+            Ok(()) => StreamWrite::Written,
+            Err(_) if self.producer.is_abandoned() => StreamWrite::Abandoned,
+            Err(_) => StreamWrite::Full,
+        }
+    }
+
+    pub(crate) fn finish(&mut self) -> StreamWrite {
+        if self.producer.is_abandoned() {
+            return StreamWrite::Abandoned;
+        }
+        match self.producer.push(StreamItem::End) {
+            Ok(()) => StreamWrite::Written,
+            Err(_) if self.producer.is_abandoned() => StreamWrite::Abandoned,
+            Err(_) => StreamWrite::Full,
+        }
+    }
 }
 
 impl Buffer {
@@ -225,6 +313,27 @@ pub enum Command {
         /// Voice identity, priority, position, gain, pitch, and channel settings.
         params: PlayParams,
     },
+    /// Starts a voice with a send into the mixer reverb bus.
+    ///
+    /// The room profile controls the amount of the voice sent to the bus. The
+    /// dry signal follows the same path and gain rules as [`Self::Play`].
+    PlayWithReverb {
+        /// Shared decoded sound data.
+        buffer: Arc<Buffer>,
+        /// Voice identity, priority, position, gain, pitch, and channel settings.
+        params: PlayParams,
+        /// Raycast-derived room send; [`RoomReverb::DRY`] behaves like `Play`.
+        room: RoomReverb,
+    },
+    /// Starts a voice from a bounded decoded PCM stream.
+    PlayStream {
+        /// Stream input produced by the background decoder.
+        buffer: StreamBuffer,
+        /// Voice identity, priority, position, gain, pitch, and channel settings.
+        params: PlayParams,
+        /// Room send applied to the stream voice.
+        room: RoomReverb,
+    },
     /// Updates the placement and voice volume of a matching, non-stopping voice.
     ///
     /// The volume is clamped to `0.0..=1.0` when the command is drained.
@@ -308,8 +417,9 @@ impl MixerHandle {
 }
 
 struct Voice {
-    buffer: Arc<Buffer>,
+    source: VoiceSource,
     params: PlayParams,
+    reverb_send: f32,
     /// Position in source frames.
     position: f64,
     step: f64,
@@ -319,11 +429,295 @@ struct Voice {
     stopping: bool,
 }
 
+enum VoiceSource {
+    Buffer(Arc<Buffer>),
+    Stream(StreamPlayback),
+}
+
+struct StreamPlayback {
+    consumer: Consumer<StreamItem>,
+    channels: u16,
+    current: Option<StreamFrame>,
+    next: Option<StreamFrame>,
+    phase: f64,
+    end_after_current: bool,
+    ended: bool,
+}
+
+enum VoiceSample {
+    Frame(f32, f32),
+    Underrun,
+    Finished,
+}
+
+impl StreamPlayback {
+    fn new(buffer: StreamBuffer) -> Self {
+        Self {
+            consumer: buffer.consumer,
+            channels: buffer.channels,
+            current: None,
+            next: None,
+            phase: 0.0,
+            end_after_current: false,
+            ended: false,
+        }
+    }
+
+    fn sample(&mut self, step: f64, spatial: bool) -> VoiceSample {
+        if self.ended {
+            return VoiceSample::Finished;
+        }
+        if self.current.is_none() {
+            match self.consumer.pop() {
+                Ok(StreamItem::Frame(frame)) => self.current = Some(frame),
+                Ok(StreamItem::End) => {
+                    self.ended = true;
+                    return VoiceSample::Finished;
+                }
+                Err(_) if self.consumer.is_abandoned() => {
+                    self.ended = true;
+                    return VoiceSample::Finished;
+                }
+                Err(_) => return VoiceSample::Underrun,
+            }
+        }
+
+        while self.phase >= 1.0 {
+            if self.end_after_current {
+                self.ended = true;
+                return VoiceSample::Finished;
+            }
+            if self.next.is_none() {
+                match self.consumer.pop() {
+                    Ok(StreamItem::Frame(frame)) => self.next = Some(frame),
+                    Ok(StreamItem::End) => {
+                        self.ended = true;
+                        return VoiceSample::Finished;
+                    }
+                    Err(_) if self.consumer.is_abandoned() => {
+                        self.ended = true;
+                        return VoiceSample::Finished;
+                    }
+                    Err(_) => return VoiceSample::Underrun,
+                }
+            }
+            let Some(next) = self.next.take() else {
+                return VoiceSample::Underrun;
+            };
+            self.current = Some(next);
+            self.phase -= 1.0;
+        }
+
+        if self.next.is_none() && !self.end_after_current {
+            match self.consumer.pop() {
+                Ok(StreamItem::Frame(frame)) => self.next = Some(frame),
+                Ok(StreamItem::End) => {
+                    self.end_after_current = true;
+                    self.next = self.current;
+                }
+                Err(_) if self.consumer.is_abandoned() => {
+                    self.ended = true;
+                    return VoiceSample::Finished;
+                }
+                Err(_) => return VoiceSample::Underrun,
+            }
+        }
+
+        let Some(current) = self.current else {
+            return VoiceSample::Underrun;
+        };
+        let Some(next) = self.next else {
+            return VoiceSample::Underrun;
+        };
+        let fraction = self.phase as f32;
+        let mut left = current.left + (next.left - current.left) * fraction;
+        let mut right = current.right + (next.right - current.right) * fraction;
+        if spatial && self.channels > 1 {
+            let mono = 0.5 * (left + right);
+            left = mono;
+            right = mono;
+        }
+        self.phase += step;
+        VoiceSample::Frame(left, right)
+    }
+}
+
+impl Voice {
+    fn sample(&mut self, spatial: bool) -> VoiceSample {
+        match &mut self.source {
+            VoiceSource::Buffer(buffer) => {
+                let total = buffer.frames();
+                if self.position >= total as f64 {
+                    if self.params.looping {
+                        self.position %= total as f64;
+                    } else {
+                        return VoiceSample::Finished;
+                    }
+                }
+                let channels = usize::from(buffer.channels);
+                let i0 = self.position as usize;
+                let fraction = (self.position - i0 as f64) as f32;
+                let i1 = if i0 + 1 < total {
+                    i0 + 1
+                } else if self.params.looping {
+                    0
+                } else {
+                    i0
+                };
+                let at = |index: usize, channel: usize| buffer.samples[index * channels + channel];
+                let (left, right) = if channels == 1 {
+                    let sample = at(i0, 0) + (at(i1, 0) - at(i0, 0)) * fraction;
+                    (sample, sample)
+                } else {
+                    let left = at(i0, 0) + (at(i1, 0) - at(i0, 0)) * fraction;
+                    let right = at(i0, 1) + (at(i1, 1) - at(i0, 1)) * fraction;
+                    if spatial {
+                        let mono = 0.5 * (left + right);
+                        (mono, mono)
+                    } else {
+                        (left, right)
+                    }
+                };
+                self.position += self.step;
+                VoiceSample::Frame(left, right)
+            }
+            VoiceSource::Stream(stream) => stream.sample(self.step, spatial),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GainRamp {
+    target_left: f32,
+    target_right: f32,
+    step_left: f32,
+    step_right: f32,
+}
+
+struct DelayLine {
+    samples: Vec<f32>,
+    cursor: usize,
+}
+
+impl DelayLine {
+    fn new(sample_rate: u32, delay_ms: f32) -> Self {
+        let length = ((sample_rate.max(1) as f32 * delay_ms / 1000.0).round() as usize)
+            .clamp(1, MAX_REVERB_DELAY_SAMPLES);
+        Self {
+            samples: vec![0.0; length],
+            cursor: 0,
+        }
+    }
+
+    fn current(&self) -> f32 {
+        self.samples[self.cursor]
+    }
+
+    fn write(&mut self, value: f32) {
+        self.samples[self.cursor] = value;
+        self.cursor += 1;
+        if self.cursor == self.samples.len() {
+            self.cursor = 0;
+        }
+    }
+}
+
+struct CombFilter {
+    delay: DelayLine,
+}
+
+impl CombFilter {
+    fn new(sample_rate: u32, delay_ms: f32) -> Self {
+        Self {
+            delay: DelayLine::new(sample_rate, delay_ms),
+        }
+    }
+
+    fn process(&mut self, input: f32) -> f32 {
+        let delayed = self.delay.current();
+        self.delay.write(input + delayed * REVERB_FEEDBACK);
+        delayed
+    }
+}
+
+struct AllPassFilter {
+    delay: DelayLine,
+}
+
+impl AllPassFilter {
+    fn new(sample_rate: u32, delay_ms: f32) -> Self {
+        Self {
+            delay: DelayLine::new(sample_rate, delay_ms),
+        }
+    }
+
+    fn process(&mut self, input: f32) -> f32 {
+        const GAIN: f32 = 0.5;
+        let delayed = self.delay.current();
+        let output = delayed - GAIN * input;
+        self.delay.write(input + GAIN * output);
+        output
+    }
+}
+
+struct ReverbChannel {
+    combs: [CombFilter; 4],
+    diffusers: [AllPassFilter; 2],
+}
+
+impl ReverbChannel {
+    fn new(sample_rate: u32, delay_offset_ms: f32) -> Self {
+        Self {
+            combs: std::array::from_fn(|index| {
+                CombFilter::new(sample_rate, COMB_DELAYS_MS[index] + delay_offset_ms)
+            }),
+            diffusers: std::array::from_fn(|index| {
+                AllPassFilter::new(sample_rate, DIFFUSER_DELAYS_MS[index] + delay_offset_ms)
+            }),
+        }
+    }
+
+    fn process(&mut self, input: f32) -> f32 {
+        let mut output = self
+            .combs
+            .iter_mut()
+            .map(|comb| comb.process(input))
+            .sum::<f32>()
+            * 0.25;
+        for diffuser in &mut self.diffusers {
+            output = diffuser.process(output);
+        }
+        output
+    }
+}
+
+struct ReverbProcessor {
+    left: ReverbChannel,
+    right: ReverbChannel,
+}
+
+impl ReverbProcessor {
+    fn new(sample_rate: u32) -> Self {
+        Self {
+            left: ReverbChannel::new(sample_rate, 0.0),
+            right: ReverbChannel::new(sample_rate, 0.73),
+        }
+    }
+
+    fn process(&mut self, left: f32, right: f32) -> (f32, f32) {
+        (
+            self.left.process(left) * REVERB_OUTPUT_GAIN,
+            self.right.process(right) * REVERB_OUTPUT_GAIN,
+        )
+    }
+}
+
 /// Real-time or offline voice renderer and command consumer.
 ///
 /// A mixer owns a fixed table of at most [`MAX_VOICES`] voices, a consumer end
 /// of the command ring, the listener and master gain, and shared runtime
-/// counters. Its intended owner performs successive [`Self::render`] calls.
+/// counters, plus a preallocated reverb bus. Its intended owner performs
+/// successive [`Self::render`] calls.
 ///
 /// Rendering linearly interpolates mono/stereo source frames, resamples using
 /// source and destination rates plus pitch, sums active voices, applies a
@@ -335,6 +729,7 @@ pub struct Mixer {
     voices: Vec<Option<Voice>>,
     listener: Listener,
     master: f32,
+    reverb: ReverbProcessor,
     serial: u64,
     stats: Arc<AudioStats>,
 }
@@ -384,6 +779,7 @@ pub fn create(sample_rate: u32) -> (MixerHandle, Mixer) {
             voices,
             listener: Listener::default(),
             master: 1.0,
+            reverb: ReverbProcessor::new(sample_rate),
             serial: 0,
             stats,
         },
@@ -442,7 +838,19 @@ impl Mixer {
     fn drain_commands(&mut self) {
         while let Ok(command) = self.consumer.pop() {
             match command {
-                Command::Play { buffer, params } => self.start(buffer, params),
+                Command::Play { buffer, params } => {
+                    self.start(buffer, params, RoomReverb::DRY);
+                }
+                Command::PlayWithReverb {
+                    buffer,
+                    params,
+                    room,
+                } => self.start(buffer, params, room),
+                Command::PlayStream {
+                    buffer,
+                    params,
+                    room,
+                } => self.start_stream(buffer, params, room),
                 Command::Update {
                     id,
                     placement,
@@ -502,7 +910,7 @@ impl Mixer {
         worst.map(|(slot, _, _)| slot)
     }
 
-    fn start(&mut self, buffer: Arc<Buffer>, params: PlayParams) {
+    fn start(&mut self, buffer: Arc<Buffer>, params: PlayParams, room: RoomReverb) {
         if buffer.frames() == 0 || !(params.pitch.is_finite() && params.pitch > 0.0) {
             return;
         }
@@ -514,8 +922,9 @@ impl Mixer {
         let step =
             f64::from(buffer.sample_rate) / f64::from(self.sample_rate) * f64::from(params.pitch);
         let mut voice = Voice {
-            buffer,
+            source: VoiceSource::Buffer(buffer),
             params,
+            reverb_send: room.send(),
             position: 0.0,
             step,
             gain_left: 0.0,
@@ -524,6 +933,35 @@ impl Mixer {
             stopping: false,
         };
         // Start at the target gain so the transient of a one-shot is not softened.
+        (voice.gain_left, voice.gain_right) = target_gains(&voice, &self.listener, self.master);
+        self.voices[slot] = Some(voice);
+    }
+
+    fn start_stream(&mut self, buffer: StreamBuffer, params: PlayParams, room: RoomReverb) {
+        if buffer.sample_rate == 0
+            || !(1..=2).contains(&buffer.channels)
+            || !(params.pitch.is_finite() && params.pitch > 0.0)
+        {
+            return;
+        }
+        let Some(slot) = self.pick_slot(&params) else {
+            self.stats.dropped_voices.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        self.serial += 1;
+        let step =
+            f64::from(buffer.sample_rate) / f64::from(self.sample_rate) * f64::from(params.pitch);
+        let mut voice = Voice {
+            source: VoiceSource::Stream(StreamPlayback::new(buffer)),
+            params,
+            reverb_send: room.send(),
+            position: 0.0,
+            step,
+            gain_left: 0.0,
+            gain_right: 0.0,
+            serial: self.serial,
+            stopping: false,
+        };
         (voice.gain_left, voice.gain_right) = target_gains(&voice, &self.listener, self.master);
         self.voices[slot] = Some(voice);
     }
@@ -565,62 +1003,86 @@ impl Mixer {
             return;
         }
         let inv_frames = 1.0 / frames as f32;
-        for slot in self.voices.iter_mut() {
+        let mut ramps: [Option<GainRamp>; MAX_VOICES] = [None; MAX_VOICES];
+        for (index, slot) in self.voices.iter().enumerate() {
             let Some(voice) = slot else { continue };
-            let (target_l, target_r) = target_gains(voice, &self.listener, self.master);
-            let step_l = (target_l - voice.gain_left) * inv_frames;
-            let step_r = (target_r - voice.gain_right) * inv_frames;
-            let (mut gl, mut gr) = (voice.gain_left, voice.gain_right);
-            let buffer = &*voice.buffer;
-            let total = buffer.frames();
-            let channels = usize::from(buffer.channels);
-            let spatial = !matches!(voice.params.placement, Placement::Local);
-            let mut finished = false;
+            let (target_left, target_right) = target_gains(voice, &self.listener, self.master);
+            ramps[index] = Some(GainRamp {
+                target_left,
+                target_right,
+                step_left: (target_left - voice.gain_left) * inv_frames,
+                step_right: (target_right - voice.gain_right) * inv_frames,
+            });
+        }
+        let mut finished = [false; MAX_VOICES];
 
-            for frame in out.as_chunks_mut::<2>().0 {
-                if voice.position >= total as f64 {
-                    if voice.params.looping {
-                        voice.position %= total as f64;
-                    } else {
-                        finished = true;
-                        break;
+        for chunk_start in (0..frames).step_by(REVERB_CHUNK_FRAMES) {
+            let chunk_frames = (frames - chunk_start).min(REVERB_CHUNK_FRAMES);
+            let mut reverb_inputs = [[0.0_f32; REVERB_CHUNK_FRAMES]; 2];
+            for (voice_index, slot) in self.voices.iter_mut().enumerate() {
+                if finished[voice_index] {
+                    continue;
+                }
+                let Some(voice) = slot.as_mut() else {
+                    continue;
+                };
+                let Some(ramp) = ramps[voice_index] else {
+                    continue;
+                };
+                let spatial = !matches!(voice.params.placement, Placement::Local);
+                let mut gl = voice.gain_left;
+                let mut gr = voice.gain_right;
+
+                for chunk_frame in 0..chunk_frames {
+                    let (left, right) = match voice.sample(spatial) {
+                        VoiceSample::Frame(left, right) => (left, right),
+                        VoiceSample::Underrun => {
+                            self.stats.stream_underruns.fetch_add(1, Ordering::Relaxed);
+                            gl += ramp.step_left;
+                            gr += ramp.step_right;
+                            continue;
+                        }
+                        VoiceSample::Finished => {
+                            finished[voice_index] = true;
+                            break;
+                        }
+                    };
+                    gl += ramp.step_left;
+                    gr += ramp.step_right;
+                    let sample_left = left * gl;
+                    let sample_right = right * gr;
+                    let output_index = (chunk_start + chunk_frame) * 2;
+                    out[output_index] += sample_left;
+                    out[output_index + 1] += sample_right;
+                    if voice.reverb_send > 0.0 {
+                        reverb_inputs[0][chunk_frame] += sample_left * voice.reverb_send;
+                        reverb_inputs[1][chunk_frame] += sample_right * voice.reverb_send;
                     }
                 }
-                let i0 = voice.position as usize;
-                let frac = (voice.position - i0 as f64) as f32;
-                let i1 = if i0 + 1 < total {
-                    i0 + 1
-                } else if voice.params.looping {
-                    0
-                } else {
-                    i0
-                };
-                let at = |i: usize, c: usize| buffer.samples[i * channels + c];
-                let (left, right) = if channels == 1 {
-                    let s = at(i0, 0) + (at(i1, 0) - at(i0, 0)) * frac;
-                    (s, s)
-                } else {
-                    let l = at(i0, 0) + (at(i1, 0) - at(i0, 0)) * frac;
-                    let r = at(i0, 1) + (at(i1, 1) - at(i0, 1)) * frac;
-                    if spatial {
-                        let m = 0.5 * (l + r);
-                        (m, m)
-                    } else {
-                        (l, r)
-                    }
-                };
-                gl += step_l;
-                gr += step_r;
-                frame[0] += left * gl;
-                frame[1] += right * gr;
-                voice.position += voice.step;
+                voice.gain_left = gl;
+                voice.gain_right = gr;
             }
-            voice.gain_left = target_l;
-            voice.gain_right = target_r;
-            if finished || voice.stopping {
-                *slot = None;
+
+            for chunk_frame in 0..chunk_frames {
+                let (wet_left, wet_right) = self
+                    .reverb
+                    .process(reverb_inputs[0][chunk_frame], reverb_inputs[1][chunk_frame]);
+                let output_index = (chunk_start + chunk_frame) * 2;
+                out[output_index] += wet_left;
+                out[output_index + 1] += wet_right;
             }
         }
+
+        for (index, slot) in self.voices.iter_mut().enumerate() {
+            let remove = finished[index] || slot.as_ref().is_some_and(|voice| voice.stopping);
+            if remove {
+                *slot = None;
+            } else if let (Some(voice), Some(ramp)) = (slot.as_mut(), ramps[index]) {
+                voice.gain_left = ramp.target_left;
+                voice.gain_right = ramp.target_right;
+            }
+        }
+
         for sample in out.iter_mut() {
             *sample = sample.clamp(-1.0, 1.0);
         }
@@ -704,6 +1166,45 @@ mod tests {
         assert_eq!(m.active_voices(), 0);
         assert!(tail[tail.len() - 1].abs() < 1e-6, "fade reaches silence");
         assert!(render(&mut m, 16).iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn stream_voice_consumes_frames_and_finishes_at_end_marker() {
+        let (mut handle, mut mixer) = create(RATE);
+        let (mut writer, buffer) = stream_channel(RATE, 1, 16);
+        for sample in [0.25, 0.5, 0.75] {
+            assert!(matches!(
+                writer.push_frame(sample, sample),
+                StreamWrite::Written
+            ));
+        }
+        assert!(matches!(writer.finish(), StreamWrite::Written));
+        assert!(handle.send(Command::PlayStream {
+            buffer,
+            params: params(9, Priority::Stream),
+            room: RoomReverb::DRY,
+        }));
+
+        assert_eq!(render(&mut mixer, 3), [0.25, 0.25, 0.5, 0.5, 0.75, 0.75]);
+        render(&mut mixer, 1);
+        assert_eq!(mixer.active_voices(), 0);
+    }
+
+    #[test]
+    fn stream_underrun_is_silence_and_recovers_when_frames_arrive() {
+        let (mut handle, mut mixer) = create(RATE);
+        let (mut writer, buffer) = stream_channel(RATE, 1, 16);
+        assert!(matches!(writer.push_frame(0.5, 0.5), StreamWrite::Written));
+        assert!(handle.send(Command::PlayStream {
+            buffer,
+            params: params(10, Priority::Stream),
+            room: RoomReverb::DRY,
+        }));
+
+        assert_eq!(render(&mut mixer, 1), [0.0, 0.0]);
+        assert_eq!(mixer.stats().stream_underruns, 1);
+        assert!(matches!(writer.push_frame(1.0, 1.0), StreamWrite::Written));
+        assert_eq!(render(&mut mixer, 1), [0.5, 0.5]);
     }
 
     #[test]
@@ -793,6 +1294,40 @@ mod tests {
             play(&mut h, &b, params(i, Priority::OneShot));
         }
         assert!(render(&mut m, 8).iter().all(|&s| s == 1.0));
+    }
+
+    #[test]
+    fn reverb_bus_adds_a_tail_only_for_sounds_with_a_room_send() {
+        struct CloseWalls;
+
+        impl crate::spatial::RaycastWorld for CloseWalls {
+            fn cast_ray(
+                &self,
+                _origin: qf_math::Vec3,
+                _direction: qf_math::Vec3,
+                _max_distance: f32,
+            ) -> Option<f32> {
+                Some(64.0)
+            }
+        }
+
+        let room = crate::spatial::estimate_room_reverb(&CloseWalls, qf_math::Vec3::ZERO);
+        let impulse = buffer(RATE, 1, vec![1.0]);
+
+        let (mut dry_handle, mut dry_mixer) = create(RATE);
+        play(&mut dry_handle, &impulse, params(1, Priority::OneShot));
+        let dry = render(&mut dry_mixer, 6000);
+        assert!(dry[2..].iter().all(|sample| *sample == 0.0));
+
+        let (mut wet_handle, mut wet_mixer) = create(RATE);
+        assert!(wet_handle.send(Command::PlayWithReverb {
+            buffer: impulse,
+            params: params(2, Priority::OneShot),
+            room,
+        }));
+        let wet = render(&mut wet_mixer, 6000);
+        assert!(wet[4000..].iter().any(|sample| sample.abs() > 1e-5));
+        assert_eq!(wet_mixer.active_voices(), 0);
     }
 
     #[test]

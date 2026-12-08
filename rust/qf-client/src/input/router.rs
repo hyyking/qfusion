@@ -15,7 +15,7 @@
 //! use winit::event::ElementState;
 //! use winit::keyboard::{Key, NamedKey};
 //!
-//! let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+//! let mut state = InputState::new([0.0; 3], 3.0, 100);
 //! let commands = translate_keyboard_input(
 //!     &mut state,
 //!     &Keybinds::default(),
@@ -367,7 +367,7 @@ mod tests {
 
     #[test]
     fn routes_fullscreen_quit_escape_and_recording() {
-        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        let mut state = InputState::new([0.0; 3], 3.0, 100);
         let binds = Keybinds::default();
         let mut queue = CommandQueue::default();
         route_keyboard_input(
@@ -401,7 +401,7 @@ mod tests {
 
     #[test]
     fn routes_sensitivity_weapons_and_keybind_commands() {
-        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        let mut state = InputState::new([0.0; 3], 3.0, 100);
         let binds = Keybinds::default();
         let mut queue = CommandQueue::default();
         route_keyboard_input(
@@ -447,7 +447,7 @@ mod tests {
 
     #[test]
     fn menu_context_allows_only_named_global_shortcuts() {
-        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        let mut state = InputState::new([0.0; 3], 3.0, 100);
         let binds = Keybinds::default();
         let mut queue = CommandQueue::default();
 
@@ -538,7 +538,7 @@ mod tests {
 
     #[test]
     fn mouse_wheel_mouse_and_focus_update_input() {
-        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        let mut state = InputState::new([0.0; 3], 3.0, 100);
         state.set_grab_state(true);
         route_mouse_input(&mut state, MouseButton::Right, ElementState::Pressed, false);
         assert!(state.right_mouse_down);
@@ -551,7 +551,7 @@ mod tests {
 
     #[test]
     fn menu_keys_and_right_click_never_latch_gameplay_input() {
-        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        let mut state = InputState::new([0.0; 3], 3.0, 100);
         let binds = Keybinds::default();
         let mut queue = CommandQueue::default();
         route_keyboard_input(
@@ -573,7 +573,7 @@ mod tests {
 
     #[test]
     fn focus_menu_and_generation_changes_clear_all_gameplay_edges() {
-        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        let mut state = InputState::new([0.0; 3], 3.0, 100);
         state.set_grab_state(true);
         state.update_physical_key(KeyCode::Space, ElementState::Pressed);
         route_mouse_input(&mut state, MouseButton::Right, ElementState::Pressed, false);
@@ -623,7 +623,7 @@ mod tests {
             .bind(BindingAction::NextWeapon, Binding::WheelUp)
             .unwrap();
 
-        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        let mut state = InputState::new([0.0; 3], 3.0, 100);
         let mut queue = CommandQueue::default();
         route_keyboard_input(
             &mut state,
@@ -700,7 +700,7 @@ mod tests {
                 Binding::Keyboard(KeyCode::NumpadAdd),
             )
             .unwrap();
-        let mut state = InputState::new([0.0; 3], 3.0, 100.0);
+        let mut state = InputState::new([0.0; 3], 3.0, 100);
         let commands = translate_keyboard_input(
             &mut state,
             &binds,

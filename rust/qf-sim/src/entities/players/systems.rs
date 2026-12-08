@@ -4,12 +4,15 @@ use qf_math::Vec3;
 use crate::movement::player::PlayerCommand;
 use crate::movement::pmove::{PmoveState, PmoveTouch, PmoveWorld, PredictedEvent, TouchContext};
 
-use super::super::components::{Alive, Damageable, Hitbox, Level, Player, PlayerPresence, Slot};
+use super::super::components::{
+    Alive, Damageable, Hitbox, Level, Outbox, Player, PlayerPresence, Slot,
+};
 use super::super::movers::{self, MoverWorld};
 use super::super::schedule::{Borrowed, take_predicted};
 use super::super::{BrushModels, logic};
 use super::collision::{PlayerWorld, player_bodies};
 use super::{Cmd, Fault, LastTick, MovementLock, Noclip, SlotIndex, TeamC, Walker, slot_order};
+use crate::sound::sound_for_liquid_transition;
 pub(crate) struct TouchHook<'a> {
     world: &'a mut World,
     models: &'a dyn BrushModels,
@@ -116,6 +119,11 @@ pub(crate) fn step_walking_players(world: &mut World) {
             let command = world
                 .get::<Cmd>(entity)
                 .map_or_else(Default::default, |c| c.0);
+            let previous_liquid = world
+                .get::<LastTick>(entity)
+                .and_then(|last_tick| last_tick.0.as_ref())
+                .map(|outcome| (outcome.result.water_level, outcome.result.water_type))
+                .unwrap_or_default();
             let bodies = player_bodies(world, &slots, entity);
             let movers = MoverWorld::new(collision, models, &poses);
             let solid = PlayerWorld {
@@ -133,6 +141,13 @@ pub(crate) fn step_walking_players(world: &mut World) {
             match result {
                 Ok(outcome) => {
                     if world.get_entity(entity).is_ok() {
+                        let liquid_sound = sound_for_liquid_transition(
+                            previous_liquid.0,
+                            previous_liquid.1,
+                            outcome.result.water_level,
+                            outcome.result.water_type,
+                            walker.state.origin,
+                        );
                         for &touched in &walker.touched {
                             if solid.is_player_entity(touched) {
                                 continue;
@@ -153,6 +168,9 @@ pub(crate) fn step_walking_players(world: &mut World) {
                         }
                         if let Some(mut lt) = world.get_mut::<LastTick>(entity) {
                             lt.0 = Some(outcome);
+                        }
+                        if let Some(sound) = liquid_sound {
+                            world.resource_mut::<Outbox>().sounds.push(sound);
                         }
                     }
                 }

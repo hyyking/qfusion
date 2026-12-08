@@ -57,8 +57,8 @@ pub enum WeaponState {
     SwitchingDown,
 }
 
-/// Weapon ownership, ammunition, timed powerups, and the weapon transition
-/// state for one player.
+/// Weapon ownership, ammunition, timed powerups, per-weapon refire timers, and
+/// the weapon transition state for one player.
 ///
 /// Fixed arrays are indexed by [`WeaponId::index`].  The state machine uses
 /// millisecond timers and is advanced explicitly by [`Inventory::tick`].
@@ -71,6 +71,7 @@ pub struct Inventory {
     pub(crate) pending: Option<WeaponId>,
     pub(crate) state: WeaponState,
     pub(crate) state_ms: u32,
+    pub(crate) refire_remaining_ms: [u32; WEAPON_COUNT],
     pub(crate) infinite_ammo: bool,
 }
 
@@ -84,6 +85,7 @@ impl Default for Inventory {
             pending: None,
             state: WeaponState::Ready,
             state_ms: 0,
+            refire_remaining_ms: [0; WEAPON_COUNT],
             infinite_ammo: false,
         }
     }
@@ -218,6 +220,58 @@ impl Inventory {
         self.state_ms
     }
 
+    /// Returns the remaining refire cooldown for `weapon`.
+    pub fn refire_remaining_ms(&self, weapon: WeaponId) -> u32 {
+        self.refire_remaining_ms[weapon.index()]
+    }
+
+    /// Restores per-weapon refire timers from a serialized inventory.
+    ///
+    /// Timers must fit their weapon definitions and match the active firing
+    /// state, if any.
+    pub fn restore_refire_timers(
+        &mut self,
+        remaining_ms: [u32; WEAPON_COUNT],
+    ) -> Result<(), &'static str> {
+        for (index, weapon) in WeaponId::ALL.into_iter().enumerate() {
+            let remaining = remaining_ms[index];
+            if remaining > weapon.def().refire_ms {
+                return Err("refire timer exceeds weapon duration");
+            }
+            if remaining != 0 && !self.owns(weapon) {
+                return Err("unowned weapon has a refire timer");
+            }
+        }
+
+        match self.state {
+            WeaponState::Ready => {
+                if self.state_ms != 0
+                    || self
+                        .selected
+                        .is_some_and(|weapon| remaining_ms[weapon.index()] != 0)
+                {
+                    return Err("ready weapon has an active refire timer");
+                }
+            }
+            WeaponState::Firing => {
+                let Some(weapon) = self.selected else {
+                    return Err("firing state has no selected weapon");
+                };
+                let remaining = remaining_ms[weapon.index()];
+                if !self.owns(weapon) || remaining == 0 || remaining != self.state_ms {
+                    return Err("selected weapon refire timer does not match firing state");
+                }
+            }
+            _ => {}
+        }
+        if self.selected.is_none() && remaining_ms.iter().any(|&remaining| remaining != 0) {
+            return Err("inventory without a selected weapon has refire timers");
+        }
+
+        self.refire_remaining_ms = remaining_ms;
+        Ok(())
+    }
+
     /// The weapon the player is, or is about to be, holding.
     pub fn target(&self) -> Option<WeaponId> {
         self.pending.or(self.selected)
@@ -232,8 +286,10 @@ impl Inventory {
     /// Enters Firing for the selected weapon's refire time after a shot.
     pub fn begin_refire(&mut self) {
         if let Some(weapon) = self.selected {
+            let refire_ms = weapon.def().refire_ms;
+            self.refire_remaining_ms[weapon.index()] = refire_ms;
             self.state = WeaponState::Firing;
-            self.state_ms = weapon.def().refire_ms;
+            self.state_ms = refire_ms;
         }
     }
 
@@ -287,9 +343,21 @@ impl Inventory {
             .is_some_and(|weapon| self.request_select(weapon))
     }
 
-    /// Advances the weapon timer by one simulation step.
+    /// Advances switch and per-weapon refire timers by one simulation step.
     pub fn tick(&mut self, dt_ms: u32) {
+        for remaining_ms in &mut self.refire_remaining_ms {
+            *remaining_ms = remaining_ms.saturating_sub(dt_ms);
+        }
         if self.state == WeaponState::Ready {
+            return;
+        }
+        if self.state == WeaponState::Firing {
+            self.state_ms = self
+                .selected
+                .map_or(0, |weapon| self.refire_remaining_ms[weapon.index()]);
+            if self.state_ms == 0 {
+                self.state = WeaponState::Ready;
+            }
             return;
         }
         self.state_ms = self.state_ms.saturating_sub(dt_ms);
@@ -304,10 +372,24 @@ impl Inventory {
                     None => {
                         self.selected = None;
                         self.state = WeaponState::Ready;
+                        self.state_ms = 0;
                     }
                 }
             }
-            _ => self.state = WeaponState::Ready,
+            WeaponState::SwitchingUp => {
+                self.state_ms = self
+                    .selected
+                    .map_or(0, |weapon| self.refire_remaining_ms[weapon.index()]);
+                self.state = if self.state_ms == 0 {
+                    WeaponState::Ready
+                } else {
+                    WeaponState::Firing
+                };
+            }
+            _ => {
+                self.state = WeaponState::Ready;
+                self.state_ms = 0;
+            }
         }
     }
 }

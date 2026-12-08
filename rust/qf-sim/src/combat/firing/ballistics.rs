@@ -7,7 +7,7 @@
 
 use qf_math::Vec3;
 
-use super::sweep_targets;
+use super::sweep_targets_with_entity;
 use super::types::{
     CombatTarget, GRENADE_GRAVITY, GRENADE_RESTITUTION, MAX_PROJECTILE_AGE_MS, PlayerInput,
     Projectile, TargetBounds,
@@ -95,16 +95,16 @@ pub fn step_projectile(
     world: &dyn PmoveWorld,
     dt_ms: u32,
 ) -> ProjectileStepOutcome {
-    step_projectile_with_impact(projectile, targets, world, dt_ms).0
+    step_projectile_with_entity(projectile, targets, world, dt_ms).0
 }
 
-/// Also reports whether a detonation came from a collision rather than a timeout.
-pub(crate) fn step_projectile_with_impact(
+/// Also reports whether a detonation came from a collision and its hit entity.
+pub(crate) fn step_projectile_with_entity(
     projectile: &mut Projectile,
     targets: &[TargetBounds],
     world: &dyn PmoveWorld,
     dt_ms: u32,
-) -> (ProjectileStepOutcome, bool) {
+) -> (ProjectileStepOutcome, bool, Option<usize>) {
     let dt = dt_ms as f32 / 1000.0;
     let def = projectile.weapon.def();
     let grenade = projectile.weapon == WeaponId::GrenadeLauncher;
@@ -113,13 +113,15 @@ pub(crate) fn step_projectile_with_impact(
         projectile.velocity[2] -= GRENADE_GRAVITY * dt;
     }
     let end = projectile.origin + projectile.velocity * dt;
-    let hit = sweep_targets(
+    let hit = sweep_targets_with_entity(
         targets,
         world,
         CombatTarget::Player(projectile.owner),
         projectile.origin,
         end,
     );
+    let mover = hit.entity;
+    let hit = hit.hit;
     let direction = projectile.velocity.normalized_or(Vec3::Z);
     if hit.fraction < 1.0 {
         if hit.victim.is_none() && grenade {
@@ -136,6 +138,7 @@ pub(crate) fn step_projectile_with_impact(
                     victim: hit.victim,
                 },
                 true,
+                mover,
             );
         }
     } else {
@@ -155,8 +158,9 @@ pub(crate) fn step_projectile_with_impact(
                 victim: None,
             },
             false,
+            None,
         )
     } else {
-        (ProjectileStepOutcome::Alive, false)
+        (ProjectileStepOutcome::Alive, false, None)
     }
 }

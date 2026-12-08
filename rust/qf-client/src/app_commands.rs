@@ -27,7 +27,10 @@ impl App {
             active.audio_init_data(),
             self.audio_settings.master_volume,
         ) {
-            Ok(audio) => self.audio = Some(audio),
+            Ok(mut audio) => {
+                audio.set_reverb_amount(self.audio_settings.reverb_amount);
+                self.audio = Some(audio);
+            }
             Err(error) => tracing::warn!(%error, "audio unavailable (press B to retry)"),
         }
     }
@@ -241,7 +244,28 @@ impl App {
         }
     }
 
-    /// Save a pending volume change; retain it for retry if saving fails.
+    /// Apply a reverb-amount change and persist it after keyboard or pointer interaction.
+    pub(crate) fn set_reverb_amount(&mut self, amount: f32) {
+        if !amount.is_finite() {
+            tracing::warn!(amount, "invalid reverb amount ignored");
+            return;
+        }
+        let amount = amount.clamp(0.0, 1.0);
+        self.ui.menu.set_reverb_amount(amount);
+        if self.audio_settings.reverb_amount == amount {
+            return;
+        }
+        self.audio_settings.reverb_amount = amount;
+        self.audio_settings_dirty = true;
+        if let Some(audio) = &mut self.audio {
+            audio.set_reverb_amount(amount);
+        }
+        if !self.ui.menu.is_dragging_slider() {
+            self.save_audio_settings();
+        }
+    }
+
+    /// Save pending audio changes; retain them for retry if saving fails.
     pub(crate) fn save_audio_settings(&mut self) {
         if !self.audio_settings_dirty {
             return;
@@ -444,7 +468,7 @@ impl App {
             }
             FrontendCommand::RescanMaps => {
                 if self.frontend_visible && self.renderer.is_some() {
-                    self.refresh_frontend_assets();
+                    self.reload_frontend_assets();
                 }
                 self.frontend.start_catalog();
                 self.start_font_lookup();
@@ -566,8 +590,10 @@ impl App {
                 }
                 ClientCommand::OpenSoundSettings => {
                     self.settings_submenu = self.settings_visible();
-                    self.ui
-                        .open_sound_settings(self.audio_settings.master_volume);
+                    self.ui.open_sound_settings_with_reverb(
+                        self.audio_settings.master_volume,
+                        self.audio_settings.reverb_amount,
+                    );
                     self.ui.menu.set_dim_background(!self.frontend_visible);
                     self.lobby_menu_open = false;
                     self.team_menu_open = false;
@@ -683,11 +709,11 @@ impl App {
                     }
                 }
                 ClientCommand::SetFov(value) => {
-                    if value.is_finite() && value > 1.0 && value < 179.0 {
+                    if (2..=178).contains(&value) {
                         self.input.fov = value;
                         self.options.fov = value;
                         if let Some(renderer) = &mut self.renderer {
-                            renderer.set_fov_x(value);
+                            renderer.set_fov_x(f32::from(value));
                         }
                         if self.settings_visible() {
                             self.ui.menu.set_slider_value(ClientCommand::SetFov(value));
@@ -697,6 +723,7 @@ impl App {
                     }
                 }
                 ClientCommand::SetMasterVolume(value) => self.set_master_volume(value),
+                ClientCommand::SetReverbAmount(value) => self.set_reverb_amount(value),
                 ClientCommand::PlayTestSound => self.play_sound(),
                 ClientCommand::ToggleRecording => {
                     if self.session.latest().recording {
@@ -845,7 +872,7 @@ mod tests {
     use crate::ui::MenuKey;
 
     #[test]
-    fn volume_slider_changes_persist_without_an_audio_device_and_flush_on_shutdown() {
+    fn sound_sliders_persist_without_an_audio_device_and_flush_on_shutdown() {
         let action =
             crate::cli::parse_args_from(["--connect".to_owned(), "127.0.0.1:12345".to_owned()])
                 .unwrap();
@@ -863,13 +890,22 @@ mod tests {
         ));
         app.audio_settings_path = Some(path.clone());
         app.audio_settings = AudioSettings::default();
-        app.ui.open_sound_settings(app.audio_settings.master_volume);
+        app.ui.open_sound_settings_with_reverb(
+            app.audio_settings.master_volume,
+            app.audio_settings.reverb_amount,
+        );
         let Some(ClientCommand::SetMasterVolume(volume)) = app.ui.key(MenuKey::Left) else {
             panic!("slider did not produce a volume change");
         };
         app.set_master_volume(volume);
         assert!(app.audio.is_none());
         assert_eq!(AudioSettings::load(&path).0.master_volume, 0.75);
+        app.ui.menu.set_selected(1);
+        let Some(ClientCommand::SetReverbAmount(reverb_amount)) = app.ui.key(MenuKey::Left) else {
+            panic!("slider did not produce a reverb change");
+        };
+        app.set_reverb_amount(reverb_amount);
+        assert_eq!(AudioSettings::load(&path).0.reverb_amount, 0.95);
 
         app.audio_settings_path = Some(path.join("audio.toml"));
         app.set_master_volume(0.65);
@@ -884,6 +920,7 @@ mod tests {
         assert!(!app.audio_settings_dirty);
         assert!(app.command_notice.is_none());
         assert_eq!(AudioSettings::load(&path).0.master_volume, 0.65);
+        assert_eq!(AudioSettings::load(&path).0.reverb_amount, 0.95);
 
         let screen = Screen {
             width: 1000.0,
@@ -903,10 +940,15 @@ mod tests {
         assert!(!app.ui.menu.is_dragging_slider());
         assert_eq!(AudioSettings::load(&path).0.master_volume, dragged);
         assert!(!app.audio_settings_dirty);
-        app.ui.open_sound_settings(dragged);
+        app.ui
+            .open_sound_settings_with_reverb(dragged, app.audio_settings.reverb_amount);
         assert_eq!(
             app.ui.menu.items()[0].action,
             ClientCommand::SetMasterVolume(dragged)
+        );
+        assert_eq!(
+            app.ui.menu.items()[1].action,
+            ClientCommand::SetReverbAmount(0.95)
         );
         drop(app);
         std::fs::remove_file(path).unwrap();

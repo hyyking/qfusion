@@ -28,21 +28,42 @@ pub struct Hit {
     pub victim: Option<CombatTarget>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HitWithEntity {
+    pub hit: Hit,
+    pub entity: Option<usize>,
+}
+
 /// Sweeps a box segment through world geometry and reports a miss or solid hit.
 ///
 /// It never checks target bounds.  A full-length trace returns `point == end`;
 /// otherwise `point` comes from the Pmove trace and `victim` remains `None`.
 pub fn sweep_world(world: &dyn PmoveWorld, start: Vec3, mins: Vec3, maxs: Vec3, end: Vec3) -> Hit {
+    sweep_world_with_entity(world, start, mins, maxs, end).hit
+}
+
+pub(crate) fn sweep_world_with_entity(
+    world: &dyn PmoveWorld,
+    start: Vec3,
+    mins: Vec3,
+    maxs: Vec3,
+    end: Vec3,
+) -> HitWithEntity {
     let trace = world.trace(start, mins, maxs, end, CONTENTS_SOLID);
-    Hit {
-        fraction: trace.fraction,
-        point: if trace.fraction >= 1.0 {
-            end
-        } else {
-            trace.end_position
+    HitWithEntity {
+        hit: Hit {
+            fraction: trace.fraction,
+            point: if trace.fraction >= 1.0 {
+                end
+            } else {
+                trace.end_position
+            },
+            normal: trace.plane_normal,
+            victim: None,
         },
-        normal: trace.plane_normal,
-        victim: None,
+        entity: (trace.fraction < 1.0)
+            .then(|| usize::try_from(trace.entity).ok())
+            .flatten(),
     }
 }
 
@@ -96,17 +117,30 @@ pub fn sweep_targets(
     start: Vec3,
     end: Vec3,
 ) -> Hit {
-    let mut hit = sweep_world(world, start, Vec3::ZERO, Vec3::ZERO, end);
+    sweep_targets_with_entity(targets, world, ignore, start, end).hit
+}
+
+pub(crate) fn sweep_targets_with_entity(
+    targets: &[TargetBounds],
+    world: &dyn PmoveWorld,
+    ignore: CombatTarget,
+    start: Vec3,
+    end: Vec3,
+) -> HitWithEntity {
+    let mut hit = sweep_world_with_entity(world, start, Vec3::ZERO, Vec3::ZERO, end);
     visit_target_hits(
         targets,
         ignore,
         start,
         end,
-        hit.fraction,
+        hit.hit.fraction,
         0.0,
         |candidate| {
-            if candidate.fraction < hit.fraction {
-                hit = candidate;
+            if candidate.fraction < hit.hit.fraction {
+                hit = HitWithEntity {
+                    hit: candidate,
+                    entity: None,
+                };
             }
         },
     );
@@ -128,16 +162,29 @@ pub fn sweep_penetrating_targets(
     end: Vec3,
     target_pad: f32,
 ) -> (Hit, Vec<Hit>) {
+    let (terminal, hits) =
+        sweep_penetrating_targets_with_entity(targets, world, ignore, start, end, target_pad);
+    (terminal.hit, hits)
+}
+
+pub(crate) fn sweep_penetrating_targets_with_entity(
+    targets: &[TargetBounds],
+    world: &dyn PmoveWorld,
+    ignore: CombatTarget,
+    start: Vec3,
+    end: Vec3,
+    target_pad: f32,
+) -> (HitWithEntity, Vec<Hit>) {
     let trace_mins = Vec3::splat(-target_pad);
     let trace_maxs = Vec3::splat(target_pad);
-    let terminal = sweep_world(world, start, trace_mins, trace_maxs, end);
+    let terminal = sweep_world_with_entity(world, start, trace_mins, trace_maxs, end);
     let mut hits = Vec::new();
     visit_target_hits(
         targets,
         ignore,
         start,
         end,
-        terminal.fraction,
+        terminal.hit.fraction,
         target_pad,
         |hit| hits.push(hit),
     );

@@ -129,6 +129,14 @@ pub const SOUND_JUMPPAD: &str = qf_content::assets::paths::sounds::JUMPPAD;
 pub const SOUND_LAUNCHPAD: &str = qf_content::assets::paths::sounds::LAUNCHPAD;
 /// Failed wall-jump sound asset path.
 pub const SOUND_WALLJUMP_FAILED: &str = qf_content::assets::paths::sounds::WALLJUMP_FAILED;
+/// Water-entry sound asset path.
+pub const SOUND_WATER_IN: &str = qf_content::assets::paths::sounds::WATER_IN;
+/// Water-exit sound asset path.
+pub const SOUND_WATER_OUT: &str = qf_content::assets::paths::sounds::WATER_OUT;
+/// Lava-entry sound asset path.
+pub const SOUND_LAVA_IN: &str = qf_content::assets::paths::sounds::LAVA_IN;
+/// Lava-exit sound asset path.
+pub const SOUND_LAVA_OUT: &str = qf_content::assets::paths::sounds::LAVA_OUT;
 
 /// Local weapon-switch sound asset path.
 pub const SOUND_WEAPON_SWITCH: &str = qf_content::assets::paths::sounds::WEAPON_SWITCH;

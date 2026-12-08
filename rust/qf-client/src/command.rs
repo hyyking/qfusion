@@ -149,10 +149,12 @@ pub enum ClientCommand {
     AdjustSensitivity(f32),
     /// Set mouse-look sensitivity to a positive finite value.
     SetSensitivity(f32),
-    /// Set the horizontal camera FOV in degrees.
-    SetFov(f32),
+    /// Set the horizontal camera FOV to this whole number of degrees.
+    SetFov(u8),
     /// Set the master sound gain between `0.0` and `1.0`.
     SetMasterVolume(f32),
+    /// Set the raycast-derived reverb amount between `0.0` and `1.0`.
+    SetReverbAmount(f32),
     /// Initialize or play the test menu sound.
     PlayTestSound,
     /// Start or stop movement recording.

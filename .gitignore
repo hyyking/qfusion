@@ -46,3 +46,5 @@ tags
 .vscode/settings.json
 build
 *.blend*
+tools
+*.jsonl

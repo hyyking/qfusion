@@ -2,7 +2,7 @@
 
 ## Authority and launch
 
-Bomb and Defuse runs as a `qf-server` gametype over `qf-sim`; the client is a networked presentation/input endpoint. A local `qf-client <MAP>` still starts a separate server process and then connects through QFNP v6. The default dedicated server mode is Bomb. Its script-defined map filter is `mode_tag=bomb`, team-based, no map pickups, and a five-player team limit.
+Bomb and Defuse runs as a `qf-server` gametype over `qf-sim`; the client is a networked presentation/input endpoint. A local `qf-client <MAP>` still starts a separate server process and then connects through QFNP v7. The default dedicated server mode is Bomb. Its script-defined map filter is `mode_tag=bomb`, team-based, no map pickups, and a five-player team limit.
 
 The server-side rule and option source is [`qf-server/scripts/gametypes/bomb.rhai`](../qf-server/scripts/gametypes/bomb.rhai). The client receives the gametype HUD and events from the active session; it does not own round timers or objective state.
 

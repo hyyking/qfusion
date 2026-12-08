@@ -79,7 +79,7 @@ fn two_live_clients_render_remote_player_occlusion_and_visibility_controls() {
         "GPU fixture qf-server startup: {:.3}s until READY",
         server_start.elapsed().as_secs_f64()
     );
-    let peer = qf_client::session::local_server::parse_ready_line(&ready)
+    let peer = qf_client::session::local_server::startup::parse_ready_line(&ready)
         .expect("GPU fixture server READY line is parseable")
         .bind_addr;
 
@@ -351,7 +351,7 @@ fn remote_bomb_screenshots_capture_a_waiting_server_with_and_without_hud() {
         .unwrap_or_else(|error| {
             panic!("real Bomb fixture qf-server did not become ready: {error}")
         });
-    let peer = qf_client::session::local_server::parse_ready_line(&ready)
+    let peer = qf_client::session::local_server::startup::parse_ready_line(&ready)
         .expect("Bomb fixture server READY line is parseable")
         .bind_addr;
 

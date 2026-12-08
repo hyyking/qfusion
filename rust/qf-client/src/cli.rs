@@ -9,8 +9,8 @@
 //! Local runs start a managed qf-server, and remote runs connect directly to an existing server.
 //! `--entry` overrides PK3 BSP entry selection; otherwise PK3 loading auto-selects only an unambiguous `maps/*.bsp`.
 //! `--sensitivity` is a positive finite multiplier (default
-//! [`crate::cli::DEFAULT_SENSITIVITY`]), and `--fov` is a finite horizontal field of view
-//! strictly between 1 and 179 degrees.
+//! [`crate::cli::DEFAULT_SENSITIVITY`]), and `--fov` is a whole horizontal field of view from
+//! 2 through 178 degrees.
 //!
 //! Screenshot vectors are comma-separated finite `[x, y, z]` values, `--shot-size` is
 //! `WIDTHxHEIGHT` with nonzero dimensions, and each shot override requires `--screenshot`.
@@ -108,8 +108,8 @@ pub struct CliOptions {
     pub hud_override: Option<String>,
     /// Start the window in borderless fullscreen.
     pub fullscreen: bool,
-    /// Horizontal camera field of view in degrees.
-    pub fov: f32,
+    /// Whole-number horizontal camera field of view in degrees, from 2 through 178.
+    pub fov: u8,
 }
 
 /// Result of parsing the normal process arguments.
@@ -179,7 +179,7 @@ struct CliArgs {
     fullscreen: bool,
 
     #[arg(long, value_name = "DEGREES", value_parser = parse_fov)]
-    fov: Option<f32>,
+    fov: Option<u8>,
 
     #[arg(long, value_name = "FILE")]
     record: Option<PathBuf>,
@@ -298,7 +298,7 @@ pub fn parse_args_from<I: IntoIterator<Item = String>>(args: I) -> Result<CliAct
                 }),
                 hud_override: cli.hud,
                 fullscreen: cli.fullscreen,
-                fov: cli.fov.unwrap_or(qf_render::camera::DEFAULT_FOV_X),
+                fov: cli.fov.unwrap_or(qf_render::camera::DEFAULT_FOV_X as u8),
             }))
         }
         Err(error) => match error.kind() {
@@ -377,12 +377,15 @@ fn parse_sensitivity(value: &str) -> Result<f32, String> {
         .ok_or_else(|| "--sensitivity requires a positive number".into())
 }
 
-fn parse_fov(value: &str) -> Result<f32, String> {
-    value
-        .parse::<f32>()
+fn parse_fov(value: &str) -> Result<u8, String> {
+    let value = value
+        .parse::<f64>()
         .ok()
-        .filter(|value| value.is_finite() && *value > 1.0 && *value < 179.0)
-        .ok_or_else(|| "--fov requires horizontal degrees between 1 and 179".into())
+        .filter(|value| value.is_finite() && value.fract() == 0.0 && (2.0..=178.0).contains(value))
+        .ok_or_else(|| {
+            "--fov requires a whole horizontal degree value between 2 and 178".to_owned()
+        })?;
+    Ok(value as u8)
 }
 
 fn parse_triple(value: &str, flag: &str) -> Result<[f32; 3], String> {
@@ -465,7 +468,7 @@ mod tests {
         assert_eq!(options.team, None);
         assert_eq!(options.gametype, GametypeKind::Bomb);
         assert_eq!(options.sensitivity, DEFAULT_SENSITIVITY);
-        assert_eq!(options.fov, qf_render::camera::DEFAULT_FOV_X);
+        assert_eq!(options.fov, qf_render::camera::DEFAULT_FOV_X as u8);
     }
 
     #[test]
@@ -518,7 +521,7 @@ mod tests {
         assert_eq!(options.record_path, Some(PathBuf::from("run.qfrec")));
         assert_eq!(options.hud_override.as_deref(), Some("custom"));
         assert!(options.fullscreen);
-        assert_eq!(options.fov, 90.0);
+        assert_eq!(options.fov, 90);
         let shot = options.screenshot.unwrap();
         assert_eq!(shot.eye, Some([1.0, 2.0, 3.0]));
         assert_eq!(shot.angles, Some([10.0, 20.0, 30.0]));
@@ -713,7 +716,8 @@ mod tests {
         for value in ["0", "-1", "NaN", "inf"] {
             assert!(parse(&["map.bsp", "--sensitivity", value]).is_err());
         }
-        for value in ["1", "179", "NaN", "inf"] {
+        assert!(parse(&["map.bsp", "--fov", "90.0"]).is_ok());
+        for value in ["1", "1.5", "179", "90.5", "NaN", "inf"] {
             assert!(parse(&["map.bsp", "--fov", value]).is_err());
         }
         for value in ["1,2", "1,2,NaN", "1,2,3,4"] {

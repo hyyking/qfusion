@@ -144,10 +144,12 @@ impl SliderRange {
 
 fn slider_range(action: &UiAction) -> Option<SliderRange> {
     let (min, max, pointer_step, key_step) = match action {
-        UiAction::SetMasterVolume(value) if value.is_finite() => (0.0, 1.0, 0.01, 0.05),
-        UiAction::SetFov(value) if value.is_finite() => {
-            (value.min(2.0), value.max(178.0), 0.1, 5.0)
+        UiAction::SetMasterVolume(value) | UiAction::SetReverbAmount(value)
+            if value.is_finite() =>
+        {
+            (0.0, 1.0, 0.01, 0.05)
         }
+        UiAction::SetFov(_) => (2.0, 178.0, 1.0, 5.0),
         UiAction::SetSensitivity(value) if value.is_finite() && *value > 0.0 => (
             value.min(crate::input::MIN_SENSITIVITY),
             SENSITIVITY_SLIDER_MAX,
@@ -168,8 +170,9 @@ fn slider_range(action: &UiAction) -> Option<SliderRange> {
 fn slider_value(action: &UiAction) -> Option<f32> {
     match action {
         UiAction::SetMasterVolume(value)
-        | UiAction::SetFov(value)
+        | UiAction::SetReverbAmount(value)
         | UiAction::SetSensitivity(value) => Some(*value),
+        UiAction::SetFov(value) => Some(f32::from(*value)),
         UiAction::Frontend(FrontendCommand::SetBots(value)) => Some(f32::from(*value)),
         _ => None,
     }
@@ -178,7 +181,8 @@ fn slider_value(action: &UiAction) -> Option<f32> {
 fn slider_action(action: &UiAction, value: f32) -> Option<UiAction> {
     match action {
         UiAction::SetMasterVolume(_) => Some(UiAction::SetMasterVolume(value)),
-        UiAction::SetFov(_) => Some(UiAction::SetFov(value)),
+        UiAction::SetReverbAmount(_) => Some(UiAction::SetReverbAmount(value)),
+        UiAction::SetFov(_) => Some(UiAction::SetFov(value.round().clamp(2.0, 178.0) as u8)),
         UiAction::SetSensitivity(_) => Some(UiAction::SetSensitivity(value)),
         UiAction::Frontend(FrontendCommand::SetBots(_)) => Some(UiAction::Frontend(
             FrontendCommand::SetBots(value.round().clamp(0.0, 63.0) as u8),
@@ -189,8 +193,10 @@ fn slider_action(action: &UiAction, value: f32) -> Option<UiAction> {
 
 fn slider_value_label(action: &UiAction) -> Option<String> {
     match action {
-        UiAction::SetMasterVolume(value) => Some(format!("{}%", (value * 100.0).round() as u32)),
-        UiAction::SetFov(value) => Some(format!("{value:.1}")),
+        UiAction::SetMasterVolume(value) | UiAction::SetReverbAmount(value) => {
+            Some(format!("{}%", (value * 100.0).round() as u32))
+        }
+        UiAction::SetFov(value) => Some(value.to_string()),
         UiAction::SetSensitivity(value) => Some(format!("{value:.1}")),
         UiAction::Frontend(FrontendCommand::SetBots(value)) => Some(value.to_string()),
         _ => None,
@@ -201,6 +207,7 @@ fn same_slider_kind(left: &UiAction, right: &UiAction) -> bool {
     matches!(
         (left, right),
         (UiAction::SetMasterVolume(_), UiAction::SetMasterVolume(_))
+            | (UiAction::SetReverbAmount(_), UiAction::SetReverbAmount(_))
             | (UiAction::SetFov(_), UiAction::SetFov(_))
             | (UiAction::SetSensitivity(_), UiAction::SetSensitivity(_))
             | (
@@ -450,13 +457,24 @@ impl Menu {
         )
     }
 
-    /// Build the sound settings menu with a master-volume slider.
+    /// Build the sound settings menu with a master-volume slider and default reverb amount.
     pub fn sound_settings(volume: f32) -> Self {
+        Self::sound_settings_with_reverb(volume, crate::config::audio::DEFAULT_REVERB_AMOUNT)
+    }
+
+    /// Build the sound settings menu with master-volume and reverb sliders.
+    pub fn sound_settings_with_reverb(volume: f32, reverb_amount: f32) -> Self {
         let volume = if volume.is_finite() {
             volume.clamp(0.0, 1.0)
         } else {
             tracing::warn!(volume, "invalid master volume for sound settings");
             qf_audio::system::DEFAULT_MASTER_VOLUME
+        };
+        let reverb_amount = if reverb_amount.is_finite() {
+            reverb_amount.clamp(0.0, 1.0)
+        } else {
+            tracing::warn!(reverb_amount, "invalid reverb amount for sound settings");
+            crate::config::audio::DEFAULT_REVERB_AMOUNT
         };
         Self::new(
             "SOUND SETTINGS",
@@ -464,6 +482,10 @@ impl Menu {
                 MenuItem {
                     label: "VOLUME".into(),
                     action: UiAction::SetMasterVolume(volume),
+                },
+                MenuItem {
+                    label: "REVERB".into(),
+                    action: UiAction::SetReverbAmount(reverb_amount),
                 },
                 MenuItem {
                     label: "BACK".into(),
@@ -739,6 +761,11 @@ impl Menu {
     /// Update any displayed master-volume slider without emitting an action.
     pub(crate) fn set_master_volume(&mut self, volume: f32) {
         self.set_slider_value(UiAction::SetMasterVolume(volume));
+    }
+
+    /// Update the displayed reverb slider without emitting an action.
+    pub(crate) fn set_reverb_amount(&mut self, amount: f32) {
+        self.set_slider_value(UiAction::SetReverbAmount(amount));
     }
 
     /// Update a displayed slider value without emitting an action or ending a pointer drag.
@@ -1218,8 +1245,7 @@ fn adjusted_action(action: &UiAction, direction: i8) -> Option<UiAction> {
             Some(UiAction::Frontend(FrontendCommand::AdjustBots(direction)))
         }
         UiAction::SetFov(value) => {
-            let next =
-                (*value + f32::from(direction) * 5.0).clamp(value.min(2.0), value.max(178.0));
+            let next = (i16::from(*value) + i16::from(direction) * 5).clamp(2, 178) as u8;
             (next != *value).then_some(UiAction::SetFov(next))
         }
         UiAction::SetSensitivity(value) => {
@@ -1509,13 +1535,27 @@ mod tests {
     }
 
     #[test]
+    fn reverb_slider_click_emits_a_bounded_amount() {
+        let mut menu = Menu::sound_settings_with_reverb(0.8, 1.0);
+        menu.open();
+        let (_, rows) = menu.layout(&SCREEN);
+        let track = slider_bounds(&rows[1]);
+        let y = rows[1].y + rows[1].h * 0.5;
+
+        assert_eq!(
+            menu.click(&SCREEN, [track.x + track.w * 0.4, y]),
+            Some(UiAction::SetReverbAmount(0.4))
+        );
+    }
+
+    #[test]
     fn settings_sliders_adjust_and_display_the_current_values() {
         let mut menu = Menu::new(
             "SETTINGS",
             vec![
                 MenuItem {
                     label: "FIELD OF VIEW".into(),
-                    action: UiAction::SetFov(90.5),
+                    action: UiAction::SetFov(90),
                 },
                 MenuItem {
                     label: "SENSITIVITY".into(),
@@ -1530,7 +1570,7 @@ mod tests {
         menu.open();
         assert_eq!(
             slider_value_label(&menu.items[0].action).as_deref(),
-            Some("90.5")
+            Some("90")
         );
         assert_eq!(
             slider_value_label(&menu.items[1].action).as_deref(),
@@ -1545,8 +1585,15 @@ mod tests {
         let y = |row: &Bounds| row.y + row.h * 0.5;
         let fov_track = slider_bounds(&rows[0]);
         assert_eq!(
+            menu.click(&SCREEN, [fov_track.x + fov_track.w / 3.0, y(&rows[0])]),
+            Some(UiAction::SetFov(61))
+        );
+        menu.pointer_up();
+        let (_, rows) = menu.layout(&SCREEN);
+        let fov_track = slider_bounds(&rows[0]);
+        assert_eq!(
             menu.click(&SCREEN, [fov_track.x + fov_track.w, y(&rows[0])]),
-            Some(UiAction::SetFov(178.0))
+            Some(UiAction::SetFov(178))
         );
         menu.pointer_up();
 
@@ -1570,8 +1617,8 @@ mod tests {
     }
 
     #[test]
-    fn volume_slider_keyboard_adjusts_and_clamps_without_activating() {
-        let mut menu = Menu::sound_settings(0.8);
+    fn sound_sliders_keyboard_adjust_and_clamp_without_activating() {
+        let mut menu = Menu::sound_settings_with_reverb(0.8, 0.5);
         menu.open();
         assert_eq!(menu.key(MenuKey::Activate), None);
         assert_eq!(
@@ -1594,7 +1641,30 @@ mod tests {
             Some(UiAction::SetMasterVolume(1.0))
         );
         assert_eq!(menu.key(MenuKey::Right), None);
+
         menu.set_selected(1);
+        assert_eq!(
+            menu.key(MenuKey::Left),
+            Some(UiAction::SetReverbAmount(0.45))
+        );
+        assert_eq!(
+            menu.key(MenuKey::Right),
+            Some(UiAction::SetReverbAmount(0.5))
+        );
+        menu.set_reverb_amount(0.01);
+        assert_eq!(
+            menu.key(MenuKey::Left),
+            Some(UiAction::SetReverbAmount(0.0))
+        );
+        assert_eq!(menu.key(MenuKey::Left), None);
+        menu.set_reverb_amount(0.99);
+        assert_eq!(
+            menu.key(MenuKey::Right),
+            Some(UiAction::SetReverbAmount(1.0))
+        );
+        assert_eq!(menu.key(MenuKey::Right), None);
+
+        menu.set_selected(2);
         assert_eq!(menu.key(MenuKey::Right), None);
         assert_eq!(menu.key(MenuKey::Activate), Some(UiAction::BackToPause));
     }
@@ -1851,7 +1921,7 @@ mod tests {
             vec![
                 MenuItem {
                     label: "FOV".into(),
-                    action: UiAction::SetFov(1.5),
+                    action: UiAction::SetFov(2),
                 },
                 MenuItem {
                     label: "SENSITIVITY".into(),

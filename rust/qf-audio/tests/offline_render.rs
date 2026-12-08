@@ -1,11 +1,14 @@
-//! Headless end-to-end render: engine events -> AudioSystem -> mixer -> PCM, no device.
+//! Headless end-to-end render: async asset requests -> mixer -> PCM, no device.
 //! Uses the Warsow install for real ogg/wav content and skips when it is absent
 //! (override the location with `QF_BASEWSW`).
 
 use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use qf_audio::AudioSystem;
-use qf_audio::mixer;
+use qf_audio::mixer::{self, Mixer};
+use qf_audio::system::{AudioCompletion, AudioCompletionOutcome, AudioRequestId};
 use qf_content::bsp::entities::parse_entities;
 use qf_content::vfs::Vfs;
 use qf_sim::sound::{
@@ -27,44 +30,104 @@ fn game_vfs() -> Option<Vfs> {
 }
 
 fn peak(samples: &[f32]) -> f32 {
-    samples.iter().fold(0.0, |m, s| m.max(s.abs()))
+    samples
+        .iter()
+        .fold(0.0, |maximum, sample| maximum.max(sample.abs()))
+}
+
+fn wait_for(
+    audio: &mut AudioSystem,
+    mixer: &mut Mixer,
+    request_id: AudioRequestId,
+) -> AudioCompletion {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let completions = audio.poll_completions();
+        mixer.render(&mut [0.0; 2]);
+        if let Some(completion) = completions
+            .into_iter()
+            .find(|completion| completion.request_id == request_id)
+        {
+            return completion;
+        }
+        assert!(Instant::now() < deadline, "audio request timed out");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn preload<I, N>(audio: &mut AudioSystem, mixer: &mut Mixer, names: I) -> AudioCompletion
+where
+    I: IntoIterator<Item = N>,
+    N: AsRef<str>,
+{
+    let id = audio.request_preload(names).expect("preload is queued");
+    wait_for(audio, mixer, id)
+}
+
+fn dispatch(audio: &mut AudioSystem, mixer: &mut Mixer, events: &[SoundEvent]) {
+    for event in events {
+        if let Some(id) = audio.request_event(event).expect("sound request is queued") {
+            let completion = wait_for(audio, mixer, id);
+            assert!(
+                !matches!(completion.outcome, AudioCompletionOutcome::Failed(_)),
+                "sound request failed: {completion:?}"
+            );
+        }
+    }
 }
 
 #[test]
 fn real_content_renders_and_pans() {
     let Some(vfs) = game_vfs() else { return };
     let (handle, mut mixer) = mixer::create(RATE);
-    let mut audio = AudioSystem::new(handle, vfs);
-    audio.preload_builtin();
-    let reports = audio.take_reports();
-    // tele_out ships in no stock pk3; it must be reported, never substituted.
+    let mut audio = AudioSystem::new(handle, vfs).expect("audio worker starts");
+    let preload = audio.request_preload_builtin().expect("preload is queued");
+    let completion = wait_for(&mut audio, &mut mixer, preload);
+    let AudioCompletionOutcome::Preloaded { .. } = completion.outcome else {
+        panic!("unexpected preload result: {completion:?}");
+    };
     assert!(
-        reports.len() == 1 && reports[0].contains("tele_out"),
-        "unexpected reports: {reports:#?}"
+        completion.diagnostics.len() == 1 && completion.diagnostics[0].contains("tele_out"),
+        "unexpected reports: {:#?}",
+        completion.diagnostics
     );
 
     audio.set_listener(qf_math::Vec3::ZERO, 0.0);
-    audio.handle_event(&SoundEvent::Play {
-        sound: SoundName::Player(PlayerSound::Dash),
-        position: SoundPosition::Local,
-        volume: 1.0,
-        channel: SoundChannel::Body,
-    });
+    let id = audio
+        .request_event(&SoundEvent::Play {
+            sound: SoundName::Player(PlayerSound::Dash),
+            position: SoundPosition::Local,
+            volume: 1.0,
+            channel: SoundChannel::Body,
+        })
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        wait_for(&mut audio, &mut mixer, id).outcome,
+        AudioCompletionOutcome::OneShotStarted { .. }
+    ));
     let mut out = vec![0.0; RATE as usize / 10 * 2];
     mixer.render(&mut out);
     assert!(peak(&out) > 0.01, "decoded ogg is audible");
-    mixer.render(&mut vec![0.0; RATE as usize * 4]); // let the dash finish
+    mixer.render(&mut vec![0.0; RATE as usize * 4]);
     assert_eq!(mixer.active_voices(), 0);
 
-    audio.handle_event(&SoundEvent::Play {
-        sound: SoundName::Path("sounds/world/tele_in".into()),
-        position: SoundPosition::World {
-            origin: qf_math::Vec3::new(0.0, -400.0, 0.0),
-            attenuation: ATTN_IDLE,
-        },
-        volume: 1.0,
-        channel: SoundChannel::Auto,
-    });
+    let id = audio
+        .request_event(&SoundEvent::Play {
+            sound: SoundName::Path("sounds/world/tele_in".into()),
+            position: SoundPosition::World {
+                origin: qf_math::Vec3::new(0.0, -400.0, 0.0),
+                attenuation: ATTN_IDLE,
+            },
+            volume: 1.0,
+            channel: SoundChannel::Auto,
+        })
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        wait_for(&mut audio, &mut mixer, id).outcome,
+        AudioCompletionOutcome::OneShotStarted { .. }
+    ));
     let mut out = vec![0.0; RATE as usize / 4 * 2];
     mixer.render(&mut out);
     let left: Vec<f32> = out.iter().step_by(2).copied().collect();
@@ -88,30 +151,43 @@ fn speaker_names_resolve_and_ambient_loop_runs() {
         .unwrap(),
     );
     let (handle, mut mixer) = mixer::create(RATE);
-    let mut audio = AudioSystem::new(handle, vfs);
-    audio.preload(speakers.speakers.iter().map(|s| s.noise.clone()));
-    assert!(audio.take_reports().is_empty());
-    for event in speakers.initial_events() {
-        audio.handle_event(&event);
-    }
+    let mut audio = AudioSystem::new(handle, vfs).expect("audio worker starts");
+    let preloaded = preload(
+        &mut audio,
+        &mut mixer,
+        speakers
+            .speakers
+            .iter()
+            .map(|speaker| speaker.noise.clone()),
+    );
+    assert!(preloaded.diagnostics.is_empty());
+    dispatch(&mut audio, &mut mixer, &speakers.initial_events());
     audio.set_listener(qf_math::Vec3::new(100.0, 0.0, 0.0), 0.0);
     let mut out = vec![0.0; RATE as usize * 2];
     for _ in 0..30 {
         mixer.render(&mut out);
     }
     assert_eq!(mixer.active_voices(), 1, "loop outlives the sample length");
-    assert!(peak(&out) > 0.0001);
+    assert!(
+        peak(&out) > 0.0001,
+        "ambient loop was silent; peak={} underruns={}",
+        peak(&out),
+        mixer.stats().stream_underruns
+    );
 }
 
 #[test]
-fn missing_content_is_reported() {
+fn missing_content_is_reported_asynchronously() {
     let Some(vfs) = game_vfs() else { return };
-    let (handle, _mixer) = mixer::create(RATE);
-    let mut audio = AudioSystem::new(handle, vfs);
-    audio.preload(["sounds/definitely/missing"]);
-    let reports = audio.take_reports();
-    assert_eq!(reports.len(), 1);
-    assert!(reports[0].contains("not found"));
+    let (handle, mut mixer) = mixer::create(RATE);
+    let mut audio = AudioSystem::new(handle, vfs).expect("audio worker starts");
+    let completion = preload(&mut audio, &mut mixer, ["sounds/definitely/missing"]);
+    assert!(matches!(
+        completion.outcome,
+        AudioCompletionOutcome::Preloaded { loaded: 0 }
+    ));
+    assert_eq!(completion.diagnostics.len(), 1);
+    assert!(completion.diagnostics[0].contains("not found"));
 }
 
 #[test]
@@ -122,12 +198,15 @@ fn weapon_fire_flyby_and_impact_sounds_render_from_real_packs() {
 
     let Some(vfs) = game_vfs() else { return };
     let (handle, mut mixer) = mixer::create(RATE);
-    let mut audio = AudioSystem::new(handle, vfs);
-    audio.preload_builtin();
-    let _ = audio.take_reports();
+    let mut audio = AudioSystem::new(handle, vfs).expect("audio worker starts");
+    let _ = preload(
+        &mut audio,
+        &mut mixer,
+        qf_audio::system::builtin_sound_paths("padpork"),
+    );
     audio.set_listener(Vec3::ZERO, 0.0);
 
-    let mut ws = WeaponSounds::default();
+    let mut sounds = WeaponSounds::default();
     let mut rocket = Projectile {
         id: 1,
         owner: 0,
@@ -136,7 +215,7 @@ fn weapon_fire_flyby_and_impact_sounds_render_from_real_packs() {
         velocity: Vec3::new(1150.0, -400.0, 0.0),
         age_ms: 16,
     };
-    for event in ws.update(
+    let events = sounds.update(
         0,
         None,
         true,
@@ -148,24 +227,20 @@ fn weapon_fire_flyby_and_impact_sounds_render_from_real_packs() {
         }],
         std::slice::from_ref(&rocket),
         0.016,
-    ) {
-        audio.handle_event(&event);
-    }
-    assert!(audio.take_reports().is_empty());
+    );
+    dispatch(&mut audio, &mut mixer, &events);
 
     let mut out = vec![0.0; RATE as usize / 10 * 2];
     mixer.render(&mut out);
     assert!(peak(&out) > 0.01, "rocket fire + fly loop are audible");
 
-    // Move the rocket across the listener and detonate it.
     rocket.origin = Vec3::new(200.0, -200.0, 0.0);
-    for event in ws.update(0, None, false, &[], std::slice::from_ref(&rocket), 0.016) {
-        audio.handle_event(&event);
-    }
+    let events = sounds.update(0, None, false, &[], std::slice::from_ref(&rocket), 0.016);
+    dispatch(&mut audio, &mut mixer, &events);
     mixer.render(&mut out);
     assert!(peak(&out) > 0.005);
 
-    for event in ws.update(
+    let events = sounds.update(
         0,
         None,
         false,
@@ -177,10 +252,42 @@ fn weapon_fire_flyby_and_impact_sounds_render_from_real_packs() {
         }],
         &[],
         0.016,
-    ) {
-        audio.handle_event(&event);
-    }
+    );
+    dispatch(&mut audio, &mut mixer, &events);
     mixer.render(&mut out);
     assert!(peak(&out) > 0.01, "rocket explosion is audible");
-    assert!(audio.take_reports().is_empty());
+}
+
+#[test]
+fn ogg_stream_decodes_incrementally_and_loops() {
+    let Some(vfs) = game_vfs() else { return };
+    let (handle, mut mixer) = mixer::create(RATE);
+    let mut audio = AudioSystem::new(handle, vfs).expect("audio worker starts");
+    let id = audio
+        .request_stream(
+            &SoundName::Path("sounds/weapons/rocket_fly_strong".into()),
+            SoundPosition::Local,
+            1.0,
+            true,
+        )
+        .expect("stream request is queued");
+    assert!(matches!(
+        wait_for(&mut audio, &mut mixer, id).outcome,
+        AudioCompletionOutcome::StreamStarted { .. }
+    ));
+
+    let mut out = vec![0.0; 2048 * 2];
+    for _ in 0..20 {
+        mixer.render(&mut out);
+        thread::sleep(Duration::from_millis(43));
+    }
+    assert!(
+        peak(&out) > 0.0001,
+        "stream was silent; peak={} underruns={}",
+        peak(&out),
+        mixer.stats().stream_underruns
+    );
+    audio.stop_stream(id).unwrap();
+    mixer.render(&mut [0.0; 2]);
+    assert_eq!(mixer.active_voices(), 0);
 }

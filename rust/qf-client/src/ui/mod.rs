@@ -8,6 +8,7 @@
 pub(crate) mod catalog;
 pub(crate) mod font;
 pub(crate) mod frontend;
+pub(crate) mod frontend_assets;
 pub mod loadout;
 pub mod menu;
 pub(crate) mod progress;
@@ -79,10 +80,15 @@ impl UiManager {
         self.menu.open();
     }
 
-    /// Replace the menu with sound settings for the current master volume.
+    /// Replace the menu with sound settings for the current volume and default reverb amount.
     pub fn open_sound_settings(&mut self, volume: f32) {
+        self.open_sound_settings_with_reverb(volume, crate::config::audio::DEFAULT_REVERB_AMOUNT);
+    }
+
+    /// Replace the menu with sound settings for the current volume and reverb amount.
+    pub fn open_sound_settings_with_reverb(&mut self, volume: f32, reverb_amount: f32) {
         self.option_menu_id = None;
-        self.menu = Menu::sound_settings(volume);
+        self.menu = Menu::sound_settings_with_reverb(volume, reverb_amount);
         self.menu.open();
     }
 

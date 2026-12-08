@@ -12,10 +12,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use qf_client::content::{LoadedMap, mount_content};
+use qf_client::session::local_server::lifecycle::LocalServerProcess;
+use qf_client::session::local_server::startup::parse_ready_line;
+use qf_client::session::local_server::types::LocalServerConfig;
 use qf_client::session::net::{ClientPhase, ClientResources, ConnectConfig};
-use qf_client::session::{
-    ConnectionUiStatus, GametypeKind, LocalServerConfig, LocalServerProcess, NetworkSession,
-};
+use qf_client::session::{ConnectionUiStatus, GametypeKind, NetworkSession};
 use qf_content::assets::AssetManager;
 use qf_protocol::MonoTime;
 use qf_sim::combat::Team;
@@ -388,8 +389,8 @@ pub fn start_server(
     args.extend(flags.iter().map(OsString::from));
     let mut child = ChildGuard::spawn(server_bin, &args)?;
     let ready = child.wait_for_line("READY ", SERVER_READY_TIMEOUT)?;
-    let info = qf_client::session::local_server::parse_ready_line(&ready)
-        .ok_or_else(|| format!("invalid qf-server READY line: {ready}"))?;
+    let info =
+        parse_ready_line(&ready).ok_or_else(|| format!("invalid qf-server READY line: {ready}"))?;
     Ok((child, info.bind_addr, ready))
 }
 

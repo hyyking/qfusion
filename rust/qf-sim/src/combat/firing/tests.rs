@@ -1,5 +1,5 @@
 use super::*;
-use crate::combat::inventory::Inventory;
+use crate::combat::inventory::{Inventory, WeaponState};
 use crate::combat::weapons::WeaponId;
 use crate::movement::pmove::PmTrace;
 use crate::movement::pmove::{PLAYER_CROUCH_MAXS, PLAYER_CROUCH_MINS, PmoveWorld};
@@ -202,6 +202,68 @@ fn advance_weapon_consumes_selection_and_spends_ammo() {
 }
 
 #[test]
+fn fast_weapon_swaps_do_not_bypass_per_weapon_refire() {
+    let mut inventory = ready(RocketLauncher, 3);
+    inventory.give_weapon(Machinegun, 20);
+    let mut input = PlayerInput {
+        fire: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        advance_shooter_weapon(&mut inventory, &mut input, 8),
+        Some(RocketLauncher)
+    );
+
+    input = PlayerInput {
+        select: Some(Machinegun),
+        ..Default::default()
+    };
+    for _ in 0..15 {
+        assert_eq!(advance_shooter_weapon(&mut inventory, &mut input, 8), None);
+    }
+    assert_eq!(inventory.selected(), Some(Machinegun));
+    input = PlayerInput {
+        fire: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        advance_shooter_weapon(&mut inventory, &mut input, 8),
+        Some(Machinegun)
+    );
+
+    input = PlayerInput {
+        select: Some(RocketLauncher),
+        ..Default::default()
+    };
+    for _ in 0..15 {
+        assert_eq!(advance_shooter_weapon(&mut inventory, &mut input, 8), None);
+    }
+    assert_eq!(inventory.selected(), Some(RocketLauncher));
+    assert_eq!(inventory.state(), WeaponState::Firing);
+    assert!(!inventory.can_fire());
+    input = PlayerInput {
+        fire: true,
+        ..Default::default()
+    };
+    assert_eq!(advance_shooter_weapon(&mut inventory, &mut input, 8), None);
+    assert_eq!(inventory.ammo(RocketLauncher), 2);
+
+    input = PlayerInput::default();
+    for _ in 0..100 {
+        if inventory.can_fire() {
+            break;
+        }
+        advance_shooter_weapon(&mut inventory, &mut input, 8);
+    }
+    assert!(inventory.can_fire());
+    input.fire = true;
+    assert_eq!(
+        advance_shooter_weapon(&mut inventory, &mut input, 8),
+        Some(RocketLauncher)
+    );
+}
+
+#[test]
 fn empty_weapon_switches_to_best_available() {
     let mut inventory = ready(RocketLauncher, 0);
     inventory.give_weapon(Machinegun, 50);
@@ -249,7 +311,7 @@ fn projectile_timeout_and_direct_hits_detonate() {
         velocity: Vec3::ZERO,
         age_ms: 1242,
     };
-    let (timeout, impact) = step_projectile_with_impact(&mut timed, &[], &Wall, 8);
+    let (timeout, impact, _) = step_projectile_with_entity(&mut timed, &[], &Wall, 8);
     assert!(!impact);
     assert!(matches!(
         timeout,
@@ -272,7 +334,7 @@ fn projectile_timeout_and_direct_hits_detonate() {
             Vec3::splat(0.5),
         ),
     };
-    let (collision, impact) = step_projectile_with_impact(&mut direct, &[hit], &Wall, 8);
+    let (collision, impact, _) = step_projectile_with_entity(&mut direct, &[hit], &Wall, 8);
     assert!(impact);
     assert!(matches!(
         collision,

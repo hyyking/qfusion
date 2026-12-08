@@ -226,6 +226,9 @@ fn spawn_with_teleport(world: &mut World, slot: u8, player: WalkPlayer, bump_tel
     }
     sync_slot_index(world, usize::from(slot), entity);
     super::replication::initialize_player(world, entity);
+    if bump_teleport && let Some(mut last_tick) = world.get_mut::<LastTick>(entity) {
+        last_tick.0 = None;
+    }
     if existing.is_some() && bump_teleport {
         if let Some(mut seq) = world.get_mut::<super::replication::TeleportSeq>(entity) {
             seq.0 = seq.0.wrapping_add(1);

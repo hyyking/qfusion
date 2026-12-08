@@ -4,7 +4,7 @@ use qf_math::Vec3;
 use crate::combat::firing::{
     CombatTarget, GRENADE_RESTITUTION, LASERGUN_TRACE_EXTENT, PROJECTILE_PRESTEP, RNG_PURPOSE_FIRE,
     TargetBounds, WeaponEvent, advance_shooter_weapon, is_continuous_beam, muzzle, ray_basis,
-    spread_offsets, sweep_penetrating_targets, sweep_targets,
+    spread_offsets, sweep_penetrating_targets_with_entity, sweep_targets_with_entity,
 };
 use crate::combat::inventory::{Inventory, WeaponState};
 use crate::movement::player::TICK_DURATION;
@@ -17,6 +17,7 @@ use super::super::replication::{FiringLaser, LastFiredWeapon};
 use super::super::schedule::Borrowed;
 use super::super::weapons::{HasPendingKnockback, PendingShots, ShotIds, TargetQuery, WeaponCmd};
 use super::projectiles::detonate_on_targets;
+use super::queue_mover_damage;
 
 pub(super) fn collect_target_order(
     target_order: &mut Vec<(u8, Entity)>,
@@ -108,6 +109,7 @@ fn fire_weapon(
     pending_knockback: &mut HasPendingKnockback,
     policy: CombatPolicy,
     events: &mut Vec<WeaponEvent>,
+    mover_damage: &mut Vec<(usize, i32)>,
 ) {
     let def = weapon.def();
     events.push(WeaponEvent::Fired {
@@ -119,14 +121,16 @@ fn fire_weapon(
     if def.is_projectile() {
         let spawn_end = start + forward * PROJECTILE_PRESTEP;
         fill_target_bounds(active, target_order, targets);
-        let spawn_hit = sweep_targets(active, world, CombatTarget::Player(owner), start, spawn_end);
-        let mut origin = spawn_hit.point;
+        let spawn_hit =
+            sweep_targets_with_entity(active, world, CombatTarget::Player(owner), start, spawn_end);
+        let mut origin = spawn_hit.hit.point;
         let mut velocity = forward * def.speed;
-        if spawn_hit.fraction < 1.0 {
-            if weapon == crate::combat::WeaponId::GrenadeLauncher && spawn_hit.victim.is_none() {
-                let along = velocity.dot(spawn_hit.normal);
-                velocity -= spawn_hit.normal * ((1.0 + GRENADE_RESTITUTION) * along);
-                origin += spawn_hit.normal * 0.5;
+        if spawn_hit.hit.fraction < 1.0 {
+            if weapon == crate::combat::WeaponId::GrenadeLauncher && spawn_hit.hit.victim.is_none()
+            {
+                let along = velocity.dot(spawn_hit.hit.normal);
+                velocity -= spawn_hit.hit.normal * ((1.0 + GRENADE_RESTITUTION) * along);
+                origin += spawn_hit.hit.normal * 0.5;
             } else {
                 detonate_on_targets(
                     targets,
@@ -134,15 +138,16 @@ fn fire_weapon(
                     world,
                     weapon,
                     owner,
-                    spawn_hit.point,
-                    spawn_hit.normal,
+                    spawn_hit.hit.point,
+                    spawn_hit.hit.normal,
                     forward,
-                    spawn_hit.victim,
+                    spawn_hit.hit.victim,
                     true,
                     policy,
                     pending_knockback,
                     events,
                 );
+                queue_mover_damage(mover_damage, spawn_hit.entity, weapon);
                 return;
             }
         }
@@ -177,7 +182,7 @@ fn fire_weapon(
             } else {
                 0.0
             };
-            sweep_penetrating_targets(
+            sweep_penetrating_targets_with_entity(
                 active,
                 world,
                 CombatTarget::Player(owner),
@@ -186,15 +191,20 @@ fn fire_weapon(
                 target_pad,
             )
         } else {
-            let hit = sweep_targets(active, world, CombatTarget::Player(owner), start, end);
-            let hits = hit.victim.map(|_| vec![hit]).unwrap_or_default();
-            (hit, hits)
+            let terminal =
+                sweep_targets_with_entity(active, world, CombatTarget::Player(owner), start, end);
+            let hits = terminal
+                .hit
+                .victim
+                .map(|_| vec![terminal.hit])
+                .unwrap_or_default();
+            (terminal, hits)
         };
         events.push(WeaponEvent::Tracer {
             player: owner,
             weapon,
             from: start,
-            to: terminal.point,
+            to: terminal.hit.point,
         });
         for hit in &hits {
             super::projectiles::apply_instant_hit(
@@ -211,7 +221,7 @@ fn fire_weapon(
                 events,
             );
         }
-        if terminal.fraction < 1.0 && terminal.victim.is_none() {
+        if terminal.hit.fraction < 1.0 && terminal.hit.victim.is_none() {
             super::projectiles::apply_instant_hit(
                 targets,
                 target_order,
@@ -220,11 +230,12 @@ fn fire_weapon(
                 weapon,
                 forward,
                 start,
-                &terminal,
+                &terminal.hit,
                 policy,
                 pending_knockback,
                 events,
             );
+            queue_mover_damage(mover_damage, terminal.entity, weapon);
         }
     }
 }
@@ -291,6 +302,7 @@ pub(in crate::entities) fn step_weapon_state_and_fire(
             .forward;
         let start = muzzle(walker.0.state.origin, walker.0.state.view_height);
         let mut rng = Rng::substream(sim_rng.seed, level.tick, RNG_PURPOSE_FIRE + u32::from(slot));
+        let outbox = &mut *outbox;
         fire_weapon(
             usize::from(slot),
             weapon,
@@ -306,6 +318,7 @@ pub(in crate::entities) fn step_weapon_state_and_fire(
             &mut pending_knockback,
             *combat_policy,
             &mut outbox.weapons,
+            &mut outbox.mover_damage,
         );
         if last_fired.0 != Some(weapon) {
             last_fired.0 = Some(weapon);
